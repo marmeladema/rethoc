@@ -3,6 +3,8 @@
 //! `memrange(lo, hi, haystack)` finds the index of the first byte `b` in
 //! `haystack` satisfying `lo <= b <= hi`.  `memrange_inv` finds the first
 //! byte *outside* the range: the same kernel with the match mask inverted.
+//! The pair prefilter compares adjacent bytes against two ranges, retaining
+//! a candidate at the end of a chunk when its successor is still unknown.
 //!
 //! **Core insight**: `clamp(x, lo, hi) == x` iff `lo <= x <= hi`.
 //! In vector ops: `cmpeq(min(max(x, lo), hi), x)` — 3 SIMD ops per chunk.
@@ -47,6 +49,51 @@ pub fn memrange_inv(lo: u8, hi: u8, haystack: &[u8]) -> Option<usize> {
     imp::memrange::<true>(lo, hi, haystack)
 }
 
+/// Find the first possible start of two adjacent inclusive ranges. A final
+/// byte in the first range is a candidate even without its successor, so a
+/// streaming caller can consume it before the next chunk arrives.
+#[doc(hidden)]
+#[inline]
+pub fn memrange_pair(lo: u8, hi: u8, next_lo: u8, next_hi: u8, haystack: &[u8]) -> Option<usize> {
+    debug_assert!(lo <= hi && next_lo <= next_hi);
+    imp::memrange_pair(lo, hi, next_lo, next_hi, haystack)
+}
+
+#[inline]
+fn memrange_pair_fallback(
+    lo: u8,
+    hi: u8,
+    next_lo: u8,
+    next_hi: u8,
+    haystack: &[u8],
+) -> Option<usize> {
+    let mut rest = haystack;
+    while let Some((&byte, tail)) = rest.split_first() {
+        if (lo..=hi).contains(&byte)
+            && tail
+                .first()
+                .is_none_or(|next| (next_lo..=next_hi).contains(next))
+        {
+            return Some(haystack.len() - rest.len());
+        }
+        rest = tail;
+    }
+    None
+}
+
+/// [`memrange_pair`] a byte at a time: the reference for tests and
+/// benches.
+#[doc(hidden)]
+pub fn memrange_pair_scalar(
+    lo: u8,
+    hi: u8,
+    next_lo: u8,
+    next_hi: u8,
+    haystack: &[u8],
+) -> Option<usize> {
+    memrange_pair_fallback(lo, hi, next_lo, next_hi, haystack)
+}
+
 /// Scalar fallback: simple byte-at-a-time loop.
 #[inline]
 fn memrange_fallback<const INVERT: bool>(lo: u8, hi: u8, haystack: &[u8]) -> Option<usize> {
@@ -85,7 +132,7 @@ pub fn memrange_inv_scalar(lo: u8, hi: u8, haystack: &[u8]) -> Option<usize> {
 // ---------------------------------------------------------------------------
 #[cfg(target_arch = "x86_64")]
 mod imp {
-    use super::memrange_fallback;
+    use super::{memrange_fallback, memrange_pair_fallback};
     use crate::simd_load::{PARTIAL_MIN, load_partial};
     use core::arch::x86_64::*;
 
@@ -121,6 +168,138 @@ mod imp {
             unsafe { memrange_sse2::<INVERT>(lo, hi, rest) }
         };
         offset.map(|i| SSE2_WIDTH + i)
+    }
+
+    #[inline]
+    pub(super) fn memrange_pair(
+        lo: u8,
+        hi: u8,
+        next_lo: u8,
+        next_hi: u8,
+        haystack: &[u8],
+    ) -> Option<usize> {
+        let len = haystack.len();
+        if len < PARTIAL_MIN {
+            // A byte loop beats assembling a vector, as for `memrange`.
+            return memrange_pair_fallback(lo, hi, next_lo, next_hi, haystack);
+        }
+        if len > AVX2_WIDTH && is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 was detected at runtime.
+            return unsafe { memrange_pair_avx2(lo, hi, next_lo, next_hi, haystack) };
+        }
+        memrange_pair_sse2(lo, hi, next_lo, next_hi, haystack)
+    }
+
+    /// 16 positions per vector: the bytes at each position against the
+    /// first range and the bytes one later against the second, two loads.
+    /// Up to 16 bytes, one vector assembled by [`load_partial`].
+    pub(super) fn memrange_pair_sse2(
+        lo: u8,
+        hi: u8,
+        next_lo: u8,
+        next_hi: u8,
+        haystack: &[u8],
+    ) -> Option<usize> {
+        let len = haystack.len();
+        // SAFETY: SSE2 is baseline on x86_64.  Loads at `p` and `p + 1`
+        // read `p .. p + 17`, within `haystack` while `p < len - 16`; the
+        // final load reads `len - 16 .. len`.
+        unsafe {
+            let first = (_mm_set1_epi8(lo as i8), _mm_set1_epi8(hi as i8));
+            let second = (_mm_set1_epi8(next_lo as i8), _mm_set1_epi8(next_hi as i8));
+            if len <= SSE2_WIDTH {
+                return (len > 0)
+                    .then(|| pair_window_sse2(load_partial(haystack), len, first, second))
+                    .flatten();
+            }
+            let ptr = haystack.as_ptr();
+            let mut p = 0;
+            while p < len - SSE2_WIDTH {
+                debug_assert!(p + SSE2_WIDTH < len);
+                let bits = test_sse2(_mm_loadu_si128(ptr.add(p).cast()), first.0, first.1)
+                    & test_sse2(_mm_loadu_si128(ptr.add(p + 1).cast()), second.0, second.1);
+                if bits != 0 {
+                    return Some(p + bits.trailing_zeros() as usize);
+                }
+                p += SSE2_WIDTH;
+            }
+            let last = len - SSE2_WIDTH;
+            pair_window_sse2(
+                _mm_loadu_si128(ptr.add(last).cast()),
+                SSE2_WIDTH,
+                first,
+                second,
+            )
+            .map(|i| last + i)
+        }
+    }
+
+    /// The last `n` bytes of a haystack (1 to 16) in the low lanes of
+    /// `chunk`: the first position whose pair is in the ranges, or the
+    /// last one if its byte is in the first range (its successor is not
+    /// in the haystack).  One load: the second bytes are `chunk` shifted
+    /// down a lane.
+    #[inline(always)]
+    unsafe fn pair_window_sse2(
+        chunk: __m128i,
+        n: usize,
+        first: (__m128i, __m128i),
+        second: (__m128i, __m128i),
+    ) -> Option<usize> {
+        // SAFETY: SSE2 is baseline on x86_64; register-only intrinsics.
+        let (a, b) = unsafe {
+            (
+                test_sse2(chunk, first.0, first.1) as u32,
+                test_sse2(_mm_srli_si128::<1>(chunk), second.0, second.1) as u32,
+            )
+        };
+        let bits = a & (b | 1 << (n - 1)) & (u32::MAX >> (32 - n));
+        (bits != 0).then(|| bits.trailing_zeros() as usize)
+    }
+
+    /// 32 positions per vector, two loads; for more than 32 bytes.  The
+    /// final vector overlaps the one before it, and the last byte, whose
+    /// successor is not in the haystack, is tested on its own.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn memrange_pair_avx2(
+        lo: u8,
+        hi: u8,
+        next_lo: u8,
+        next_hi: u8,
+        haystack: &[u8],
+    ) -> Option<usize> {
+        let len = haystack.len();
+        debug_assert!(len > AVX2_WIDTH);
+        // SAFETY: AVX2 is enabled on this function.  Loads at `p` and
+        // `p + 1` read `p .. p + 33`, within `haystack` while
+        // `p <= len - 33`, which holds in the loop and for the final pair.
+        unsafe {
+            let (v_lo, v_hi) = (_mm256_set1_epi8(lo as i8), _mm256_set1_epi8(hi as i8));
+            let (w_lo, w_hi) = (
+                _mm256_set1_epi8(next_lo as i8),
+                _mm256_set1_epi8(next_hi as i8),
+            );
+            let ptr = haystack.as_ptr();
+            let pair_bits = |p: usize| {
+                debug_assert!(p + AVX2_WIDTH < len);
+                test_avx2(_mm256_loadu_si256(ptr.add(p).cast()), v_lo, v_hi)
+                    & test_avx2(_mm256_loadu_si256(ptr.add(p + 1).cast()), w_lo, w_hi)
+            };
+            let mut p = 0;
+            while p < len - AVX2_WIDTH {
+                let bits = pair_bits(p);
+                if bits != 0 {
+                    return Some(p + bits.trailing_zeros() as usize);
+                }
+                p += AVX2_WIDTH;
+            }
+            let last = len - AVX2_WIDTH - 1;
+            let bits = pair_bits(last);
+            if bits != 0 {
+                return Some(last + bits.trailing_zeros() as usize);
+            }
+        }
+        (lo..=hi).contains(&haystack[len - 1]).then_some(len - 1)
     }
 
     // -- SSE2 (16 bytes per iteration) --
@@ -294,7 +473,7 @@ mod imp {
 // compiled without NEON fall through to the scalar fallback.
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod imp {
-    use super::memrange_fallback;
+    use super::{memrange_fallback, memrange_pair_fallback};
     use core::arch::aarch64::*;
 
     const NEON_WIDTH: usize = 16;
@@ -303,6 +482,67 @@ mod imp {
     pub(super) fn memrange<const INVERT: bool>(lo: u8, hi: u8, haystack: &[u8]) -> Option<usize> {
         // SAFETY: NEON availability guaranteed by cfg(target_feature = "neon").
         unsafe { memrange_neon::<INVERT>(lo, hi, haystack) }
+    }
+
+    #[inline]
+    pub(super) fn memrange_pair(
+        lo: u8,
+        hi: u8,
+        next_lo: u8,
+        next_hi: u8,
+        haystack: &[u8],
+    ) -> Option<usize> {
+        // Packing byte flags into nibbles below assumes little-endian lanes.
+        if cfg!(target_endian = "big") {
+            return memrange_pair_fallback(lo, hi, next_lo, next_hi, haystack);
+        }
+        let Some(last) = haystack.len().checked_sub(NEON_WIDTH) else {
+            return memrange_pair_fallback(lo, hi, next_lo, next_hi, haystack);
+        };
+        // SAFETY: NEON is enabled by this module's cfg. While offset < last
+        // at least NEON_WIDTH + 1 bytes remain, so both unaligned loads fit.
+        // The final load covers exactly the last NEON_WIDTH bytes.
+        unsafe {
+            let lo_vec = vdupq_n_u8(lo);
+            let span = vdupq_n_u8(hi - lo);
+            let next_lo_vec = vdupq_n_u8(next_lo);
+            let next_span = vdupq_n_u8(next_hi - next_lo);
+            let ptr = haystack.as_ptr();
+            let mut offset = 0;
+            while offset < last {
+                let first = vld1q_u8(ptr.add(offset));
+                let second = vld1q_u8(ptr.add(offset + 1));
+                // Unsigned wrapping subtraction maps the inclusive range to
+                // zero through its span, including when the range crosses 127.
+                let a = vcleq_u8(vsubq_u8(first, lo_vec), span);
+                let b = vcleq_u8(vsubq_u8(second, next_lo_vec), next_span);
+                if let Some(lane) = first_pair_lane(vandq_u8(a, b)) {
+                    return Some(offset + lane);
+                }
+                offset += NEON_WIDTH;
+            }
+
+            // Overlap the last block to avoid a scalar tail on short lines.
+            // Earlier starts in the overlap have already been ruled out.
+            // Shifting the final B mask leaves an unconditional B in lane
+            // 15, retaining the possible cross-chunk start at the last byte.
+            let tail = vld1q_u8(ptr.add(last));
+            let a = vcleq_u8(vsubq_u8(tail, lo_vec), span);
+            let b = vcleq_u8(vsubq_u8(tail, next_lo_vec), next_span);
+            let next = vextq_u8::<1>(b, vdupq_n_u8(0xff));
+            first_pair_lane(vandq_u8(a, next)).map(|lane| last + lane)
+        }
+    }
+
+    /// Pack the sixteen byte flags into nibbles in one scalar register.
+    #[inline(always)]
+    unsafe fn first_pair_lane(mask: uint8x16_t) -> Option<usize> {
+        // SAFETY: NEON is enabled by this module's cfg; only register lanes are accessed.
+        unsafe {
+            let nibbles = vshrn_n_u16::<4>(vreinterpretq_u16_u8(mask));
+            let bits = vget_lane_u64::<0>(vreinterpret_u64_u8(nibbles));
+            (bits != 0).then(|| bits.trailing_zeros() as usize / 4)
+        }
     }
 
     /// NEON: 16 bytes per iteration.
@@ -396,11 +636,22 @@ mod imp {
     all(target_arch = "aarch64", target_feature = "neon")
 )))]
 mod imp {
-    use super::memrange_fallback;
+    use super::{memrange_fallback, memrange_pair_fallback};
 
     #[inline]
     pub(super) fn memrange<const INVERT: bool>(lo: u8, hi: u8, haystack: &[u8]) -> Option<usize> {
         memrange_fallback::<INVERT>(lo, hi, haystack)
+    }
+
+    #[inline]
+    pub(super) fn memrange_pair(
+        lo: u8,
+        hi: u8,
+        next_lo: u8,
+        next_hi: u8,
+        haystack: &[u8],
+    ) -> Option<usize> {
+        memrange_pair_fallback(lo, hi, next_lo, next_hi, haystack)
     }
 }
 
@@ -409,7 +660,10 @@ mod imp {
 // ---------------------------------------------------------------------------
 #[cfg(test)]
 mod tests {
-    use super::{memrange, memrange_inv, memrange_inv_scalar, memrange_scalar};
+    use super::{
+        memrange, memrange_inv, memrange_inv_scalar, memrange_pair, memrange_pair_fallback,
+        memrange_scalar,
+    };
 
     /// Inputs shorter than a vector are searched in one vector whose lanes
     /// past the end are zero: those lanes must never be reported, though
@@ -460,6 +714,98 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn check_pair(lo: u8, hi: u8, next_lo: u8, next_hi: u8, hay: &[u8]) {
+        let expected = hay
+            .windows(2)
+            .position(|pair| (lo..=hi).contains(&pair[0]) && (next_lo..=next_hi).contains(&pair[1]))
+            .or_else(|| {
+                hay.last()
+                    .filter(|b| (lo..=hi).contains(b))
+                    .map(|_| hay.len() - 1)
+            });
+        let check = |name, result| {
+            assert_eq!(
+                expected, result,
+                "{name}({lo}, {hi}, {next_lo}, {next_hi}, {hay:?})"
+            )
+        };
+        check("dispatch", memrange_pair(lo, hi, next_lo, next_hi, hay));
+        check(
+            "scalar",
+            memrange_pair_fallback(lo, hi, next_lo, next_hi, hay),
+        );
+        #[cfg(target_arch = "x86_64")]
+        {
+            check(
+                "sse2",
+                super::imp::memrange_pair_sse2(lo, hi, next_lo, next_hi, hay),
+            );
+            if hay.len() > 32 && is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 detected at runtime; the haystack is long enough.
+                let avx2 = unsafe { super::imp::memrange_pair_avx2(lo, hi, next_lo, next_hi, hay) };
+                check("avx2", avx2);
+            }
+        }
+    }
+
+    #[test]
+    fn pairs_at_vector_boundaries() {
+        let mut buf = [0; 128];
+        for shift in 0..33 {
+            for len in 0..=80 {
+                let hay = &mut buf[shift..shift + len];
+                hay.fill(b'x');
+                check_pair(b'0', b'9', b'/', b'9', hay);
+                for i in 0..len {
+                    // First range alone, possibly at the unconfirmed final byte.
+                    hay[i] = b'0';
+                    check_pair(b'0', b'9', b'/', b'9', hay);
+                    if i + 1 < len {
+                        hay[i + 1] = b'/';
+                        check_pair(b'0', b'9', b'/', b'9', hay);
+                        hay[i + 1] = b'x';
+                    }
+                    hay[i] = b'x';
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pair_ranges_agree_with_specification() {
+        let mut buf = [0; 256];
+        let mut state = 0xDEAD_BEEFu32;
+        for b in &mut buf {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *b = (state >> 16) as u8;
+        }
+        for (lo, hi, next_lo, next_hi) in [
+            (0, 0, 255, 255),
+            (128, 255, 0, 127),
+            (0, 255, 127, 128),
+            (127, 128, 0, 255),
+            (0, 31, 10, 40),
+            (0, 0, 0, 0),
+            (255, 255, 255, 255),
+            (0, 127, 128, 255),
+            (b'0', b'9', b'/', b'9'),
+        ] {
+            for start in 0..32 {
+                for len in (0..=70).chain([95, 96, 97, 128, 192, 224]) {
+                    check_pair(lo, hi, next_lo, next_hi, &buf[start..start + len]);
+                }
+            }
+        }
+        // A and B occur in unrelated lanes before two overlapping real
+        // pairs and a final A. Only the first real pair should be returned.
+        buf.fill(b'x');
+        buf[3] = b'0';
+        buf[8] = b'/';
+        buf[31..34].copy_from_slice(b"987");
+        buf[255] = b'9';
+        check_pair(b'0', b'9', b'/', b'9', &buf);
     }
 
     #[test]
