@@ -29,7 +29,7 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo build --release -p rethoc-cli
+      - run: cargo build --locked --release -p rethoc-cli
       - name: Fuzz seeds 0..9000
         run: >-
           scripts/capped --time 1800
@@ -99,7 +99,7 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo build --release -p rethoc-cli
+      - run: cargo build --locked --release -p rethoc-cli
       - run: scripts/capped --time 1800 target/release/rethoc sweep ${{ matrix.tiers }} ${{ matrix.family }}
       # Again on the other side of the engine's thresholds (minimum DFA
       # cache, byte classes for every pattern); runs even when the step
@@ -117,7 +117,7 @@ jobs:
       - name: Debug build
         if: ${{ !cancelled() }}
         run: |
-          cargo build -p rethoc-cli
+          cargo build --locked -p rethoc-cli
           scripts/capped --time 1800 target/debug/rethoc sweep --max-len 4 ${{ matrix.tiers }} ${{ matrix.family }}
 
   callgrind:
@@ -153,14 +153,14 @@ jobs:
           cd "$RUNNER_TEMP/base"
           if ! CARGO_TARGET_DIR="$RUNNER_TEMP/base-target" \
             cargo --config "build.build-dir=\"$RUNNER_TEMP/base-build\"" \
-              bench --bench reengage_profile --no-run; then
+              bench --locked --bench reengage_profile --no-run; then
             echo "::warning::Candidate fixtures could not build on the base branch. Using base fixtures."
             git restore -- rethoc-engine/benches/reengage_profile.rs \
               rethoc-engine/benches/common/reengage_cases.rs
           fi
           CARGO_TARGET_DIR="$RUNNER_TEMP/base-target" \
             cargo --config "build.build-dir=\"$RUNNER_TEMP/base-build\"" \
-              bench --bench reengage_profile -- --save-baseline=main
+              bench --locked --bench reengage_profile -- --save-baseline=main
       - name: Tier 1 and Tier 2 baselines with identical fixtures
         id: assertion_baseline
         run: |
@@ -179,7 +179,7 @@ jobs:
           cd "$RUNNER_TEMP/base"
           CARGO_TARGET_DIR="$RUNNER_TEMP/base-target" \
             cargo --config "build.build-dir=\"$RUNNER_TEMP/base-build\"" \
-              bench --bench tier1_assertions_profile --bench tier2_profile -- --save-baseline=main
+              bench --locked --bench tier1_assertions_profile --bench tier2_profile -- --save-baseline=main
       # Share measurements only, never compiled artifacts across revisions.
       - name: Copy measurement baselines
         id: copy_baselines
@@ -190,7 +190,7 @@ jobs:
         run: |
           CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" \
             cargo --config "build.build-dir=\"$RUNNER_TEMP/candidate-build\"" \
-              bench --bench reengage_profile -- --baseline=main
+              bench --locked --bench reengage_profile -- --baseline=main
       - name: Compare Tier 1 and Tier 2 profiles
         if: >-
           ${{ !cancelled()
@@ -199,4 +199,4 @@ jobs:
         run: |
           CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" \
             cargo --config "build.build-dir=\"$RUNNER_TEMP/candidate-build\"" \
-              bench --bench tier1_assertions_profile --bench tier2_profile -- --baseline=main
+              bench --locked --bench tier1_assertions_profile --bench tier2_profile -- --baseline=main
