@@ -17,7 +17,7 @@
 /// available, falling back to a scalar loop for short haystacks or
 /// unsupported targets.
 #[doc(hidden)]
-#[inline]
+#[inline(always)]
 pub fn memrange(lo: u8, hi: u8, haystack: &[u8]) -> Option<usize> {
     if lo > hi || haystack.is_empty() {
         return None;
@@ -50,7 +50,12 @@ mod imp {
     use super::memrange_fallback;
     use core::arch::x86_64::*;
 
-    #[inline]
+    // Always inlined: the first-vector check then sits in the caller's
+    // loop, where the two broadcast vectors are computed once.  As a
+    // separate function it costs about three times as many instructions
+    // per candidate, and with one codegen unit and fat LTO the inliner
+    // does leave it out of line under a plain `#[inline]`.
+    #[inline(always)]
     pub(super) fn memrange(lo: u8, hi: u8, haystack: &[u8]) -> Option<usize> {
         // Short skips are common when a range is used as a start prefilter.
         // Check the first vector before dispatching to the long scan.

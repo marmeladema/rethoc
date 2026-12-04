@@ -79,28 +79,50 @@ impl fmt::Display for Prefilter {
 /// variant gets its own closure type, so a generic `$body` is compiled
 /// once per variant with the search inlined, and a hot loop pays no
 /// per-call dispatch.
+///
+/// The closures are `#[inline(always)]`: with one codegen unit and fat
+/// LTO the inliner otherwise leaves the search out of line, and a range
+/// search then costs about three times as many instructions per
+/// candidate.  Each closure sits in a block because stable Rust accepts
+/// an attribute on a block's tail expression but not directly on a
+/// `let` initializer.
 macro_rules! with_prefilter {
     ($prefilter:expr, $none:expr, |$find:ident| $body:expr) => {
         match $prefilter {
             $crate::Prefilter::None => $none,
             $crate::Prefilter::Memchr1(a) => {
-                let $find = |hay: &[u8]| memchr::memchr(a, hay);
+                let $find = {
+                    #[inline(always)]
+                    |hay: &[u8]| memchr::memchr(a, hay)
+                };
                 $body
             }
             $crate::Prefilter::Memchr2(a, b) => {
-                let $find = |hay: &[u8]| memchr::memchr2(a, b, hay);
+                let $find = {
+                    #[inline(always)]
+                    |hay: &[u8]| memchr::memchr2(a, b, hay)
+                };
                 $body
             }
             $crate::Prefilter::Memchr3(a, b, c) => {
-                let $find = |hay: &[u8]| memchr::memchr3(a, b, c, hay);
+                let $find = {
+                    #[inline(always)]
+                    |hay: &[u8]| memchr::memchr3(a, b, c, hay)
+                };
                 $body
             }
             $crate::Prefilter::Memclass(t) => {
-                let $find = |hay: &[u8]| $crate::memclass::memclass(&t, hay);
+                let $find = {
+                    #[inline(always)]
+                    |hay: &[u8]| $crate::memclass::memclass(&t, hay)
+                };
                 $body
             }
             $crate::Prefilter::Range(lo, hi) => {
-                let $find = |hay: &[u8]| $crate::memrange::memrange(lo, hi, hay);
+                let $find = {
+                    #[inline(always)]
+                    |hay: &[u8]| $crate::memrange::memrange(lo, hi, hay)
+                };
                 $body
             }
         }
