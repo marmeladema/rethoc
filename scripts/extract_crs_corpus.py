@@ -6,7 +6,8 @@ production WAF rule set whose rules match HTTP traffic with `@rx` regular
 expressions.  This script reads every `SecRule` with an `@rx` or `!@rx`
 operator in the CRS `rules/*.conf` files and writes one JSON record per rule
 to `patterns.jsonl`, plus a `source.json` manifest naming the CRS release and
-commit it came from and the upstream `LICENSE` (Apache-2.0).
+commit it came from and the upstream `LICENSE` (Apache-2.0).  Byte escapes
+are rewritten so that regex-syntax reads them as PCRE does (`byte_escapes`).
 
     python3 scripts/extract_crs_corpus.py               # regenerate the corpus
     python3 scripts/extract_crs_corpus.py --check       # fail if it is stale
@@ -147,6 +148,43 @@ def parse_operator(text):
     return negated, name, arg.lstrip(" ")
 
 
+def byte_escapes(pattern):
+    """Return `pattern` with its byte escapes written so regex-syntax agrees.
+
+    ModSecurity runs PCRE without UTF mode, where `\\xNN` and `\\x{NN}` are
+    both the byte NN.  regex-syntax without Unicode reads only `\\xNN` as a
+    byte and `\\x{NN}` as the code point U+00NN: rejected in a class, UTF-8
+    encoded outside.  Rewrite every `\\x{NN}` as `\\xNN`, which means the
+    same byte to both.  Anything that cannot be rewritten this way (a brace
+    escape above 0xff, a raw non-ASCII character) is an error.
+    """
+    out = []
+    i, n = 0, len(pattern)
+    while i < n:
+        c = pattern[i]
+        if ord(c) > 0x7F:
+            raise ParseError(f"raw non-ASCII character {c!r} at offset {i}")
+        if c != "\\" or i + 1 >= n:
+            out.append(c)
+            i += 1
+            continue
+        if pattern.startswith("x{", i + 1):
+            end = pattern.find("}", i + 3)
+            digits = pattern[i + 3 : end] if end != -1 else ""
+            if not re.fullmatch(r"[0-9A-Fa-f]+", digits):
+                raise ParseError(f"malformed \\x{{...}} escape at offset {i}")
+            value = int(digits, 16)
+            if value > 0xFF:
+                raise ParseError(f"\\x{{{digits}}} at offset {i} is not a byte")
+            out.append(f"\\x{value:02x}")
+            i = end + 1
+            continue
+        # Any other escape, `\\` included, is copied with the character it escapes.
+        out.append(pattern[i : i + 2])
+        i += 2
+    return "".join(out)
+
+
 def extract_rules(crs_root):
     """Return the @rx records of every rules/*.conf file, in file order."""
     records = []
@@ -193,6 +231,10 @@ def extract_rules(crs_root):
             negated, op_name, argument = parse_operator(operator)
             if op_name != "rx":
                 continue
+            try:
+                pattern = byte_escapes(argument)
+            except ParseError as err:
+                sys.exit(f"{rel}:{line_no}: {err}")
             paranoia = [
                 int(t.split("/", 1)[1])
                 for t in head["tags"]
@@ -208,8 +250,8 @@ def extract_rules(crs_root):
                     "file": rel,
                     "line": line_no,
                     "negated": negated,
-                    "pattern": argument,
-                    "has_macro": "%{" in argument,
+                    "pattern": pattern,
+                    "has_macro": "%{" in pattern,
                     "variables": variables,
                     "transformations": [v for n, v in actions if n == "t"],
                     "multi_match": "multiMatch" in names,

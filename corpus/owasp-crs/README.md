@@ -33,7 +33,7 @@ than one rule appears once per rule; `source.json` counts the unique ones.
 | `chain_index`     | 0 for a rule or chain head, 1, 2, ... for the chained rules after it. `(id, chain_index)` is unique. |
 | `file`, `line`    | Where the `SecRule` starts in the CRS checkout. |
 | `negated`         | `!@rx`: the rule fires when the pattern does **not** match. |
-| `pattern`         | The regex, unescaped as ModSecurity reads it (`\"` becomes `"`). |
+| `pattern`         | The regex, unescaped as ModSecurity reads it (`\"` becomes `"`), with byte escapes written as `\xNN` (see [Dialect](#dialect)). |
 | `has_macro`       | The pattern contains `%{...}`, expanded at run time. None do in v4.31.0. |
 | `variables`       | The SecLang targets the pattern runs on, verbatim (`ARGS\|REQUEST_HEADERS\|!REQUEST_HEADERS:Cookie`...). |
 | `transformations` | The `t:` actions, in order, applied to the input before matching. `none` clears the inherited ones. |
@@ -48,10 +48,22 @@ The patterns are PCRE as ModSecurity runs it, and CRS keeps them within what
 RE2 accepts (for Coraza): no backreferences or lookaround. Points to watch
 when compiling them with `regex-syntax`:
 
-- **Bytes, not code points.** ModSecurity matches bytes. `\xNN` and
-  `\x{NN}` above `\x7f` denote one byte, and some patterns spell out UTF-8
-  sequences byte by byte (`\x{e2}\x91[\xa0-\x{bf}]`, rule 934120). With
-  Unicode on, `regex-syntax` reads them as code points instead.
+- **Bytes, not code points.** ModSecurity runs PCRE without UTF mode,
+  where `\xNN` and `\x{NN}` both denote the byte NN. Some patterns spell
+  out UTF-8 sequences byte by byte (`\x{e2}\x91[\xa0-\x{bf}]`, rule 934120).
+  `regex-syntax` in byte mode reads only `\xNN` as a byte: `\x{NN}` stays
+  the code point U+00NN, which is rejected in a class ("Unicode not allowed
+  here") and encoded as two UTF-8 bytes outside one. The extractor
+  therefore writes every `\x{NN}` as `\xNN`, which means the same byte to
+  both. This changes the text of rules 933180, 934120, 941310,
+  942420, 942421, 942430, 942431 and 942432 from what CRS ships; `file` and
+  `line` point to the original.
+
+  The mix of forms comes from the CRS toolchain: it assembles the rules
+  with Go's `regexp/syntax`, which reads `\xNN` as a code point, then
+  re-escapes the printable Latin-1 ones as `\x{NN}` (`useHexEscapes` in
+  `crs-toolchain`). Non-printable ones keep `\xNN`, and so do rules
+  written by hand (944200).
 - **Input is transformed first.** A rule matches its pattern against the
   input after its `transformations` (URL decoding, lowercasing, comment
   removal, ...). Inputs for a pattern should be what reaches it after those.
