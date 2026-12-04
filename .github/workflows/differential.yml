@@ -127,7 +127,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     env:
-      GUNGRAUN_RUNNER_VERSION: 0.20.0 # must match the gungraun dev-dependency
+      GUNGRAUN_RUNNER_VERSION: 0.20.1 # must match the exact gungraun dev-dependency
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
