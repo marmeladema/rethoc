@@ -19,7 +19,7 @@ op-stats = []
 
 [dev-dependencies]
 criterion = { version = "0.8", features = ["html_reports"] }
-gungraun = "0.20.0"
+gungraun = "=0.20.1" # exact: CI installs gungraun-runner at this version
 itertools = "0.10"
 memchr = "2.8.0"
 proptest = "1"
