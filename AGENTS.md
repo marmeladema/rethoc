@@ -214,6 +214,8 @@ GitHub Actions, in `.github/workflows/`:
   `reengage_profile` Callgrind gate against the base branch.
 - `fuzz-nightly.yml` (daily, or on demand): cargo-fuzz targets.
 
+Workspace builds run with `--locked`: a change to a `Cargo.toml` dependency
+must update the committed `Cargo.lock` too (`fuzz/` has no lockfile).
 Third-party actions are pinned by commit SHA with the version in a
 comment; Dependabot (`.github/dependabot.yml`) opens weekly PRs to update
 them. Everything runs under the caps of `scripts/capped`. CI follows the latest
