@@ -7,8 +7,15 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 
+# One codegen unit and fat LTO, as in benchmarks/rebar: the whole program
+# is optimised together, so inlining does not depend on how rustc splits
+# a crate into units, and every benchmark measures the same kind of build.
+# `bench` inherits these, so they also apply to the Criterion and
+# Callgrind benches.
 [profile.release]
 debug = true
+codegen-units = 1
+lto = "fat"
 
 [profile.bench]
 debug = true
