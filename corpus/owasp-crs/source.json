@@ -1,0 +1,52 @@
+{
+  "schema_version": 1,
+  "source": {
+    "name": "OWASP CRS (Core Rule Set)",
+    "repository": "https://github.com/coreruleset/coreruleset",
+    "ref": "v4.31.0",
+    "commit": "af4996c059bb1bdfc269f685b5c816d33027f242",
+    "license": "Apache-2.0",
+    "rules_glob": "rules/*.conf"
+  },
+  "extractor": "scripts/extract_crs_corpus.py",
+  "counts": {
+    "records": 335,
+    "unique_patterns": 303,
+    "negated": 20,
+    "chained": 33,
+    "with_macro": 0,
+    "case_insensitive_prefix": 159,
+    "by_paranoia_level": {
+      "None": 15,
+      "1": 186,
+      "2": 95,
+      "3": 32,
+      "4": 7
+    },
+    "by_file": {
+      "rules/REQUEST-901-INITIALIZATION.conf": 12,
+      "rules/REQUEST-905-COMMON-EXCEPTIONS.conf": 1,
+      "rules/REQUEST-911-METHOD-ENFORCEMENT.conf": 1,
+      "rules/REQUEST-913-SCANNER-DETECTION.conf": 1,
+      "rules/REQUEST-920-PROTOCOL-ENFORCEMENT.conf": 41,
+      "rules/REQUEST-921-PROTOCOL-ATTACK.conf": 15,
+      "rules/REQUEST-922-MULTIPART-ATTACK.conf": 4,
+      "rules/REQUEST-930-APPLICATION-ATTACK-LFI.conf": 2,
+      "rules/REQUEST-931-APPLICATION-ATTACK-RFI.conf": 5,
+      "rules/REQUEST-932-APPLICATION-ATTACK-RCE.conf": 60,
+      "rules/REQUEST-933-APPLICATION-ATTACK-PHP.conf": 18,
+      "rules/REQUEST-934-APPLICATION-ATTACK-GENERIC.conf": 12,
+      "rules/REQUEST-941-APPLICATION-ATTACK-XSS.conf": 30,
+      "rules/REQUEST-942-APPLICATION-ATTACK-SQLI.conf": 61,
+      "rules/REQUEST-943-APPLICATION-ATTACK-SESSION-FIXATION.conf": 4,
+      "rules/REQUEST-944-APPLICATION-ATTACK-JAVA.conf": 15,
+      "rules/RESPONSE-950-DATA-LEAKAGES.conf": 3,
+      "rules/RESPONSE-951-DATA-LEAKAGES-SQL.conf": 16,
+      "rules/RESPONSE-952-DATA-LEAKAGES-JAVA.conf": 1,
+      "rules/RESPONSE-953-DATA-LEAKAGES-PHP.conf": 4,
+      "rules/RESPONSE-954-DATA-LEAKAGES-IIS.conf": 5,
+      "rules/RESPONSE-955-WEB-SHELLS.conf": 23,
+      "rules/RESPONSE-956-DATA-LEAKAGES-RUBY.conf": 1
+    }
+  }
+}
