@@ -86,6 +86,14 @@ Repetitions are unrolled up to `max_unroll_states` and same-body
 repetitions merged, so a pattern may need counters only with unrolling or
 merging disabled. Many counter-tier bugs only show up that way.
 
+`RegexConfig::decompose_unbounded` (CLI `--decompose-unbounded`, also on
+`sweep`; off by default) compiles `X{n,}` (`n >= 2`) as `X{n-1}X+`: the
+form `estimate_nfa_states` counts and `try_unroll` builds, so an unrolled
+`X{n,}` does not change.  Tests check that the result is what the written
+`X{n-1}X+` compiles to, except where the parser or `hir_optimize` rewrite
+one of the two written forms and not the other (a body that is `Y?`, `Y*`
+or `Y+`, or only assertions); there only the matching is checked.
+
 ## Commands
 
 ```bash

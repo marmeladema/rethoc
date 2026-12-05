@@ -91,6 +91,9 @@ pub(crate) struct SweepArgs {
     /// shorter one for a quick pass, e.g. with a debug build)
     #[bpaf(long, argument("N"))]
     pub(crate) max_len: Option<usize>,
+    /// Compile X{n,} (n >= 2) as X{n-1}X+ in every run
+    #[bpaf(long)]
+    pub(crate) decompose_unbounded: bool,
     /// Caps and parallelism of the child processes
     #[bpaf(external(cap_args))]
     pub(crate) cap: CapArgs,
@@ -153,10 +156,14 @@ impl SweepRun {
         }
     }
 
-    /// Override input length before inserting the effective backend selector.
-    fn configure(&mut self, max_len: Option<usize>, choice: TierChoice) {
+    /// Override input length before inserting the effective backend selector
+    /// and `--decompose-unbounded`.
+    fn configure(&mut self, max_len: Option<usize>, choice: TierChoice, decompose: bool) {
         if let Some(n) = max_len {
             self.args[MAX_LEN_ARG] = n.to_string();
+        }
+        if decompose {
+            self.args.insert(1, "--decompose-unbounded".into());
         }
         // Backend flags shift MAX_LEN_ARG, so they must be inserted last.
         match choice {
@@ -490,7 +497,7 @@ pub(crate) fn run(args: &SweepArgs) -> i32 {
         matches!(args.family, Family::Tier1Assert) && choice == TierChoice::Only(1);
     let mut runs = runs(args.family);
     for r in &mut runs {
-        r.configure(args.max_len, choice);
+        r.configure(args.max_len, choice, args.decompose_unbounded);
     }
     if args.list {
         let mut out = std::io::stdout().lock();
@@ -609,7 +616,7 @@ mod tests {
         for &(selectors, expected) in cases {
             let args = parse_sweep(selectors, "tier1-assert");
             let mut run = SweepRun::new("a".into(), "a", 2, 0, true);
-            run.configure(args.max_len, args.choice());
+            run.configure(args.max_len, args.choice(), args.decompose_unbounded);
             let child = parse_child(&run);
             assert_eq!(
                 TierChoice::new(
@@ -643,7 +650,7 @@ mod tests {
         ] {
             let args = parse_sweep(selectors, "tier1-assert");
             let mut run = SweepRun::new("a{2}".into(), "a", 2, 0, true);
-            run.configure(args.max_len, args.choice());
+            run.configure(args.max_len, args.choice(), args.decompose_unbounded);
             assert_eq!(crate::check::brute::run(&parse_child(&run)), expected_exit);
         }
     }
@@ -652,16 +659,19 @@ mod tests {
     /// and adding them must not break the sweep's input-length override.
     #[test]
     fn compilation_flags_precede_hyphenated_patterns() {
-        for pattern in ["a", "-a", "--no-merge"] {
+        for pattern in ["a", "-a", "--no-merge", "--decompose-unbounded"] {
             for merge in [true, false] {
-                let mut run = SweepRun::new(pattern.into(), "a-", 7, 0, merge);
-                run.configure(Some(2), TierChoice::Only(1));
-                let child = parse_child(&run);
-                assert_eq!(child.pattern, pattern);
-                assert_eq!(child.max_len, 2);
-                assert_eq!(child.compile.unroll_limit, Some(0));
-                assert_eq!(child.compile.no_merge, !merge);
-                assert_eq!(crate::check::brute::run(&child), EXIT_OK);
+                for decompose in [false, true] {
+                    let mut run = SweepRun::new(pattern.into(), "a-", 7, 0, merge);
+                    run.configure(Some(2), TierChoice::Only(1), decompose);
+                    let child = parse_child(&run);
+                    assert_eq!(child.pattern, pattern);
+                    assert_eq!(child.max_len, 2);
+                    assert_eq!(child.compile.unroll_limit, Some(0));
+                    assert_eq!(child.compile.no_merge, !merge);
+                    assert_eq!(child.compile.decompose_unbounded, decompose);
+                    assert_eq!(crate::check::brute::run(&child), EXIT_OK);
+                }
             }
         }
     }

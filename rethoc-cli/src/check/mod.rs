@@ -360,12 +360,16 @@ impl Subject {
 // Configurations
 // ---------------------------------------------------------------------------
 
-/// `unroll=0 merge=false`, plus `max-states=N` when not the default.
+/// `unroll=0 merge=false`, plus `decompose-unbounded` when set and
+/// `max-states=N` when not the default.
 pub(crate) fn describe(config: &RegexConfig) -> String {
     let mut s = format!(
         "unroll={} merge={}",
         config.max_unroll_states, config.merge_repetitions
     );
+    if config.decompose_unbounded {
+        s.push_str(" decompose-unbounded");
+    }
     if config.max_estimated_states != RegexConfig::default().max_estimated_states {
         s.push_str(&format!(" max-states={}", config.max_estimated_states));
     }
