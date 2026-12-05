@@ -58,6 +58,9 @@ pub(crate) struct CompileArgs {
     /// Do not merge adjacent repetitions with the same body
     #[bpaf(long)]
     pub(crate) no_merge: bool,
+    /// Compile X{n,} (n >= 2) as X{n-1}X+
+    #[bpaf(long)]
+    pub(crate) decompose_unbounded: bool,
     /// Max estimated fully-unrolled states (default 2048)
     #[bpaf(long, argument("N"))]
     pub(crate) max_states: Option<usize>,
@@ -70,6 +73,7 @@ impl CompileArgs {
         Self {
             unroll_limit: Some(config.max_unroll_states),
             no_merge: !config.merge_repetitions,
+            decompose_unbounded: config.decompose_unbounded,
             max_states: Some(config.max_estimated_states)
                 .filter(|&m| m != RegexConfig::default().max_estimated_states),
         }
@@ -85,6 +89,7 @@ impl CompileArgs {
             config.max_estimated_states = m;
         }
         config.merge_repetitions = !self.no_merge;
+        config.decompose_unbounded = self.decompose_unbounded;
         if let Some(n) = check::regime().byte_class_min_states {
             config.byte_class_min_states = n;
         }
@@ -96,7 +101,7 @@ impl CompileArgs {
     /// Without `--unroll-limit` or `--no-merge`, these are the three the
     /// test suite and the fuzzers use: default unrolling, unrolling off,
     /// and unrolling and merging off.  Either flag selects that single
-    /// configuration instead.
+    /// configuration instead.  `--decompose-unbounded` applies to each.
     pub(crate) fn check_configs(&self) -> Vec<RegexConfig> {
         if self.unroll_limit.is_some() || self.no_merge {
             return vec![self.config()];
@@ -107,6 +112,7 @@ impl CompileArgs {
                 CompileArgs {
                     unroll_limit: unroll,
                     no_merge: !merge,
+                    decompose_unbounded: self.decompose_unbounded,
                     max_states: self.max_states,
                 }
                 .config()
@@ -123,6 +129,9 @@ impl CompileArgs {
         }
         if self.no_merge {
             args.push("--no-merge".into());
+        }
+        if self.decompose_unbounded {
+            args.push("--decompose-unbounded".into());
         }
         if let Some(m) = self.max_states {
             args.extend(["--max-states".into(), m.to_string()]);
