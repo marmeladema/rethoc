@@ -92,7 +92,8 @@ form `estimate_nfa_states` counts and `try_unroll` builds, so an unrolled
 `X{n,}` does not change.  Tests check that the result is what the written
 `X{n-1}X+` compiles to, except where the parser or `hir_optimize` rewrite
 one of the two written forms and not the other (a body that is `Y?`, `Y*`
-or `Y+`, or only assertions); there only the matching is checked.
+or `Y+`, or more than 16 distinct zero-width pieces); there only the
+matching is checked.
 
 ## Commands
 

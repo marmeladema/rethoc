@@ -2574,10 +2574,11 @@ mod tests {
 
     #[test]
     fn test_check_break_deferred_soundness_rejects_mixed() {
-        // Pattern from Bug 53: ^.{7,8}\B(\b)?a{0,2}$
+        // Pattern from Bug 53: ^.{7,8}\B(?:\b|c)?a{0,2}$ (the post-mortem's
+        // `(\b)?` is removed before compilation, `hir_optimize`).
         // The break path from c0 goes through \B to a mixed topology
         // (consuming a{0,2} + $ → Match).
-        let regex = build_regex_unroll(r"^.{7,8}\B(\b)?a{0,2}$", 0);
+        let regex = build_regex_unroll(r"^.{7,8}\B(?:\b|c)?a{0,2}$", 0);
         let analysis = regex
             .tier3_analysis
             .as_ref()
@@ -2721,8 +2722,10 @@ mod tests {
     fn test_assertion_set_walk_keeps_minimal_sets() {
         // `y` is reached through `\b` alone or through `\b\B`.  The second
         // path needs a superset of the first path's assertions, so it
-        // adds nothing.
-        let re = build_regex_unroll("x{2,3}\\b(\\B|)y", 0);
+        // adds nothing.  The `z` branch keeps the group: `(\B|)` alone
+        // matches what the empty regex does and is removed before
+        // compilation (`hir_optimize`).
+        let re = build_regex_unroll("x{2,3}\\b(\\B|z|)y", 0);
         let reached = consuming_by_assertion_set(
             &[first_break_out(&re)],
             &re.states.0,
@@ -2731,10 +2734,15 @@ mod tests {
         .unwrap();
         let word = assert_states(&re, crate::AssertKind::WordAscii);
         assert_eq!(word.len(), 1);
-        assert_eq!(reached.len(), 1, "{reached:?}");
-        assert_eq!(reached[0].origin, literal_states(&re, b'y')[0]);
-        assert_eq!(reached[0].asserts, word);
-        assert_eq!(reached[0].entered, None);
+        assert_eq!(
+            assert_states(&re, crate::AssertKind::WordAsciiNegate).len(),
+            1
+        );
+        let y = literal_states(&re, b'y')[0];
+        let at_y: Vec<_> = reached.iter().filter(|r| r.origin == y).collect();
+        assert_eq!(at_y.len(), 1, "{reached:?}");
+        assert_eq!(at_y[0].asserts, word);
+        assert_eq!(at_y[0].entered, None);
 
         // Two different assertions in front of the same state are
         // alternatives: both sets are kept.
@@ -2752,19 +2760,23 @@ mod tests {
 
     #[test]
     fn test_assertion_set_walk_is_bounded() {
-        // Each `(\b|\B)` doubles the number of incomparable assertion
+        // Each `(\b|\B|z)` doubles the number of incomparable assertion
         // sets in front of `y`.  Three groups give eight, which is the
-        // limit; four give sixteen and the walk gives up.
-        let three = build_regex_unroll("x{2,3}(\\b|\\B)(\\b|\\B)(\\b|\\B)y", 0);
+        // limit; four give sixteen and the walk gives up.  The `z` branch
+        // keeps the groups apart: identical zero-width groups next to each
+        // other would be merged into one before compilation.
+        let three = build_regex_unroll("x{2,3}(\\b|\\B|z)(\\b|\\B|z)(\\b|\\B|z)y", 0);
         let reached = consuming_by_assertion_set(
             &[first_break_out(&three)],
             &three.states.0,
             crate::AssertKind::is_dfa_deferrable,
         )
         .expect("eight sets are within the bound");
-        assert_eq!(reached.len(), MAX_ASSERT_SETS_PER_STATE);
+        let y = literal_states(&three, b'y')[0];
+        let at_y = reached.iter().filter(|r| r.origin == y).count();
+        assert_eq!(at_y, MAX_ASSERT_SETS_PER_STATE, "{reached:?}");
 
-        let four = build_regex_unroll("x{2,3}(\\b|\\B)(\\b|\\B)(\\b|\\B)(\\b|\\B)y", 0);
+        let four = build_regex_unroll("x{2,3}(\\b|\\B|z)(\\b|\\B|z)(\\b|\\B|z)(\\b|\\B|z)y", 0);
         assert!(
             consuming_by_assertion_set(
                 &[first_break_out(&four)],

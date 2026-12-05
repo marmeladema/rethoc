@@ -8994,6 +8994,11 @@ mod tests {
         // caused a fragment-stack underflow panic during compilation.
         // The inner {0,0} produces Empty (no postfix output), but the
         // outer ? / * pushed RepeatZeroOne expecting a fragment.
+        //
+        // `hir_optimize` now removes `(.{0,0}?)?` from the pattern, so
+        // the empty repetition only reaches the compiler through
+        // `RegexBuilder::build`: see
+        // `test_zero_zero_rep_nested_unoptimized_hir`.
         test_zero_zero_rep_nested {
             pattern: r"^(.{0,0}?)?((a?a?)?(a?a?)?)?$",
             memory: 1252,
@@ -12148,9 +12153,14 @@ mod tests {
         // unsupported by Tier 3's effect model.  The pattern falls back
         // to NFA/Tier 4.  With default unrolling, a{0,2} is unrolled
         // and the topology is pure, so Tier 1 handles it.
+        // The optional `\b` is written `(?:\b|c)?`: a bare `(\b)?` matches
+        // what the empty regex does and is removed before compilation
+        // (`hir_optimize`), which loses the path this entry is about.  On
+        // inputs without `c` the two are the same, and the engine before
+        // the fix still fails on this form.
         test_bug53_mixed_post_assert_topology {
-            pattern: r"^.{7,8}\B(\b)?a{0,2}$",
-            memory: 1354,
+            pattern: r"^.{7,8}\B(?:\b|c)?a{0,2}$",
+            memory: 1422,
             min_tier: 1,
             inputs: [
                 ("aaaaaaaa", true),         // .{7} + \B(word→word) + skip \b + a{1} + $
@@ -12265,9 +12275,14 @@ mod tests {
         // for the second arrival, and the dedup merged entries by key
         // only, losing the ungated path.  Without the ungated seed,
         // c1 was never seeded and the match was missed.
+        // The optional `\b` is written `(?:\b|c)?`: a bare `(\b)?` matches
+        // what the empty regex does and is removed before compilation
+        // (`hir_optimize`), which loses the path this entry is about.  On
+        // inputs without `c` the two are the same, and the engine before
+        // the fix still fails on this form.
         test_tier3_break_seed_ungated_or_path {
-            pattern: r"^a{1,2}(\b)?.{4,16}$",
-            memory: 1558,
+            pattern: r"^a{1,2}(?:\b|c)?.{4,16}$",
+            memory: 1626,
             min_tier: 1,
             inputs: [
                 ("aaaaa", true),               // a{1} + skip \b + .{4} = 5 bytes
@@ -12341,9 +12356,16 @@ mod tests {
         // causing OOM during deferred assertion resolution.
         //
         // Fix: add a `visited` bitvec to both epsilon walk functions.
+        //
+        // The loop has a consuming branch, `(?:b|\b|\B)*`, as in the
+        // original pattern of the post-mortem: `(\b|\B)*` alone matches what
+        // the empty regex does and is removed before compilation
+        // (`hir_optimize`).  The engine before the fix runs out of memory on
+        // Tier 3 with unrolling off on every input below with a `b` after
+        // two or more `a`s.
         test_epsilon_cycle_assert_oom {
-            pattern: r"^a{2,5}(\b|\B)*b$",
-            memory: 1218,
+            pattern: r"^a{2,5}(?:b|\b|\B)*$",
+            memory: 1252,
             min_tier: 1,
             inputs: [
                 ("aab", true),
@@ -12352,7 +12374,7 @@ mod tests {
                 ("aaaaab", true),
                 ("ab", false),       // too few a's
                 ("aaaaaab", false),   // too many a's
-                ("aa", false),        // no trailing b
+                ("aa", true),         // the loop may take no b
                 ("", false),
             ],
         }
@@ -12900,9 +12922,14 @@ mod tests {
         // contradictory).
         // Fix: track minimum deferred length per node and re-explore when
         // a shorter path is found.
+        // The optional `\b` is written `(?:\b|c)?`: a bare `(\ba{0,0})?` matches
+        // what the empty regex does and is removed before compilation
+        // (`hir_optimize`), which loses the path this entry is about.  On
+        // inputs without `c` the two are the same, and the engine before
+        // the fix still fails on this form.
         test_tier3_deferred_path_shortcut {
-            pattern: r"^.{7,36}\B(\ba{0,0})?((a?a?)?(a?a?)?)?$",
-            memory: 1497,
+            pattern: r"^.{7,36}\B(?:\b|c)?((a?a?)?(a?a?)?)?$",
+            memory: 1569,
             min_tier: 2,
             inputs: [
                 ("aaaaaaaa", true),         // Bug 49: 8 a's, false negative
@@ -16170,6 +16197,51 @@ mod tests {
         }
     }
 
+    /// A pattern's HIR as regex-syntax gives it, before `hir_optimize`:
+    /// what a caller of [`RegexBuilder::build`] may pass.
+    fn parse_hir_unoptimized(pattern: &str) -> Hir {
+        use regex_syntax::ast::parse::ParserBuilder;
+        use regex_syntax::hir::translate::TranslatorBuilder;
+        let ast = ParserBuilder::new()
+            .build()
+            .parse(pattern)
+            .expect("pattern parses");
+        TranslatorBuilder::new()
+            .unicode(false)
+            .utf8(false)
+            .dot_matches_new_line(true)
+            .build()
+            .translate(pattern, &ast)
+            .expect("pattern translates")
+    }
+
+    /// Bug 11 with the empty repetition still in the HIR: `hir_optimize`
+    /// removes it from a pattern, `RegexBuilder::build` takes any HIR.
+    #[test]
+    fn test_zero_zero_rep_nested_unoptimized_hir() {
+        let pattern = r"^(.{0,0}?)?((a?a?)?(a?a?)?)?$";
+        let hir = parse_hir_unoptimized(pattern);
+        assert_ne!(
+            hir,
+            super::parse_hir(pattern).expect("pattern parses"),
+            "the unoptimized HIR keeps the empty repetition"
+        );
+        let oracle = regex::bytes::Regex::new(&format!("(?s-u){pattern}"))
+            .expect("regex crate should parse pattern");
+        let haystacks = crate::hir_optimize::tests::small_haystacks();
+        for config in decompose_configs(false) {
+            let label = format!(
+                "unoptimized HIR unroll={} merge={}",
+                config.max_unroll_states, config.merge_repetitions
+            );
+            let re = RegexBuilder::with_config(config)
+                .build(&hir)
+                .expect("builds");
+            test_generated(pattern, &re, &oracle, &haystacks, &label, false);
+            test_auto(pattern, &re, &oracle, &[], &haystacks, &label);
+        }
+    }
+
     // -------------------------------------------------------------------
     // estimate_nfa_states unit tests
     // -------------------------------------------------------------------
@@ -16222,14 +16294,14 @@ mod tests {
             // ── Adversarial / edge cases ──
             // Zero-count repetitions
             (".{0,0}", 0),          // fixed 0 × 1 = 0
-            ("(.{0,0})?", 0),       // inner=0 → early return 0
+            ("(.{0,0})?", 0),       // removed by hir_optimize (unoptimized below)
             ("(.{0,0}){5}", 0),     // inner=0 → early return 0
-            ("(a{0,0}b{0,0})?", 0), // concat of two zeros = 0 inner
+            ("(a{0,0}b{0,0})?", 0), // same
             ("(a{1,2}){0,0}", 0),   // outer fixed 0 × inner
             ("(.{0,1}){0,0}", 0),   // same
             // Plus/star of empty body
             ("(?:a{0,0})+", 0), // inner=0 → early return 0
-            ("(a{0,0})*", 0),   // inner=0 → early return 0
+            ("(a{0,0})*", 0),   // removed by hir_optimize (unoptimized below)
             // Degenerate fixed repetitions
             ("a{1,1}", 1),      // fixed: 1 × 1
             ("a{1,1}{1,1}", 1), // stacked: 1 × (1 × 1)
@@ -16264,6 +16336,18 @@ mod tests {
                 estimate, expected,
                 "estimate_nfa_states mismatch for `{pattern}`: got {estimate}, expected {expected}"
             );
+        }
+
+        // Repetitions of an empty body, which `hir_optimize` removes from a
+        // pattern but `RegexBuilder::build` may be given: inner = 0 →
+        // early return 0.
+        for pattern in ["(.{0,0})?", "(a{0,0}b{0,0})?", "(a{0,0})*"] {
+            let hir = parse_hir_unoptimized(pattern);
+            assert!(
+                matches!(hir.kind(), HirKind::Capture(_) | HirKind::Repetition(_)),
+                "`{pattern}`: {hir:?}"
+            );
+            assert_eq!(RegexBuilder::estimate_nfa_states(&hir), 0, "`{pattern}`");
         }
     }
 
@@ -16304,21 +16388,24 @@ mod tests {
         ("(?i)k{3,}", "(?i)k{2}k+"),
         ("x[a-z]{40,}y", "x[a-z]{39}[a-z]+y"),
         ("(?:ab|c){20,}d", "(?:ab|c){19}(?:ab|c)+d"),
+        // Bodies of assertions only: the parser reduces `X{n,}` to one `X`,
+        // and `hir_optimize` dedupes the written `XX+` (or drops it, for a
+        // body that matches empty everywhere) to the same, for a body of at
+        // most 16 distinct zero-width pieces.
+        (r"(?:\b){2,}x", r"(?:\b)(?:\b)+x"),
+        (r"(?:^){2,}x", r"(?:^)(?:^)+x"),
+        (r"(?:\b\B){3,}x", r"(?:\b\B){2}(?:\b\B)+x"),
+        (r"(?:(?:\b)?){2,}x", r"(?:(?:\b)?)(?:(?:\b)?)+x"),
     ];
 
     /// `X{n,}` whose written `X{n-1}X+` the parser or `hir_optimize`
     /// rewrite differently from `X{n,}` itself, so the results differ in
     /// shape, not in what they match; only the matching is checked.
-    /// - A body of assertions only: the parser reduces `X{n,}` to one `X`.
     /// - A body `Y?`, `Y*` or `Y+`: `hir_optimize` merges it into a written
     ///   `+` (`(?:Y+)+` is `Y+`), not into `{n,}`.
     /// - A body that is a counted repetition, behind the same one: in the
     ///   written form the two are adjacent and merged.
     const DECOMPOSE_MATCH_ONLY: &[&str] = &[
-        r"(?:\b){2,}x",
-        r"(?:^){2,}x",
-        r"(?:\b\B){2,}x",
-        r"(?:(?:\b)?){2,}x",
         "(?:e?){2,}d",
         "(?:e*){3,}d",
         "(?:e+){2,}d",
@@ -16577,6 +16664,53 @@ mod tests {
                     pattern, &config, &re, &oracle, &inputs, &generated, &label,
                 );
                 tier3.finish(pattern);
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------
+    // hir_optimize: zero-width rules
+    // -------------------------------------------------------------------
+
+    /// Every engine but Tier 3 (unsound, never selected) against the
+    /// `regex` crate on the patterns the zero-width rules of
+    /// `hir_optimize` rewrite, in the three configurations of
+    /// `match_tests!`, on every haystack over `a`, space and `\n` up to
+    /// length 4.  `hir_optimize` checks the rewrite against the `regex`
+    /// crate; this checks that the engines build and run it correctly.
+    #[test]
+    fn test_zero_width_rewrites_on_every_engine() {
+        use crate::hir_optimize::tests::{rewritten_zero_width_patterns, small_haystacks};
+        let haystacks = small_haystacks();
+        for pattern in rewritten_zero_width_patterns() {
+            let oracle = regex::bytes::Regex::new(&format!("(?s-u){pattern}"))
+                .expect("regex crate should parse pattern");
+            for config in decompose_configs(false) {
+                let label = format!(
+                    "unroll={} merge={}",
+                    config.max_unroll_states, config.merge_repetitions
+                );
+                let re = build_regex_with_config(&pattern, config.clone());
+                test_generated(&pattern, &re, &oracle, &haystacks, &label, false);
+                test_auto(&pattern, &re, &oracle, &[], &haystacks, &label);
+                crate::grouped_nfa::tests::check_match_test_build(
+                    &pattern,
+                    &config,
+                    &re,
+                    &oracle,
+                    &[],
+                    &haystacks,
+                    &label,
+                );
+                crate::grouped_nfa::sparse::tests::check_match_test_build(
+                    &pattern,
+                    &config,
+                    &re,
+                    &oracle,
+                    &[],
+                    &haystacks,
+                    &label,
+                );
             }
         }
     }
