@@ -1526,9 +1526,11 @@ fn skipping_while_idle_keeps_results() {
         (r"x(a|aa){2,5}\b", &[b"x", b"xaa", b"xaaa ", b"xaaq", b"xa"]),
         ("(ab|cd){1,8}e", &[b"ab", b"abcde", b"cdcdcde", b"e"]),
         ("[a-c]{2,4}x", &[b"ab", b"abcx", b"cx", b"aaaaax"]),
+        // An assertion in the start closure: `(?m:^)?` alone would be
+        // removed before compilation (`hir_optimize`), hence the `b`.
         (
-            r"(?m:^)?a{2,3}(?m:$)",
-            &[b"aa", b"aa\n", b"aaaa\n", b"\naa"],
+            r"(?:(?m:^)|b)a{2,3}(?m:$)",
+            &[b"aa", b"aa\n", b"aaaa\n", b"\naa", b"baa\n", b"bbaa"],
         ),
     ];
     let mut rng = Rng(0x5eed);

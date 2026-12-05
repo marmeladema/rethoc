@@ -417,6 +417,8 @@ fn tier1_assert() -> Vec<SweepRun> {
         r"\b{end}",
     ];
     let mut patterns = Vec::new();
+    // With `first == second` the pair is one assertion: `hir_optimize`
+    // removes the repeat.
     for first in ASSERTIONS {
         for second in ASSERTIONS {
             patterns.extend([
@@ -445,7 +447,9 @@ fn tier1_assert() -> Vec<SweepRun> {
             r"\n\b(?Rm:^)a",
             r"\r(?Rm:$)(?m:$)\n",
             // Triples: both resolution phases must preserve the boundary.
-            r"\B(?Rm:^)\B",
+            // A repeated assertion, as in `\B(?Rm:^)\B`, is removed before
+            // compilation (`hir_optimize`).
+            r"\B(?Rm:^)(?m:$)",
             r"\b(?Rm:^)\b{start}a",
             r"a\b{end}(?Rm:$)$",
             r"\r(?Rm:^)\B$",

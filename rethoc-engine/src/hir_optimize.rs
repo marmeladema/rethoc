@@ -28,6 +28,26 @@
 //! 3. **Deduplicate alternation branches** — removes duplicate
 //!    sub-expressions and collapses multiple empty branches to one.
 //!
+//! 4. **Drop zero-width no-ops** — a sub-expression that only matches
+//!    the empty string (its assertions consume nothing) and that matches
+//!    it at every position whatever the assertions say, such as `\b?`,
+//!    `\b*`, `(?:\b^)*` or `(?:\b|)`, matches exactly what the empty
+//!    regex does, and is removed.  `regex-syntax` already reduces
+//!    `\b+`, `\b{2,}` to `\b` and `\b*` to `\b?`; this finishes the
+//!    job.  A sub-expression that matches the empty string only where an
+//!    assertion holds, such as `(?:\b|a)`, is not one: `(?:\b|a)*x`
+//!    matches `bx`, `(?:\b|a){2,}x` does not.
+//!
+//! 5. **Deduplicate zero-width runs** — in a concatenation, consecutive
+//!    zero-width sub-expressions all test the same position, so their
+//!    order does not matter and a repeated one tests nothing new:
+//!    `\b^\b` → `\b^`.  This is what makes a written `X(?:X)+` with a
+//!    zero-width `X` the same as `X{2,}`, which `regex-syntax` reduces
+//!    to `X`.  A new member is only compared with the last
+//!    [`MAX_RUN_COMPARISONS`] (16) of its run, to keep the pass linear:
+//!    past 16 distinct members, a repeat may be left in place (still
+//!    correct, only not reduced).
+//!
 //! The pass is bottom-up: children are optimized before their parents,
 //! so nested redundancies are caught in a single traversal.  The
 //! `regex_syntax` smart constructors (`Hir::concat`, `Hir::alternation`,
@@ -39,8 +59,14 @@ use std::mem;
 use regex_syntax::hir::{Hir, HirKind, Repetition};
 
 /// Optimize an HIR tree by stripping captures, collapsing nested
-/// quantifiers, and deduplicating alternation branches.
+/// quantifiers, deduplicating alternation branches, dropping zero-width
+/// no-ops and deduplicating zero-width runs.
 pub(crate) fn optimize(hir: Hir) -> Hir {
+    drop_zero_width_no_op(optimize_node(hir))
+}
+
+/// One node of [`optimize`], its children optimized first.
+fn optimize_node(hir: Hir) -> Hir {
     match hir.into_kind() {
         // Leaf nodes — pass through unchanged.
         HirKind::Empty => Hir::empty(),
@@ -55,7 +81,7 @@ pub(crate) fn optimize(hir: Hir) -> Hir {
         // constructor flatten/merge.
         HirKind::Concat(mut subs) => {
             optimize_children(&mut subs);
-            Hir::concat(subs)
+            dedup_zero_width_runs(Hir::concat(subs))
         }
 
         // Alternation — optimize children in place, deduplicate,
@@ -146,6 +172,81 @@ fn is_simple_quantifier(min: u32, max: Option<u32>) -> bool {
     matches!((min, max), (0, Some(1)) | (1, None) | (0, None))
 }
 
+/// Whether `hir` only ever matches the empty string: every match it has
+/// is zero-width, so it is a test on one position.  The property
+/// `regex-syntax` itself uses to cap repetitions of such expressions.
+fn is_zero_width(hir: &Hir) -> bool {
+    hir.properties().maximum_len() == Some(0)
+}
+
+/// Whether `hir` matches the empty string at every position of every
+/// haystack.  An assertion never does, even inside a repetition: only an
+/// empty expression, a repetition that may run zero times, and the
+/// concatenations and alternations built from those.
+fn matches_empty_everywhere(hir: &Hir) -> bool {
+    match hir.kind() {
+        HirKind::Empty => true,
+        HirKind::Literal(_) | HirKind::Class(_) | HirKind::Look(_) => false,
+        HirKind::Capture(cap) => matches_empty_everywhere(&cap.sub),
+        HirKind::Concat(subs) => subs.iter().all(matches_empty_everywhere),
+        HirKind::Alternation(subs) => subs.iter().any(matches_empty_everywhere),
+        HirKind::Repetition(rep) => rep.min == 0 || matches_empty_everywhere(&rep.sub),
+    }
+}
+
+/// `hir`, or the empty expression when `hir` is a zero-width no-op: it
+/// matches only the empty string, and matches it everywhere, so it
+/// matches exactly what the empty expression does.
+fn drop_zero_width_no_op(hir: Hir) -> Hir {
+    if !matches!(hir.kind(), HirKind::Empty)
+        && is_zero_width(&hir)
+        && matches_empty_everywhere(&hir)
+    {
+        Hir::empty()
+    } else {
+        hir
+    }
+}
+
+/// At most this many earlier members of a zero-width run are compared
+/// with a new one, so that a long run of distinct assertions costs time
+/// linear in its length.  Missing a duplicate only leaves it in place.
+const MAX_RUN_COMPARISONS: usize = 16;
+
+/// In a concatenation, drop every zero-width sub-expression equal to an
+/// earlier one of the same run (consecutive zero-width sub-expressions).
+///
+/// Sound because each member of a run only matches the empty string, at
+/// the one position the run is at: the run matches there when every
+/// member does, whatever their order, and a member that is already in it
+/// adds no condition.  The first occurrences keep their order.
+fn dedup_zero_width_runs(hir: Hir) -> Hir {
+    if !matches!(hir.kind(), HirKind::Concat(_)) {
+        return hir;
+    }
+    let HirKind::Concat(subs) = hir.into_kind() else {
+        unreachable!("checked above");
+    };
+    let mut kept: Vec<Hir> = Vec::with_capacity(subs.len());
+    // Index in `kept` of the first member of the current run.
+    let mut start = 0;
+    for sub in subs {
+        if !is_zero_width(&sub) {
+            kept.push(sub);
+            start = kept.len();
+        } else if !run_has(&kept[start..], &sub) {
+            kept.push(sub);
+        }
+    }
+    Hir::concat(kept)
+}
+
+/// Whether `run` holds `sub`, looking at its last
+/// [`MAX_RUN_COMPARISONS`] members only.
+fn run_has(run: &[Hir], sub: &Hir) -> bool {
+    run.iter().rev().take(MAX_RUN_COMPARISONS).any(|r| r == sub)
+}
+
 /// Remove duplicate branches from an alternation in place.
 ///
 /// Uses `Hir`'s `PartialEq` to detect equal sub-trees.  Preserves
@@ -162,7 +263,7 @@ fn dedup_branches(subs: &mut Vec<Hir>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Helper: parse a pattern to HIR (without optimization), then
@@ -361,5 +462,283 @@ mod tests {
     fn test_deep_capture_and_collapse() {
         // (((a?))?)? → a?
         assert_opt("(((a?)?)?)", "a?");
+    }
+
+    // ── Zero-width no-ops ──
+
+    #[test]
+    fn test_drop_zero_width_no_ops() {
+        for (input, expected) in [
+            (r"\b?x", "x"),
+            (r"\b*x", "x"),
+            (r"x\b?", "x"),
+            (r"(?:\b^)*x", "x"),
+            (r"(?:\b|^)?x", "x"),
+            (r"(?:\b|)x", "x"),
+            (r"(?:|\b)x", "x"),
+            (r"(?:\b|)+x", "x"),
+            (r"(?:\b?)+x", "x"),
+            (r"(?:\b?){3,}x", "x"),
+            (r"(?:\b{2,})?x", "x"),
+            (r"(?:\b){0,3}x", "x"),
+            (r"(?:(?:\b|$)?^?)x", "x"),
+            // The removal joins the literals around it.
+            (r"a(?:\b|)b", "ab"),
+            // A whole pattern that is a no-op is the empty regex.
+            (r"\b?", ""),
+            (r"(?:\b|$)*", ""),
+            // A no-op branch becomes the empty branch.
+            (r"(?:a|\b?)x", "(?:a|)x"),
+        ] {
+            assert_opt(input, expected);
+        }
+    }
+
+    /// A concatenation is a no-op only if all its members are.  Children
+    /// are optimized first, so the only concatenation the check sees with
+    /// a no-op member is one `regex-syntax` builds itself: the common
+    /// prefix it lifts out of an alternation, here `\b$` out of
+    /// `\b$|\b$^`, leaving `\b$(?:|^)`.  It holds the no-op `(?:|^)`
+    /// and is not one.  (A second pass would remove `(?:|^)`: the
+    /// alternation `regex-syntax` builds is not revisited.)
+    #[test]
+    fn test_concat_with_a_no_op_member_is_kept() {
+        assert_opt(r"(?:\b?\b$|\b$^)", r"\b$(?:|^)");
+    }
+
+    /// Expressions that match the empty string only where an assertion
+    /// holds, or that consume bytes, are not no-ops.
+    #[test]
+    fn test_keep_conditional_empty_matches() {
+        for pattern in [
+            r"\bx",
+            r"(?:\b|a)?x",
+            r"(?:\b|a)*x",
+            r"(?:\b|a){2,}x",
+            r"(?:\b|a)x",
+            r"(?:\b^)x",
+            r"(?:\b|$)x",
+            r"(?:a?\b)x",
+            r"(?:\ba?)*x",
+            r"a*\bx",
+        ] {
+            assert_opt(pattern, pattern);
+        }
+    }
+
+    // ── Zero-width runs ──
+
+    #[test]
+    fn test_dedup_zero_width_runs() {
+        for (input, expected) in [
+            (r"\b\bx", r"\bx"),
+            (r"x\b\b", r"x\b"),
+            (r"^^^x", "^x"),
+            (r"\b^\bx", r"\b^x"),
+            (r"\b^\b^x", r"\b^x"),
+            // The written `X(?:X)+` of a zero-width `X`: the `+` is reduced
+            // to one `X` by the parser, the concatenation is flattened.
+            (r"(?:\b^)(?:\b^)+x", r"\b^x"),
+            (r"(?:\b^){2,}x", r"\b^x"),
+            // Members are any zero-width expression, not only assertions.
+            (r"(?:\b|$)(?:\b|$)x", r"(?:\b|$)x"),
+            (r"(?:\b|$)\B(?:\b|$)x", r"(?:\b|$)\Bx"),
+            // A no-op in the middle goes first, then the run is one.
+            (r"\b(?:\b|)\bx", r"\bx"),
+            // Each run is deduplicated on its own.
+            (r"\b\ba\b\b", r"\ba\b"),
+        ] {
+            assert_opt(input, expected);
+        }
+    }
+
+    /// Members of different runs, different members, and the same
+    /// members in a different order are kept.
+    #[test]
+    fn test_keep_distinct_or_separated_zero_width() {
+        for pattern in [
+            r"\b\Bx",
+            r"^$",
+            r"\ba\bx",
+            r"\b(?:a|)\bx",
+            r"\b(?:a?)\bx",
+            r"\b(?:a|\b)\bx",
+            r"(?:a\b)(?:a\b)",
+            r"(?m:^)^x",
+            r"(?:\b|^)(?:^|\b)x",
+        ] {
+            assert_opt(pattern, pattern);
+        }
+    }
+
+    /// A run of distinct zero-width members longer than the comparison
+    /// window is left alone past the window, in linear time.
+    #[test]
+    fn test_dedup_zero_width_long_run() {
+        let looks = [
+            r"\b",
+            r"\B",
+            "^",
+            "$",
+            "(?m:^)",
+            "(?m:$)",
+            r"\b{start}",
+            r"\b{end}",
+        ];
+        // Two copies of eight distinct members, 20,000 times: within the
+        // window, every second copy goes.
+        let run: String = looks.concat().repeat(2);
+        let pattern = format!("x{}x", run.repeat(20_000));
+        let hir = opt(&pattern);
+        let HirKind::Concat(subs) = hir.kind() else {
+            panic!("expected a concatenation, got {hir:?}");
+        };
+        // `x`, the eight distinct members, `x`.
+        assert_eq!(subs.len(), 10, "{hir:?}");
+    }
+
+    /// A member is compared with the last [`MAX_RUN_COMPARISONS`] members
+    /// of its run: a repeat 16 members back goes, 17 back stays.
+    #[test]
+    fn test_dedup_zero_width_window() {
+        const LOOKS: [&str; 8] = [
+            r"\b",
+            r"\B",
+            "^",
+            "$",
+            "(?m:^)",
+            "(?m:$)",
+            r"\b{start}",
+            r"\b{end}",
+        ];
+        // Distinct zero-width members that are not single looks, so that
+        // there are more than 16: every alternation of two looks.
+        let mut members = Vec::new();
+        for (i, a) in LOOKS.iter().enumerate() {
+            for b in &LOOKS[i + 1..] {
+                members.push(format!("(?:{a}|{b})"));
+            }
+        }
+        assert!(members.len() > MAX_RUN_COMPARISONS);
+        for distinct in [MAX_RUN_COMPARISONS, MAX_RUN_COMPARISONS + 1] {
+            let run = members[..distinct].concat();
+            let pattern = format!("x{run}{}x", members[0]);
+            let HirKind::Concat(subs) = opt(&pattern).into_kind() else {
+                panic!("`{pattern}`: expected a concatenation");
+            };
+            let kept_repeat = distinct > MAX_RUN_COMPARISONS;
+            assert_eq!(
+                subs.len(),
+                distinct + 2 + usize::from(kept_repeat),
+                "`{pattern}`"
+            );
+        }
+    }
+
+    /// A grammar of zero-width expressions, wrapped in every quantifier,
+    /// next to another and on both sides of a piece that may consume.  It
+    /// mixes no-ops, members of runs and look-alikes that are neither.
+    /// Only the patterns that `optimize` rewrites are returned.
+    pub(crate) fn rewritten_zero_width_patterns() -> Vec<String> {
+        const ATOMS: [&str; 11] = [
+            r"\b",
+            r"\B",
+            "^",
+            "$",
+            "(?m:^)",
+            "(?m:$)",
+            r"\b{start}",
+            r"\b{end}",
+            r"\b^",
+            r"(?:\b|$)",
+            r"(?:\b|a)",
+        ];
+        const WRAPS: [&str; 9] = [
+            "{}",
+            "(?:{})?",
+            "(?:{})*",
+            "(?:{})+",
+            "(?:{}){2,}",
+            "(?:{}|)",
+            "(?:{}){0,3}",
+            "(?:{}|a)",
+            "(?:{})(?:{})+",
+        ];
+        let mut items: Vec<String> = ["a", " ", "a?", ""].map(String::from).into();
+        for atom in ATOMS {
+            for wrap in WRAPS {
+                items.push(wrap.replace("{}", atom));
+            }
+        }
+        let mut patterns = Vec::new();
+        for x in &items {
+            for y in &items {
+                patterns.push(format!("{x}{y}"));
+            }
+            // Two runs apart: a run ends at a piece that may consume.
+            for middle in ["a", "a?", "(?:a|)", " *"] {
+                for atom in ATOMS {
+                    patterns.push(format!("{x}{middle}{atom}"));
+                }
+            }
+        }
+        patterns.retain(|pattern| opt(pattern) != raw(pattern));
+        // Most patterns hold a no-op or a duplicate; the tests must reach them.
+        assert!(
+            patterns.len() > 5000,
+            "only {} patterns were rewritten",
+            patterns.len()
+        );
+        patterns
+    }
+
+    /// Every haystack over `a`, space and `\n` up to length 4.
+    pub(crate) fn small_haystacks() -> Vec<Vec<u8>> {
+        let mut haystacks: Vec<Vec<u8>> = vec![Vec::new()];
+        let mut level: Vec<Vec<u8>> = vec![Vec::new()];
+        for _ in 0..4 {
+            level = level
+                .iter()
+                .flat_map(|h| {
+                    b"a \n".iter().map(move |&b| {
+                        let mut h = h.clone();
+                        h.push(b);
+                        h
+                    })
+                })
+                .collect();
+            haystacks.extend(level.iter().cloned());
+        }
+        haystacks
+    }
+
+    /// Soundness against an independent oracle: every rewritten pattern of
+    /// [`rewritten_zero_width_patterns`] is printed back after optimization
+    /// and both are run by the `regex` crate on [`small_haystacks`],
+    /// searched and matched whole.  `lib.rs` runs every engine on them.
+    #[test]
+    fn test_zero_width_rewrites_match_the_oracle() {
+        let haystacks = small_haystacks();
+        for pattern in &rewritten_zero_width_patterns() {
+            let optimized = opt(pattern);
+            let printed = optimized.to_string();
+            for (original, rewritten) in [
+                (format!("(?s-u){pattern}"), printed.clone()),
+                (format!("(?s-u)^(?:{pattern})$"), format!("^(?:{printed})$")),
+            ] {
+                let original = regex::bytes::Regex::new(&original)
+                    .unwrap_or_else(|e| panic!("`{original}`: {e}"));
+                let rewritten = regex::bytes::Regex::new(&rewritten)
+                    .unwrap_or_else(|e| panic!("`{rewritten}` from `{pattern}`: {e}"));
+                for h in &haystacks {
+                    assert_eq!(
+                        original.is_match(h),
+                        rewritten.is_match(h),
+                        "`{original}` vs `{rewritten}` on {:?}",
+                        String::from_utf8_lossy(h)
+                    );
+                }
+            }
+        }
     }
 }

@@ -100,6 +100,8 @@ fn partition_answer(
 
 /// All ordered pairs exercise next-byte and EOF resolution, joins and cycles.
 /// Caches stay alive across both input changes and different compiled regexes.
+/// A pair of the same assertion is one assertion: `hir_optimize` removes the
+/// repeat.
 #[test]
 fn assertion_pairs_all_partitions_and_reused_memory() {
     let mut inputs = boundary_inputs();
