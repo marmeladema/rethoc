@@ -37,7 +37,8 @@ pub(crate) const MAX_TIER2_COUNTERS: usize = 64;
 // Differential counter (per-phase, ring-buffer deltas)
 // ---------------------------------------------------------------------------
 
-/// Differential counter for one phase of one counter.
+/// The instances of one phase of one counter, without the ring that holds
+/// the deltas between them.
 ///
 /// All instances in the same phase increment in lockstep.  We store only
 /// the oldest instance's absolute value and the count of active instances.
@@ -45,32 +46,171 @@ pub(crate) const MAX_TIER2_COUNTERS: usize = 64;
 /// ring buffer for cache-friendly FIFO access: dealloc pops from head,
 /// alloc pushes to tail, and both ends wrap around the same contiguous
 /// memory.
-#[derive(Clone, Debug)]
-struct DiffCounter {
+///
+/// The ring is an argument of every method that needs it and not a field,
+/// so this is four scalars that can be copied: [`DiffCounter`] keeps them
+/// next to the ring it owns, and [`LiveRun`] works on a copy in locals for
+/// a whole run of bytes.  Both go through the methods here, which are the
+/// only code that knows how instances are represented.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Instances {
     /// Absolute value of the oldest (highest-value) instance.
     oldest: u32,
     /// Number of active instances.
     count: u32,
     /// Sum of all deltas (oldest_value − youngest_value).
     total_delta: u32,
-    /// Ring buffer of delta values between consecutive instances.
-    /// Capacity is always a power of two.
-    ring: Vec<u32>,
-    /// Index of the oldest delta in `ring` (head of queue).
+    /// Index of the oldest delta in the ring (head of queue).
     head: u32,
-    /// Bitmask for fast modular indexing: `ring.len() - 1`.
-    mask: u32,
+}
+
+impl Instances {
+    /// No instance.
+    const EMPTY: Self = Self {
+        oldest: 0,
+        count: 0,
+        total_delta: 0,
+        head: 0,
+    };
+
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Youngest instance value.
+    #[inline(always)]
+    fn youngest(&self) -> u32 {
+        debug_assert!(self.count > 0);
+        self.oldest - self.total_delta
+    }
+
+    /// Mask for an index into `ring`, whose length is a power of two.
+    #[inline(always)]
+    fn mask(ring: &[u32]) -> u32 {
+        (ring.len() as u32).wrapping_sub(1)
+    }
+
+    /// The counter's increment, for a counter with bounds `min` and `max`:
+    /// every instance goes up by one (only the oldest value is stored),
+    /// and those that reached `max` are dropped.  Returns whether an
+    /// instance can break (oldest >= min); `false` without instances.
+    ///
+    /// Without an upper bound ([`UNBOUNDED`]) there is one instance (see
+    /// [`seed`](Self::seed)), whose value stops at `min`: past it no count
+    /// is observable, and nothing expires.
+    #[inline(always)]
+    fn increment(&mut self, ring: &[u32], min: u32, max: u32) -> bool {
+        if self.count == 0 {
+            return false;
+        }
+        if max == UNBOUNDED {
+            debug_assert_eq!(self.count, 1, "unbounded phase with several instances");
+            if self.oldest < min {
+                self.oldest += 1;
+            }
+            return self.oldest >= min;
+        }
+        self.oldest += 1;
+        let can_break = self.oldest >= min;
+        if can_break {
+            while self.count > 0 && self.oldest >= max {
+                self.dealloc_oldest(ring);
+            }
+        }
+        can_break
+    }
+
+    /// Deallocate the oldest instance.  Returns `true` if instances remain.
+    #[inline(always)]
+    fn dealloc_oldest(&mut self, ring: &[u32]) -> bool {
+        debug_assert!(self.count > 0);
+        self.count -= 1;
+        if self.count > 0 {
+            let d = ring[(self.head & Self::mask(ring)) as usize];
+            self.head = self.head.wrapping_add(1);
+            self.oldest -= d;
+            self.total_delta -= d;
+            true
+        } else {
+            self.total_delta = 0;
+            false
+        }
+    }
+
+    /// Whether a seed fits without a larger `ring`, for a counter whose
+    /// upper bound is `max`.  A counter without one never uses its ring.
+    #[inline(always)]
+    fn has_room(&self, ring: &[u32], max: u32) -> bool {
+        // `count` instances have `count - 1` deltas and the new one adds
+        // one, except the first, which needs none: `count` in both cases.
+        // One comparison; written as "empty, or fewer deltas than the
+        // ring holds" it compiled to twenty instructions on a seeding byte.
+        max == UNBOUNDED || self.count as usize <= ring.len()
+    }
+
+    /// Seed an instance with a given initial value, for a counter with
+    /// bounds `min` and `max`.  `ring` must have room for it
+    /// ([`has_room`](Self::has_room)).
+    #[inline(always)]
+    fn seed(&mut self, ring: &mut [u32], value: u32, min: u32, max: u32) {
+        if max != UNBOUNDED {
+            self.alloc_new_with_value(ring, value);
+        } else if self.count == 0 {
+            self.alloc_new_with_value(ring, value.min(min));
+        } else {
+            // Without an upper bound only the oldest instance of a
+            // phase is observable, so the new one is dropped:
+            // - every instance of the phase increments in lockstep, and
+            //   the break test reads the oldest value only;
+            // - nothing removes the oldest instance while keeping
+            //   younger ones: the only partial removal is the expiry at
+            //   `max` in `increment`, which an unbounded counter never
+            //   reaches; the resets clear a whole phase or every phase;
+            // - a seed is never larger than the phase's youngest value
+            //   (every seed, pre-seed and start seed has the value 0,
+            //   and `alloc_new_with_value` assumes the same), so the
+            //   oldest one dominates it.  Both stop at `min`, as an
+            //   instance started in an empty phase would.
+            debug_assert!(value.min(min) <= self.oldest);
+        }
+    }
+
+    /// Allocate a new instance with a given initial value (youngest).
+    /// `ring` must hold one more delta than the instances have.
+    #[inline(always)]
+    fn alloc_new_with_value(&mut self, ring: &mut [u32], value: u32) {
+        debug_assert!(self.count as usize <= ring.len());
+        if self.count == 0 {
+            self.oldest = value;
+            self.count = 1;
+            self.total_delta = 0;
+        } else {
+            let gap = self.youngest() - value;
+            let tail = self.head.wrapping_add(self.count - 1);
+            ring[(tail & Self::mask(ring)) as usize] = gap;
+            self.total_delta += gap;
+            self.count += 1;
+        }
+    }
+}
+
+/// Differential counter for one phase of one counter: its [`Instances`]
+/// and the ring buffer of their deltas.
+#[derive(Clone, Debug)]
+struct DiffCounter {
+    instances: Instances,
+    /// Ring buffer of delta values between consecutive instances.
+    /// Capacity is always a power of two (or zero before
+    /// [`reserve`](Self::reserve)).
+    ring: Vec<u32>,
 }
 
 impl DiffCounter {
     fn new() -> Self {
         Self {
-            oldest: 0,
-            count: 0,
-            total_delta: 0,
+            instances: Instances::EMPTY,
             ring: Vec::new(),
-            head: 0,
-            mask: 0,
         }
     }
 
@@ -83,93 +223,52 @@ impl DiffCounter {
         if self.ring.len() < cap {
             self.ring.resize(cap, 0);
         }
-        self.mask = (self.ring.len() as u32) - 1;
     }
 
     /// Double the ring buffer capacity, preserving existing contents
     /// in their correct logical order.
+    #[cold]
+    #[inline(never)]
     fn grow(&mut self) {
         let old_cap = self.ring.len();
         let new_cap = (old_cap * 2).max(4);
-        let old_mask = self.mask;
-        let head = self.head;
-        let n = self.count.saturating_sub(1) as usize; // number of deltas
+        let old_mask = Instances::mask(&self.ring);
+        let head = self.instances.head;
+        let n = self.instances.count.saturating_sub(1) as usize; // number of deltas
 
         let mut new_ring = vec![0u32; new_cap];
         for (i, dst) in new_ring[..n].iter_mut().enumerate() {
             *dst = self.ring[((head.wrapping_add(i as u32)) & old_mask) as usize];
         }
         self.ring = new_ring;
-        self.mask = (new_cap as u32) - 1;
-        self.head = 0;
+        self.instances.head = 0;
     }
 
-    /// Youngest instance value.
-    #[inline]
-    fn youngest(&self) -> u32 {
-        debug_assert!(self.count > 0);
-        self.oldest - self.total_delta
+    /// The counter's increment ([`Instances::increment`]).
+    #[inline(always)]
+    fn increment(&mut self, min: u32, max: u32) -> bool {
+        self.instances.increment(&self.ring, min, max)
     }
 
-    /// Increment all instances (only need to bump oldest).
-    #[inline]
-    fn increment_all(&mut self) {
-        debug_assert!(self.count > 0);
-        self.oldest += 1;
-    }
-
-    /// Deallocate the oldest instance.  Returns `true` if instances remain.
-    #[inline]
-    fn dealloc_oldest(&mut self) -> bool {
-        debug_assert!(self.count > 0);
-        self.count -= 1;
-        if self.count > 0 {
-            let d = self.ring[(self.head & self.mask) as usize];
-            self.head = self.head.wrapping_add(1);
-            self.oldest -= d;
-            self.total_delta -= d;
-            true
-        } else {
-            self.total_delta = 0;
-            false
+    /// Seed an instance with a given initial value ([`Instances::seed`]),
+    /// growing the ring if it is full.
+    #[inline(always)]
+    fn seed(&mut self, value: u32, min: u32, max: u32) {
+        if !self.instances.has_room(&self.ring, max) {
+            self.grow();
         }
-    }
-
-    /// Allocate a new instance with a given initial value (youngest).
-    #[inline]
-    fn alloc_new_with_value(&mut self, value: u32) {
-        if self.count == 0 {
-            self.oldest = value;
-            self.count = 1;
-            self.total_delta = 0;
-        } else {
-            // Number of deltas = count - 1 (before adding the new one).
-            // If the ring is full, grow it.
-            let num_deltas = (self.count - 1) as usize;
-            if num_deltas >= self.ring.len() {
-                self.grow();
-            }
-            let youngest_val = self.youngest();
-            let gap = youngest_val - value;
-            let tail = self.head.wrapping_add(self.count - 1);
-            self.ring[(tail & self.mask) as usize] = gap;
-            self.total_delta += gap;
-            self.count += 1;
-        }
+        self.instances.seed(&mut self.ring, value, min, max);
     }
 
     #[inline]
     fn is_empty(&self) -> bool {
-        self.count == 0
+        self.instances.is_empty()
     }
 
     /// Reset to empty state (ring buffer capacity retained).
     #[inline]
     fn clear(&mut self) {
-        self.oldest = 0;
-        self.count = 0;
-        self.total_delta = 0;
-        self.head = 0;
+        self.instances = Instances::EMPTY;
     }
 }
 
@@ -180,7 +279,7 @@ impl DiffCounter {
 /// [`CounterMeta::max`] of a counter with no upper bound (`X{n,}`).
 ///
 /// Such a counter keeps one saturating instance per phase instead of one
-/// per seed: see [`CounterState::seed`] and [`CounterState::increment`].
+/// per seed: see [`Instances::seed`] and [`Instances::increment`].
 const UNBOUNDED: u32 = u32::MAX;
 
 /// Per-counter metadata indexing into the flat phases array.
@@ -243,7 +342,7 @@ impl Tier2StateId {
     /// The successor is the DEAD state; the index bits are zero.
     const DEAD_TAG: u32 = 1 << 28;
     /// The edge crosses an increment or seeds a counter: it has to go
-    /// through [`Tier2DfaMatcher::step_inner`] even when no instance is
+    /// through [`Tier2DfaMatcher::step_counted`] even when no instance is
     /// live.  Set on [`Transition::no_break`] only.
     const EFFECT_TAG: u32 = 1 << 27;
     /// Largest untagged value, and the mask of the index bits.
@@ -697,9 +796,8 @@ impl CounterState {
     /// Increment the active phase of counter `c_idx`.
     /// Returns `true` if any instance can break (oldest >= min).
     ///
-    /// An unbounded counter's phase holds one instance (see
-    /// [`seed`](Self::seed)), whose value stops at `min`: past it no count
-    /// is observable, and nothing expires.
+    /// What the increment does to the instances, also for a counter
+    /// without an upper bound, is [`Instances::increment`].
     #[inline(always)]
     fn increment(&mut self, c_idx: usize) -> bool {
         let m = &self.meta[c_idx];
@@ -709,22 +807,9 @@ impl CounterState {
         if phase.is_empty() {
             return false;
         }
-        if m.max == UNBOUNDED {
-            debug_assert_eq!(phase.count, 1, "unbounded phase with several instances");
-            if phase.oldest < m.min {
-                phase.increment_all();
-            }
-            return phase.oldest >= m.min;
-        }
-        phase.increment_all();
-        let can_break = phase.oldest >= m.min;
-        if can_break {
-            while !phase.is_empty() && phase.oldest >= m.max {
-                phase.dealloc_oldest();
-            }
-            if phase.is_empty() {
-                self.live_count -= 1;
-            }
+        let can_break = phase.increment(m.min, m.max);
+        if phase.is_empty() {
+            self.live_count -= 1;
         }
         can_break
     }
@@ -777,31 +862,12 @@ impl CounterState {
             m.active_phase - 1
         };
         let phase_idx = m.phase_start + target_phase;
+        let (min, max) = (m.min, m.max);
         let phase = &mut self.phases[phase_idx];
-        if m.max == UNBOUNDED {
-            if phase.is_empty() {
-                phase.alloc_new_with_value(initial_value.min(m.min));
-                self.live_count += 1;
-            } else {
-                // Without an upper bound only the oldest instance of a
-                // phase is observable, so the new one is dropped:
-                // - every instance of the phase increments in lockstep, and
-                //   the break test reads the oldest value only;
-                // - nothing removes the oldest instance while keeping
-                //   younger ones: the only partial removal is the expiry at
-                //   `max` in `increment`, which an unbounded counter never
-                //   reaches; the resets clear a whole phase or every phase;
-                // - a seed is never larger than the phase's youngest value
-                //   (every seed, pre-seed and start seed has the value 0,
-                //   and `alloc_new_with_value` assumes the same), so the
-                //   oldest one dominates it.  Both stop at `min`, as an
-                //   instance started in an empty phase would.
-                debug_assert!(initial_value.min(m.min) <= phase.oldest);
-            }
-            return;
-        }
+        // A seed leaves the phase with an instance, whatever the counter:
+        // see `Instances::seed` for the one without an upper bound.
         let was_empty = phase.is_empty();
-        phase.alloc_new_with_value(initial_value);
+        phase.seed(initial_value, min, max);
         if was_empty {
             self.live_count += 1;
         }
@@ -813,6 +879,134 @@ impl CounterState {
     #[inline]
     fn has_live(&self) -> bool {
         self.live_count > 0
+    }
+
+    /// Whether the regex has exactly one counter and its body is one byte
+    /// long: a single phase then holds every instance, its clock never
+    /// moves, and [`LiveRun`] can follow the counter in locals.
+    fn is_single_phase(&self) -> bool {
+        matches!(&self.meta[..], [m] if m.num_phases == 1)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What an edge does to the counters
+// ---------------------------------------------------------------------------
+
+/// The counters of a regex, as an edge acts on them.
+///
+/// [`Transition::apply`] is written against this and is the only place
+/// that says what an edge does and in which order.  It is compiled once
+/// for [`CounterState`], which holds any number of counters and phases
+/// behind the cache, and once for [`OneCounter`], which is one phase of
+/// one counter in the locals of [`LiveRun::run`].
+trait EdgeCounters {
+    /// Add an instance with the given value to each counter listed, in
+    /// order.
+    fn seed_counters(&mut self, seeds: &[(CounterIdx, u32)]);
+    /// Increment the counters in `mask`.  Returns whether an instance of
+    /// one of them can break.
+    fn increment_counters(&mut self, mask: u64) -> bool;
+    /// Drop every instance of the counters in `mask`.
+    fn reset_counters(&mut self, mask: u64);
+    /// Drop the instances in the active phase of the counters in `mask`.
+    fn reset_active_phases(&mut self, mask: u64);
+    /// Move every counter's phase clock on by one byte.
+    fn advance_phases(&mut self);
+}
+
+impl Transition {
+    /// Take this edge: act on `counters`, and hand the successor it leads
+    /// to, with its tags, to `enter`.
+    ///
+    /// The successor is known once the increments are done and is handed
+    /// over there, not returned at the end: the caller puts it where it
+    /// belongs and nothing has to keep it across the resets and the seeds.
+    #[inline(always)]
+    fn apply<C: EdgeCounters>(&self, counters: &mut C, enter: impl FnOnce(Tier2StateId)) {
+        // Apply pre_seeds BEFORE the increment.
+        // These are resolved seeds (value 0, counted by the increment
+        // below) from Phase 1 deferred-assertion resolution on L=1 counter
+        // bodies.  The seed must be visible to the increment so the
+        // counter can break on this very transition.
+        counters.seed_counters(&self.pre_seeds);
+
+        // Process ALL counters that fire CInc on this transition, and
+        // select the DFA successor.
+        enter(if counters.increment_counters(self.counting_mask) {
+            self.with_break
+        } else {
+            self.no_break
+        });
+
+        // Apply counter_reset: clear instances for counters whose body
+        // was interrupted (no interior body NFA states in the successor).
+        counters.reset_counters(self.counter_reset);
+
+        // Apply phase_reset: clear the active phase of counters whose
+        // increment this transition does not cross.  Must run before the
+        // phase clock advances and before new instances are seeded into
+        // that phase.
+        counters.reset_active_phases(self.phase_reset);
+
+        // Advance active_phase for EVERY counter on EVERY byte.
+        // This keeps the phase clock synchronized with byte position.
+        counters.advance_phases();
+
+        // Seed new counter instances.
+        counters.seed_counters(&self.seeds);
+    }
+}
+
+impl EdgeCounters for CounterState {
+    #[inline(always)]
+    fn seed_counters(&mut self, seeds: &[(CounterIdx, u32)]) {
+        for &(counter, initial_value) in seeds {
+            let c_idx = counter.idx();
+            if c_idx < self.meta.len() {
+                self.seed(c_idx, initial_value);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn increment_counters(&mut self, mut mask: u64) -> bool {
+        let mut any_can_break = false;
+        while mask != 0 {
+            let c_idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1; // clear lowest set bit
+            if c_idx < self.meta.len() && self.increment(c_idx) {
+                any_can_break = true;
+            }
+        }
+        any_can_break
+    }
+
+    #[inline(always)]
+    fn reset_counters(&mut self, mut mask: u64) {
+        while mask != 0 {
+            let c_idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if c_idx < self.meta.len() {
+                self.reset_counter(c_idx);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn reset_active_phases(&mut self, mut mask: u64) {
+        while mask != 0 {
+            let c_idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if c_idx < self.meta.len() {
+                self.reset_active_phase(c_idx);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn advance_phases(&mut self) {
+        self.advance_all_phases();
     }
 }
 
@@ -841,6 +1035,10 @@ pub(crate) struct Tier2DfaCache {
     /// Whether [`settled_state`](Self::settled_state) may be used for the
     /// prepared regex.  Computed once in [`prepare`](Self::prepare).
     settle_enabled: bool,
+    /// Whether the prepared regex has the one shape [`LiveRun`] handles
+    /// ([`CounterState::is_single_phase`]).  Computed once in
+    /// [`prepare`](Self::prepare).
+    live_run_enabled: bool,
 }
 
 impl fmt::Debug for Tier2DfaCache {
@@ -864,6 +1062,7 @@ impl Tier2DfaCache {
             dead_transitions: Vec::new(),
             settled: Vec::new(),
             settle_enabled: false,
+            live_run_enabled: false,
         }
     }
 
@@ -1042,7 +1241,7 @@ impl Tier2DfaCache {
                 // Use follow_break=false: the CInc break path should NOT
                 // contribute to resolved_is_match.  Match via counter break
                 // is handled by the with_break DFA successor, gated by
-                // the counter condition in step_inner.
+                // the counter condition in step_counted.
                 let cr = self.epsilon_closure(
                     memory,
                     extra.into_iter(),
@@ -1381,6 +1580,7 @@ impl Tier2DfaCache {
         self.dead_transitions.resize_with(stride, Transition::empty);
         self.settled.clear();
         self.settle_enabled = false;
+        self.live_run_enabled = false;
     }
 
     #[inline]
@@ -1435,6 +1635,7 @@ impl Tier2DfaCache {
 
         // Initialize counter state (phases + metadata).
         self.counters.populate(&regex.counter_info);
+        self.live_run_enabled = self.counters.is_single_phase();
     }
 }
 
@@ -1573,6 +1774,197 @@ impl SearchStatus {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Live run (one counter, one-byte body)
+// ---------------------------------------------------------------------------
+
+/// One phase of one counter, held by value: what [`CounterState`] is to
+/// the general step when the regex has a single counter and its body is
+/// one byte long ([`CounterState::is_single_phase`]).  That phase is always
+/// the active one and its clock never moves.
+struct OneCounter<'a> {
+    instances: Instances,
+    /// The phase's ring of deltas; its length is a power of two.  It is
+    /// borrowed and cannot grow here: see [`can_take`](Self::can_take).
+    ring: &'a mut [u32],
+    /// The counter's bounds.
+    min: u32,
+    max: u32,
+}
+
+impl OneCounter<'_> {
+    /// Add an instance with this value, if `counter` is the one counter.
+    #[inline(always)]
+    fn seed(&mut self, counter: CounterIdx, value: u32) {
+        if counter.idx() == 0 {
+            self.instances.seed(self.ring, value, self.min, self.max);
+        }
+    }
+
+    /// Whether `t` is an edge to take here: the common kind, which does
+    /// no more than count, reset and seed one instance, and whose seed
+    /// fits in the ring.  [`DiffCounter`] grows its ring when one does not
+    /// fit; that, and the rarer edges, are left to the general step.
+    ///
+    /// The rarer edges would be handled correctly: the methods below are
+    /// complete.  Leaving them out is what makes the run short.  After
+    /// this test the compiler knows that two of the four lists and masks
+    /// [`Transition::apply`] goes through are empty and that the third has
+    /// at most one entry; without it the run was eighteen per cent longer
+    /// (`control_tier2_live_counter`).
+    #[inline(always)]
+    fn can_take(&self, t: &Transition) -> bool {
+        // Room is tested before the edge changes anything; its increment
+        // and its reset only make more.
+        t.pre_seeds.is_empty()
+            && t.phase_reset == 0
+            && match t.seeds.len() {
+                0 => true,
+                1 => self.instances.has_room(self.ring, self.max),
+                _ => false,
+            }
+    }
+}
+
+impl EdgeCounters for OneCounter<'_> {
+    #[inline(always)]
+    fn seed_counters(&mut self, seeds: &[(CounterIdx, u32)]) {
+        // No seed and one seed are spelled out: those are the lists
+        // `can_take` lets through, and a loop over a list known to hold
+        // at most one entry was still compiled as a loop.
+        match seeds {
+            [] => {}
+            &[(counter, value)] => self.seed(counter, value),
+            many => {
+                for &(counter, value) in many {
+                    self.seed(counter, value);
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn increment_counters(&mut self, mask: u64) -> bool {
+        mask & 1 != 0 && self.instances.increment(self.ring, self.min, self.max)
+    }
+
+    #[inline(always)]
+    fn reset_counters(&mut self, mask: u64) {
+        // As `CounterState::reset_counter`, an empty phase is left alone.
+        if mask & 1 != 0 && !self.instances.is_empty() {
+            self.instances = Instances::EMPTY;
+        }
+    }
+
+    #[inline(always)]
+    fn reset_active_phases(&mut self, mask: u64) {
+        self.reset_counters(mask);
+    }
+
+    #[inline(always)]
+    fn advance_phases(&mut self) {}
+}
+
+/// What [`LiveRun::run`] changes: the matcher's current state and the
+/// instances of the single phase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LiveState {
+    current: Tier2StateId,
+    instances: Instances,
+    /// An edge reported a match.
+    matched: bool,
+}
+
+/// Everything the scanning loop needs while an instance of the regex's
+/// only counter is live, when that counter's body is one byte long
+/// ([`CounterState::is_single_phase`]).
+///
+/// The general step reads all of its state through the matcher: the
+/// cache, the counter set, its two vectors, a phase, its ring.  Compiled,
+/// that is about 170 instructions and 50 loads per byte for work that
+/// needs five values, and more values alive at once than there are
+/// registers, so how fast it comes out depends on what the compiler
+/// spills.  Here the state is passed by value and unpacked into locals,
+/// and the only memory the loop reads is the input, the transition and
+/// the ring.
+///
+/// Only where the state lives differs.  What an edge does is
+/// [`Transition::apply`] on both paths, and what an operation does to the
+/// instances is [`Instances`]' methods.
+///
+/// The size is checked below: every word of it wants a register for the
+/// whole loop.
+struct LiveRun<'a> {
+    current: Tier2StateId,
+    counter: OneCounter<'a>,
+    /// [`Tier2DfaCache::transitions`] and its row length.
+    table: &'a [Transition],
+    stride: usize,
+    classes: &'a [u8; 256],
+    input: &'a [u8],
+}
+
+const _: () = assert!(size_of::<LiveRun>() <= 12 * size_of::<usize>());
+
+impl LiveRun<'_> {
+    /// Consume bytes of the input for as long as each one is taken exactly
+    /// as [`Tier2DfaMatcher::step_counted`] would take it, and return the
+    /// state after them and how many they were.
+    ///
+    /// Stops *before* a byte it does not handle, having changed nothing
+    /// for it: a transition that is not computed yet, or one that
+    /// [`OneCounter::can_take`] leaves out.  The caller takes that byte
+    /// through the general step.  Stops *after* a byte that ends the live run: a
+    /// match, the DEAD state, or no instance left.  What follows such a
+    /// byte needs the matcher and the cache (settling the state) and is
+    /// the caller's to do.
+    ///
+    /// Inlined into [`Tier2DfaMatcher::live_run`], its only caller, which
+    /// is not inlined itself: the state then goes from the matcher into
+    /// registers and back without a copy in between.
+    #[inline(always)]
+    fn run<const DIRECT: bool>(self) -> (LiveState, usize) {
+        let LiveRun {
+            mut current,
+            mut counter,
+            table,
+            stride,
+            classes,
+            input,
+        } = self;
+        let stride = if DIRECT { 256 } else { stride };
+        let mut matched = false;
+        let mut taken = 0;
+        while taken < input.len() {
+            let byte = input[taken];
+            let column = if DIRECT {
+                byte as usize
+            } else {
+                classes[byte as usize] as usize
+            };
+            let t = &table[current.idx() * stride + column];
+            if t.no_break == Tier2StateId::UNKNOWN || !counter.can_take(t) {
+                break;
+            }
+            t.apply(&mut counter, |next| {
+                current = next.as_current();
+                matched |= next.is_match();
+            });
+
+            taken += 1;
+            if matched || counter.instances.is_empty() || current.is_dead() {
+                break;
+            }
+        }
+        let state = LiveState {
+            current,
+            instances: counter.instances,
+            matched,
+        };
+        (state, taken)
+    }
+}
+
 /// Tier 2 DFA matcher with differential counters.
 pub struct Tier2DfaMatcher<'a> {
     cache: &'a mut Tier2DfaCache,
@@ -1587,6 +1979,9 @@ pub struct Tier2DfaMatcher<'a> {
     /// counter-body states may be dropped from the DFA state once no
     /// instance is live.
     settle: bool,
+    /// Copy of [`Tier2DfaCache::live_run_enabled`]: whether bytes consumed
+    /// with a live instance go through [`LiveRun`].
+    live_run: bool,
     prefilter: Prefilter,
 }
 
@@ -1626,6 +2021,7 @@ impl<'a> Tier2DfaMatcher<'a> {
             status: SearchStatus::from_match_flag(cache.inner.start_is_match),
             has_live_counters: has_live,
             settle: cache.settle_enabled,
+            live_run: cache.live_run_enabled,
             cache,
             memory,
             regex,
@@ -1672,32 +2068,124 @@ impl<'a> Tier2DfaMatcher<'a> {
         slot
     }
 
+    /// Take the byte of `input` at `at`, then as many of the bytes after it
+    /// as a live run can follow.  Returns how many those were.
+    ///
+    /// This is all of the general path that the scanning loops carry: the
+    /// lookup, and an edge that only moves the state.  An edge that goes
+    /// through the counters is a call ([`counted_run`](Self::counted_run))
+    /// that keeps the bytes after it for as long as an instance is live,
+    /// so a loop whose bytes take the fast path is the same code whatever
+    /// the counters need.
+    ///
+    /// The bytes after `at` are sliced on that branch only: sliced by the
+    /// caller, for every byte, it was three instructions per byte.
     #[inline(always)]
-    fn step(&mut self, byte: u8) {
+    fn advance<const DIRECT: bool>(&mut self, input: &[u8], at: usize) -> usize {
+        let byte = input[at];
         if self.current.is_dead() {
             self.step_from_dead(byte);
-            return;
+            return 0;
         }
 
-        let slot = self.ensure_transition(byte);
-        self.step_inner(slot)
+        let slot = if DIRECT {
+            self.ensure_transition_direct(byte)
+        } else {
+            self.ensure_transition(byte)
+        };
+        let t = &self.cache.transitions[slot];
+
+        // Fast path: non-counting, no seeds, no live counters.
+        if !t.no_break.has_effect() && !self.has_live_counters {
+            self.current = t.no_break.as_current();
+            self.status.record_match(t.no_break.is_match());
+            return 0;
+        }
+
+        self.counted_run::<DIRECT>(slot, &input[at + 1..])
     }
 
-    #[inline(always)]
-    fn step_direct(&mut self, byte: u8) {
-        if self.current.is_dead() {
-            self.step_from_dead(byte);
-            return;
+    /// Take the edge at `slot`, which goes through the counters, then the
+    /// bytes of `rest` for as long as an instance stays live.  Returns how
+    /// many those were.
+    ///
+    /// Out of line, and a loop: a stretch of live bytes is one call from
+    /// the scanning loop, where a call per byte cost eleven per cent on a
+    /// pattern with two counters (`tier2_overlap_mixed_lengths`).  The
+    /// general step keeps some thirty-five values in play; inlined into
+    /// the scanning loops, they shared those loops' registers and stack
+    /// frame, and the idle path changed with every edit to the step.
+    ///
+    /// It stops where the scanning loops have something else to do: with
+    /// no live instance (the idle run or the prefilter may apply), on DEAD
+    /// and when the search is over.
+    #[inline(never)]
+    fn counted_run<const DIRECT: bool>(&mut self, slot: usize, rest: &[u8]) -> usize {
+        if self.live_run {
+            self.counted_loop::<DIRECT, true>(slot, rest)
+        } else {
+            self.counted_loop::<DIRECT, false>(slot, rest)
         }
+    }
 
-        let slot = self.ensure_transition_direct(byte);
-        self.step_inner(slot)
+    /// The loop of [`counted_run`](Self::counted_run), which says with
+    /// `LIVE` whether [`live_run`](Self::live_run) is set.
+    ///
+    /// A constant, so that a regex without a live run gets a loop with no
+    /// call to it.  Tested per byte instead, the call was never taken for
+    /// such a regex and the instruction count was the same, yet the loop
+    /// ran eight per cent slower (`tier2_overlap_mixed_lengths`, 2.62 ms
+    /// against 2.39 ms).  Presumably what the general step keeps in
+    /// registers was arranged around a call that could happen between two
+    /// steps; only the timing was measured.
+    #[inline(always)]
+    fn counted_loop<const DIRECT: bool, const LIVE: bool>(
+        &mut self,
+        mut slot: usize,
+        rest: &[u8],
+    ) -> usize {
+        let mut taken = 0;
+        loop {
+            self.step_counted(slot);
+            if LIVE && self.goes_on_live(taken, rest) {
+                taken += self.live_run::<DIRECT>(&rest[taken..]);
+            }
+            // A byte the live run stopped at takes the general step.
+            if !self.goes_on_live(taken, rest) {
+                return taken;
+            }
+            let byte = rest[taken];
+            slot = if DIRECT {
+                self.ensure_transition_direct(byte)
+            } else {
+                self.ensure_transition(byte)
+            };
+            taken += 1;
+        }
+    }
+
+    /// Whether [`counted_run`](Self::counted_run) has a next byte: one is
+    /// left after the first `taken` of `rest`, an instance is live, and
+    /// neither DEAD nor the end of the search hands over to the caller.
+    #[inline(always)]
+    fn goes_on_live(&self, taken: usize, rest: &[u8]) -> bool {
+        taken < rest.len()
+            && self.has_live_counters
+            && self.status == SearchStatus::Searching
+            && !self.current.is_dead()
+    }
+
+    /// Take one byte through the general path, as the scanning loops do
+    /// for a byte no run consumes.
+    #[cfg(test)]
+    fn step(&mut self, byte: u8) {
+        self.advance::<false>(&[byte], 0);
     }
 
     /// Follow cached untagged edges from the current state and return how
     /// many bytes of `input` they consumed.  Stops at the first byte whose
     /// edge carries a tag (missing, DEAD, match, counting or seeding);
-    /// [`step`](Self::step) takes that one.
+    /// [`advance`](Self::advance) takes that one.
     ///
     /// Must only be called with no live counter instance and a current
     /// state other than DEAD.  The current state and the table live in
@@ -1744,89 +2232,71 @@ impl<'a> Tier2DfaMatcher<'a> {
         taken
     }
 
-    /// Apply the cached edge.
+    /// Take bytes of `input` through [`LiveRun`] and return how many it
+    /// consumed.  Afterwards the matcher is where [`advance`](Self::advance) on
+    /// each of them would have left it; a byte the run stopped at, if the
+    /// matcher is still live on a state other than DEAD, needs that step.
+    ///
+    /// Must only be called when [`live_run`](Self::live_run) is set, with a
+    /// live instance, a current state other than DEAD and the search still
+    /// on.
+    ///
+    /// Not inlined, and the run is inlined into it: the run's code then
+    /// does not depend on its caller.  That is
+    /// [`counted_run`](Self::counted_run), after an edge that went through
+    /// the counters; the scanning loops never test for it before a byte.
+    /// Such a test at the top of `chunk_prefilter`'s loop, even with this
+    /// out of line, made its idle path seven instructions per byte longer
+    /// (`tier2_dense_candidates`, where no instance is ever live).
+    #[inline(never)]
+    fn live_run<const DIRECT: bool>(&mut self, input: &[u8]) -> usize {
+        debug_assert!(self.live_run && self.has_live_counters && !self.current.is_dead());
+        debug_assert_eq!(self.status, SearchStatus::Searching);
+        let cache = &mut *self.cache;
+        let meta = &cache.counters.meta[0];
+        debug_assert_eq!((meta.num_phases, meta.active_phase), (1, 0));
+        let phase = &mut cache.counters.phases[meta.phase_start];
+        debug_assert!(phase.ring.len().is_power_of_two());
+        debug_assert!(!phase.is_empty() && cache.counters.live_count == 1);
+        let run = LiveRun {
+            current: self.current,
+            counter: OneCounter {
+                instances: phase.instances,
+                ring: &mut phase.ring,
+                min: meta.min,
+                max: meta.max,
+            },
+            table: &cache.transitions,
+            stride: cache.stride,
+            classes: &self.regex.byte_classes,
+            input,
+        };
+        let (state, taken) = run.run::<DIRECT>();
+
+        phase.instances = state.instances;
+        let live = !state.instances.is_empty();
+        cache.counters.live_count = usize::from(live);
+        self.current = state.current;
+        self.has_live_counters = live;
+        self.status.record_match(state.matched);
+        // As at the end of `step_counted`.
+        if self.settle && !live && !self.current.is_dead() {
+            self.current = self.cache.settled_state(self.current, self.regex);
+        }
+        taken
+    }
+
+    /// The edge at `slot` when it goes through the counters: it counts or
+    /// seeds, or an instance is live.  It handles any number of counters
+    /// and phases; [`counted_run`](Self::counted_run) is its only caller.
     #[inline(always)]
-    fn step_inner(&mut self, slot: usize) {
-        let t = &self.cache.transitions[slot];
-
-        // Fast path: non-counting, no seeds, no live counters.
-        if !t.no_break.has_effect() && !self.has_live_counters {
-            self.current = t.no_break.as_current();
-            self.status.record_match(t.no_break.is_match());
-            return;
-        }
-
-        let mut any_can_break = false;
-
-        // Apply pre_seeds BEFORE counter_increment.
-        // These are resolved seeds (value 0, counted by the increment
-        // below) from Phase 1 deferred-assertion resolution on L=1 counter
-        // bodies.  The seed must be visible to the increment so the
-        // counter can break on this very transition.
-        for (counter, initial_value) in &t.pre_seeds {
-            let c_idx = counter.idx();
-            if c_idx < self.cache.counters.meta.len() {
-                self.cache.counters.seed(c_idx, *initial_value);
-            }
-        }
-
-        // Process ALL counters that fire CInc on this transition.
-        let mut mask = t.counting_mask;
-        while mask != 0 {
-            let c_idx = mask.trailing_zeros() as usize;
-            mask &= mask - 1; // clear lowest set bit
-            if c_idx < self.cache.counters.meta.len() && self.cache.counters.increment(c_idx) {
-                any_can_break = true;
-            }
-        }
-
-        // Select DFA successor and record match flags.
-        if any_can_break {
-            self.current = t.with_break.as_current();
-            self.status.record_match(t.with_break.is_match());
-        } else {
-            self.current = t.no_break.as_current();
-            self.status.record_match(t.no_break.is_match());
-        }
-
-        // Apply counter_reset: clear instances for counters whose body
-        // was interrupted (no interior body NFA states in the successor).
-        let mut mask = t.counter_reset;
-        while mask != 0 {
-            let c_idx = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            if c_idx < self.cache.counters.meta.len() {
-                self.cache.counters.reset_counter(c_idx);
-            }
-        }
-
-        // Apply phase_reset: clear the active phase of counters whose
-        // increment this transition does not cross.  Must run before the
-        // phase clock advances and before new instances are seeded into
-        // that phase.
-        let mut mask = t.phase_reset;
-        while mask != 0 {
-            let c_idx = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            if c_idx < self.cache.counters.meta.len() {
-                self.cache.counters.reset_active_phase(c_idx);
-            }
-        }
-
-        // Advance active_phase for EVERY counter on EVERY byte.
-        // This keeps the phase clock synchronized with byte position.
-        self.cache.counters.advance_all_phases();
-
-        // Seed new counter instances.
-        // Access seeds by index: each index yields a Copy tuple, so the
-        // temporary borrow on self.cache.transitions ends before we
-        // call seed_counter.
-        for (counter, initial_value) in &t.seeds {
-            let c_idx = counter.idx();
-            if c_idx < self.cache.counters.meta.len() {
-                self.cache.counters.seed(c_idx, *initial_value);
-            }
-        }
+    fn step_counted(&mut self, slot: usize) {
+        let cache = &mut *self.cache;
+        let (current, status) = (&mut self.current, &mut self.status);
+        cache.transitions[slot].apply(&mut cache.counters, |next| {
+            *current = next.as_current();
+            status.record_match(next.is_match());
+        });
 
         // Update has_live_counters flag.
         self.has_live_counters = self.cache.counters.has_live();
@@ -2020,18 +2490,14 @@ impl<'a> Tier2DfaMatcher<'a> {
                 let taken = self.idle_run::<DIRECT>(input);
                 input = &input[taken..];
             }
-            let Some((&byte, rest)) = input.split_first() else {
+            if input.is_empty() {
                 return;
-            };
-            if DIRECT {
-                self.step_direct(byte)
-            } else {
-                self.step(byte)
-            };
+            }
+            let taken = self.advance::<DIRECT>(input, 0);
             if self.status != SearchStatus::Searching {
                 return;
             }
-            input = rest;
+            input = &input[1 + taken..];
         }
     }
 
@@ -2055,12 +2521,11 @@ impl<'a> Tier2DfaMatcher<'a> {
                     return;
                 }
             }
-            if self.cache.stride == 256 {
-                self.step_direct(input[i]);
+            i += 1 + if self.cache.stride == 256 {
+                self.advance::<true>(input, i)
             } else {
-                self.step(input[i]);
-            }
-            i += 1;
+                self.advance::<false>(input, i)
+            };
         }
     }
 
@@ -2103,7 +2568,8 @@ impl fmt::Debug for Tier2DfaMatcher<'_> {
         s.field("status", &self.status)
             .field("match_at_end", &self.match_at_end())
             .field("has_live_counters", &self.has_live_counters)
-            .field("settle", &self.settle);
+            .field("settle", &self.settle)
+            .field("live_run", &self.live_run);
         s.finish()
     }
 }
@@ -2153,6 +2619,7 @@ impl fmt::Display for Tier2DfaMatcher<'_> {
                 let phase_idx = meta.phase_start + meta.active_phase;
                 if phase_idx < self.cache.counters.phases.len() {
                     let dc = &self.cache.counters.phases[phase_idx];
+                    let dc = &dc.instances;
                     if dc.count > 0 && meta.max == UNBOUNDED {
                         // One instance standing for every younger one.
                         write!(
@@ -2194,6 +2661,20 @@ mod tests {
             pattern,
             RegexConfig {
                 max_unroll_states: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
+    /// As [`build`], with byte classes whatever the size of the regex:
+    /// the matcher then looks bytes up through their class.
+    fn build_with_byte_classes(pattern: &str) -> Regex {
+        Regex::with_config(
+            pattern,
+            RegexConfig {
+                max_unroll_states: 0,
+                byte_class_min_states: 0,
                 ..Default::default()
             },
         )
@@ -2305,6 +2786,219 @@ mod tests {
         let mut m = Tier2DfaMatcher::new(&mut cache, &mut memory, &re, analysis);
         m.chunk(input);
         f(&m)
+    }
+
+    // ── Live run ──
+
+    /// The parts of a matcher the live run and the general step both
+    /// maintain: state, status, live flag, and every phase's scalars and
+    /// deltas.
+    type LiveSnapshot = (
+        Tier2StateId,
+        SearchStatus,
+        (bool, usize),
+        Vec<(u32, u32, u32, u32, Vec<u32>)>,
+    );
+
+    fn live_snapshot(m: &Tier2DfaMatcher) -> LiveSnapshot {
+        let phases = m
+            .cache
+            .counters
+            .phases
+            .iter()
+            .map(|p| {
+                let ring = &p.ring;
+                let p = &p.instances;
+                let deltas = (0..p.count.saturating_sub(1))
+                    .map(|i| ring[(p.head.wrapping_add(i) & Instances::mask(ring)) as usize])
+                    .collect();
+                (p.oldest, p.count, p.total_delta, p.head, deltas)
+            })
+            .collect();
+        (
+            m.current,
+            m.status,
+            (m.has_live_counters, m.cache.counters.live_count),
+            phases,
+        )
+    }
+
+    /// Feed `chunks` to two matchers for `re`, one with the live run and
+    /// one held to the general step, each on its own cache, and require
+    /// the same snapshot after every chunk and the same answer.
+    fn assert_live_run_agrees(
+        pattern: &str,
+        re: &Regex,
+        with_run: (&mut Tier2DfaCache, &mut DfaMemory),
+        general: (&mut Tier2DfaCache, &mut DfaMemory),
+        chunks: &[&[u8]],
+    ) {
+        let analysis = re.tier2_analysis.as_ref().unwrap();
+        let mut a = Tier2DfaMatcher::new(with_run.0, with_run.1, re, analysis);
+        let mut b = Tier2DfaMatcher::new(general.0, general.1, re, analysis);
+        assert!(a.live_run, "`{pattern}` must take the live run");
+        b.live_run = false;
+        for (i, chunk) in chunks.iter().enumerate() {
+            a.chunk(chunk);
+            b.chunk(chunk);
+            assert_eq!(
+                live_snapshot(&a),
+                live_snapshot(&b),
+                "`{pattern}` after chunk {i} of {chunks:?}"
+            );
+        }
+        assert_eq!(a.finish(), b.finish(), "`{pattern}` on {chunks:?}");
+    }
+
+    /// The live run leaves the matcher exactly where the general step
+    /// does, on every input up to five bytes over a small alphabet, fed
+    /// whole, byte by byte and split in two at every point; with the
+    /// default state cap and with the smallest one, where the cache is
+    /// emptied every few bytes; with a column per byte and with byte
+    /// classes, which are two instantiations of the run.  Both caches are
+    /// kept across inputs.
+    #[test]
+    fn test_live_run_agrees_with_the_general_step() {
+        const ALPHABET: &[u8] = b"abc\n";
+        let mut inputs: Vec<Vec<u8>> = vec![Vec::new()];
+        let mut from = 0;
+        for _ in 0..5 {
+            let end = inputs.len();
+            for i in from..end {
+                for &byte in ALPHABET {
+                    let mut input = inputs[i].clone();
+                    input.push(byte);
+                    inputs.push(input);
+                }
+            }
+            from = end;
+        }
+
+        for pattern in [
+            "a.{0,3}c",
+            "a.{2,4}c",
+            "a.{3}c",
+            "a.{2,}c",
+            "a[ab]{2,3}c",
+            "a[^c]{0,2}c",
+            "a{2,4}b",
+            "^a{2,4}b",
+            "(?:a|b).{1,3}c",
+            "a.{0,3}c|ab",
+            "(?s)a.{0,3}c",
+            r"\ba.{1,2}c",
+            r"a.{1,2}\b",
+            "(?m)a.{0,2}$",
+        ] {
+            for (classes, max_states) in [
+                (false, None),
+                (false, Some(crate::dfa::DFA_MIN_STATES)),
+                (true, None),
+                (true, Some(crate::dfa::DFA_MIN_STATES)),
+            ] {
+                let re = if classes {
+                    build_with_byte_classes(pattern)
+                } else {
+                    build(pattern)
+                };
+                assert!(re.tier2_eligible, "`{pattern}` must be tier 2 eligible");
+                let analysis = re.tier2_analysis.as_ref().unwrap();
+                let mut memories = [DfaMemory::default(), DfaMemory::default()];
+                let mut caches = [Tier2DfaCache::new(), Tier2DfaCache::new()];
+                for (cache, memory) in caches.iter_mut().zip(&mut memories) {
+                    if let Some(max_states) = max_states {
+                        cache.set_max_states(max_states);
+                    }
+                    cache.prepare(memory, &re, analysis);
+                    assert_eq!(cache.stride < 256, classes, "`{pattern}`");
+                }
+                let [cache_a, cache_b] = &mut caches;
+                let [memory_a, memory_b] = &mut memories;
+                for input in &inputs {
+                    let bytewise: Vec<&[u8]> = input.chunks(1).collect();
+                    assert_live_run_agrees(
+                        pattern,
+                        &re,
+                        (cache_a, memory_a),
+                        (cache_b, memory_b),
+                        &bytewise,
+                    );
+                    for split in 0..=input.len() {
+                        let (head, tail) = input.split_at(split);
+                        assert_live_run_agrees(
+                            pattern,
+                            &re,
+                            (cache_a, memory_a),
+                            (cache_b, memory_b),
+                            &[head, tail],
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A seed that needs a larger ring is left to the general step, which
+    /// grows it; the live run goes on with the new ring.
+    ///
+    /// A ring is reserved for its counter's bound, up to 4096 entries, and
+    /// a counter without a bound never uses it: only a bound above 4096
+    /// outgrows the reserve, which takes limits above the default ones.
+    #[test]
+    fn test_live_run_leaves_ring_growth_to_the_general_step() {
+        let pattern = "a.{0,6000}c";
+        let re = Regex::with_config(
+            pattern,
+            RegexConfig {
+                max_unroll_states: 0,
+                max_repetition: 10_000,
+                max_estimated_states: 100_000,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let analysis = re.tier2_analysis.as_ref().unwrap();
+        let mut memories = [DfaMemory::default(), DfaMemory::default()];
+        let mut caches = [Tier2DfaCache::new(), Tier2DfaCache::new()];
+        for (cache, memory) in caches.iter_mut().zip(&mut memories) {
+            cache.prepare(memory, &re, analysis);
+        }
+        let [cache_a, cache_b] = &mut caches;
+        let [memory_a, memory_b] = &mut memories;
+        let before = cache_a.counters.phases[0].ring.len();
+        let input = vec![b'a'; 6000];
+        let chunks: Vec<&[u8]> = input.chunks(1500).collect();
+        assert_live_run_agrees(
+            pattern,
+            &re,
+            (cache_a, memory_a),
+            (cache_b, memory_b),
+            &chunks,
+        );
+        assert!(cache_a.counters.phases[0].ring.len() > before);
+        let mut matching = input.clone();
+        matching.push(b'c');
+        assert_live_run_agrees(
+            pattern,
+            &re,
+            (cache_a, memory_a),
+            (cache_b, memory_b),
+            &[&matching],
+        );
+    }
+
+    /// Only one counter with a one-byte body takes the live run.
+    #[test]
+    fn test_live_run_is_for_a_single_one_byte_body() {
+        for (pattern, expected) in [
+            ("a.{0,3}c", true),
+            ("x(ab){2,4}y", false),
+            ("^foo[a-e]{0,5}bar|qux[0-9]{0,5}z", false),
+        ] {
+            with_matcher(pattern, b"", |m| {
+                assert_eq!(m.live_run, expected, "`{pattern}`");
+            });
+        }
     }
 
     #[test]
@@ -3469,12 +4163,12 @@ mod tests {
             let can_break = cs.increment(0);
             // The oldest instance was seeded first: i increments.
             assert_eq!(can_break, i >= 5, "after {i} increments");
-            assert_eq!(cs.phases[0].count, 1);
-            assert_eq!(cs.phases[0].oldest, i.min(5));
+            assert_eq!(cs.phases[0].instances.count, 1);
+            assert_eq!(cs.phases[0].instances.oldest, i.min(5));
             cs.advance_all_phases();
         }
         assert_eq!(cs.phases[0].ring.len(), cap);
-        assert_eq!(cs.phases[0].total_delta, 0);
+        assert_eq!(cs.phases[0].instances.total_delta, 0);
         assert_eq!(cs.live_count, 1);
     }
 
@@ -3491,8 +4185,8 @@ mod tests {
             cs.advance_all_phases();
         }
         for p in &cs.phases {
-            assert_eq!(p.count, 1);
-            assert_eq!(p.oldest, 4);
+            assert_eq!(p.instances.count, 1);
+            assert_eq!(p.instances.oldest, 4);
             assert_eq!(p.ring.len(), 1);
         }
         assert_eq!(cs.live_count, 3);
@@ -3508,7 +4202,7 @@ mod tests {
         for _ in 0..10 {
             cs.increment(0);
         }
-        assert_eq!(cs.phases[0].oldest, 3);
+        assert_eq!(cs.phases[0].instances.oldest, 3);
         // A seed into a live phase does not restart the count.
         cs.seed(0, 0);
         assert!(cs.increment(0));
@@ -3525,9 +4219,9 @@ mod tests {
     fn test_counter_state_unbounded_seed_value_capped_at_min() {
         let mut cs = make_counter_state(&[(3, usize::MAX, 1)]);
         cs.seed(0, 10);
-        assert_eq!(cs.phases[0].oldest, 3);
+        assert_eq!(cs.phases[0].instances.oldest, 3);
         assert!(cs.increment(0));
-        assert_eq!(cs.phases[0].oldest, 3);
+        assert_eq!(cs.phases[0].instances.oldest, 3);
     }
 
     // ── ensure_phases idempotent ──
