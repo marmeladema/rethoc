@@ -1592,6 +1592,20 @@ pub struct RegexConfig {
     /// Merging reduces the number of counters and often enables a
     /// faster execution tier.  Default: `true`.
     pub merge_repetitions: bool,
+    /// Whether to compile a repetition with a lower bound of at least 2 and
+    /// no upper bound, `X{n,}`, as if it had been written `X{n-1}X+`
+    /// (`XX+` for `n = 2`).
+    ///
+    /// Both forms match the same inputs.  A pattern small enough to be
+    /// expanded into copies compiles as it does without the option;
+    /// otherwise the exact count `X{n-1}` and the loop `X+` are compiled
+    /// separately.  The copy of `X` in the loop is extra: when `X` holds
+    /// bounded repetitions of its own, the pattern may exceed the number of
+    /// repetitions a regex can hold ([`Error::TooManyCounters`]).
+    /// `X{n-1}` is accepted for any `n` here, not only up to
+    /// [`max_repetition`](Self::max_repetition), since `X{n,}` is.
+    /// Default: `false`.
+    pub decompose_unbounded: bool,
     /// Maximum estimated fully-unrolled state count allowed for a
     /// pattern.  Patterns whose estimated cost (as if every bounded
     /// repetition were fully expanded) exceeds this limit are rejected
@@ -1696,6 +1710,7 @@ impl Default for RegexConfig {
             max_repetition: 1000,
             max_unroll_states: DEFAULT_MAX_UNROLL_STATES,
             merge_repetitions: true,
+            decompose_unbounded: false,
             max_estimated_states: DEFAULT_MAX_ESTIMATED_STATES,
             byte_class_min_states: DEFAULT_BYTE_CLASS_MIN_STATES,
             grouped_nfa: GroupedNfaMode::Auto,
@@ -1790,6 +1805,13 @@ impl RegexBuilder {
     /// with identical bodies.  Default: true.
     pub fn merge_repetitions(&mut self, enable: bool) -> &mut Self {
         self.config.merge_repetitions = enable;
+        self
+    }
+
+    /// Compile `X{n,}` (`n >= 2`) as `X{n-1}X+`.  Default: false.  See
+    /// [`RegexConfig::decompose_unbounded`].
+    pub fn decompose_unbounded(&mut self, enable: bool) -> &mut Self {
+        self.config.decompose_unbounded = enable;
         self
     }
 
@@ -2513,76 +2535,117 @@ impl RegexBuilder {
                     return Err(Error::RepetitionTooLarge(max, self.config.max_repetition));
                 }
 
-                // Special-case common quantifiers to avoid counter overhead.
-                if min == 0 && max == 1 {
-                    // `?`
-                    let before = self.postfix.len();
-                    self.hir2postfix(&rep.sub)?;
-                    if self.postfix.len() > before {
-                        self.postfix.push(RegexHirNode::RepeatZeroOne);
-                    }
-                    return Ok(());
-                }
-                if min == 0 && max == usize::MAX {
-                    // `*`
-                    let before = self.postfix.len();
-                    self.hir2postfix(&rep.sub)?;
-                    if self.postfix.len() > before {
-                        self.postfix.push(RegexHirNode::RepeatZeroPlus);
-                    }
-                    return Ok(());
-                }
-                if min == 1 && max == usize::MAX {
-                    // `+`
-                    let before = self.postfix.len();
-                    self.hir2postfix(&rep.sub)?;
-                    if self.postfix.len() > before {
-                        self.postfix.push(RegexHirNode::RepeatOnePlus);
-                    }
-                    return Ok(());
+                if self.config.decompose_unbounded && max == usize::MAX && min >= 2 {
+                    return self.emit_decomposed_unbounded(&rep.sub, min);
                 }
 
-                // Try to unroll simple bodies to eliminate the counter.
-                let body_nfa = Self::estimate_nfa_states(&rep.sub);
-                let limit = self.config.max_unroll_states;
-
-                if min > 0 && self.try_unroll(min, max, body_nfa, limit, &rep.sub)? {
-                    // Successfully unrolled — no counter needed.
-                } else if min == 0
-                    && max != usize::MAX
-                    && self.try_unroll(1, max, body_nfa, limit.saturating_sub(1), &rep.sub)?
-                {
-                    // {0,max}: unrolled inner {1,max}, wrap in `?`.
-                    // (limit-1 because the outer `?` adds 1 Split state.)
-                    self.postfix.push(RegexHirNode::RepeatZeroOne);
-                } else if min > 0 {
-                    let counter = self.next_counter()?;
-                    let before = self.postfix.len();
-                    self.hir2postfix(&rep.sub)?;
-                    if self.postfix.len() > before {
-                        self.postfix
-                            .push(RegexHirNode::CounterLoop { counter, min, max });
-                    }
-                    // else: body is empty — repetition of nothing is nothing.
-                } else {
-                    // {0,max}: lower to (body{1,max})? — the `?` wrapping
-                    // provides the zero-match path.
-                    let counter = self.next_counter()?;
-                    let before = self.postfix.len();
-                    self.hir2postfix(&rep.sub)?;
-                    if self.postfix.len() > before {
-                        self.postfix.push(RegexHirNode::CounterLoop {
-                            counter,
-                            min: 1,
-                            max,
-                        });
-                        self.postfix.push(RegexHirNode::RepeatZeroOne);
-                    }
-                    // else: body is empty — repetition of nothing is nothing.
-                }
-                Ok(())
+                self.emit_repetition(&rep.sub, min, max)
             }
         }
+    }
+
+    /// `X{min,}` (`min >= 2`) emitted as the `X{min-1}X+` it is equivalent
+    /// to ([`RegexConfig::decompose_unbounded`]).  That is the form
+    /// `estimate_nfa_states` already counts for `X{min,}`, and the one
+    /// `try_unroll` builds when the copies fit, so the estimate stays exact
+    /// and an unrolled `X{min,}` does not change.
+    ///
+    /// `X{min-1}` goes through [`emit_repetition`](Self::emit_repetition),
+    /// so it is unrolled or counted as a written `X{min-1}` would be, except
+    /// that it skips the `max_repetition` check, which `X{min,}` never had;
+    /// `X{1}` is `X` itself, as `regex-syntax` makes a written `X{1}`.  A
+    /// `?`, `*` or `+` on `X` is not merged into the `+`: `hir_optimize`
+    /// would do that for a written `(?:Y+)+`, not the unroller.
+    fn emit_decomposed_unbounded(&mut self, sub: &Hir, min: usize) -> Result<(), Error> {
+        debug_assert!(min >= 2);
+        let before = self.postfix.len();
+        if min == 2 {
+            self.hir2postfix(sub)?;
+        } else {
+            self.emit_repetition(sub, min - 1, min - 1)?;
+        }
+        let exact = self.postfix.len();
+        self.emit_repetition(sub, 1, usize::MAX)?;
+        // An empty body produces nothing for either part.
+        if exact > before && self.postfix.len() > exact {
+            self.postfix.push(RegexHirNode::Catenate);
+        }
+        Ok(())
+    }
+
+    /// Emit postfix for `sub{min,max}` once the repetition has been checked
+    /// against `max_repetition` (`1 <= max`): the common quantifiers,
+    /// unrolling, or a counter.
+    fn emit_repetition(&mut self, sub: &Hir, min: usize, max: usize) -> Result<(), Error> {
+        debug_assert!(min <= max && max >= 1);
+        // Special-case common quantifiers to avoid counter overhead.
+        if min == 0 && max == 1 {
+            // `?`
+            let before = self.postfix.len();
+            self.hir2postfix(sub)?;
+            if self.postfix.len() > before {
+                self.postfix.push(RegexHirNode::RepeatZeroOne);
+            }
+            return Ok(());
+        }
+        if min == 0 && max == usize::MAX {
+            // `*`
+            let before = self.postfix.len();
+            self.hir2postfix(sub)?;
+            if self.postfix.len() > before {
+                self.postfix.push(RegexHirNode::RepeatZeroPlus);
+            }
+            return Ok(());
+        }
+        if min == 1 && max == usize::MAX {
+            // `+`
+            let before = self.postfix.len();
+            self.hir2postfix(sub)?;
+            if self.postfix.len() > before {
+                self.postfix.push(RegexHirNode::RepeatOnePlus);
+            }
+            return Ok(());
+        }
+
+        // Try to unroll simple bodies to eliminate the counter.
+        let body_nfa = Self::estimate_nfa_states(sub);
+        let limit = self.config.max_unroll_states;
+
+        if min > 0 && self.try_unroll(min, max, body_nfa, limit, sub)? {
+            // Successfully unrolled — no counter needed.
+        } else if min == 0
+            && max != usize::MAX
+            && self.try_unroll(1, max, body_nfa, limit.saturating_sub(1), sub)?
+        {
+            // {0,max}: unrolled inner {1,max}, wrap in `?`.
+            // (limit-1 because the outer `?` adds 1 Split state.)
+            self.postfix.push(RegexHirNode::RepeatZeroOne);
+        } else if min > 0 {
+            let counter = self.next_counter()?;
+            let before = self.postfix.len();
+            self.hir2postfix(sub)?;
+            if self.postfix.len() > before {
+                self.postfix
+                    .push(RegexHirNode::CounterLoop { counter, min, max });
+            }
+            // else: body is empty — repetition of nothing is nothing.
+        } else {
+            // {0,max}: lower to (body{1,max})? — the `?` wrapping
+            // provides the zero-match path.
+            let counter = self.next_counter()?;
+            let before = self.postfix.len();
+            self.hir2postfix(sub)?;
+            if self.postfix.len() > before {
+                self.postfix.push(RegexHirNode::CounterLoop {
+                    counter,
+                    min: 1,
+                    max,
+                });
+                self.postfix.push(RegexHirNode::RepeatZeroOne);
+            }
+            // else: body is empty — repetition of nothing is nothing.
+        }
+        Ok(())
     }
 
     /// Push a new NFA state and return its index.
@@ -16201,6 +16264,320 @@ mod tests {
                 estimate, expected,
                 "estimate_nfa_states mismatch for `{pattern}`: got {estimate}, expected {expected}"
             );
+        }
+    }
+
+    // -------------------------------------------------------------------
+    // RegexConfig::decompose_unbounded
+    // -------------------------------------------------------------------
+
+    /// `X{n,}` patterns, each with the `X{n-1}X+` it is decomposed into
+    /// (`XX+` for `n = 2`): bodies of one byte, several bytes and variable
+    /// length; bodies that can match empty or hold assertions or counters;
+    /// next to other repetitions of the same body; under `?`, `*`, `+` and
+    /// counts; nested; lazy and case-insensitive.
+    const DECOMPOSE_CASES: &[(&str, &str)] = &[
+        ("a{2,}b", "aa+b"),
+        ("^a{3,}$", "^a{2}a+$"),
+        ("x.{3,}y", "x.{2}.+y"),
+        ("x(?:ab){2,}c", "x(?:ab)(?:ab)+c"),
+        ("(?:a|bc){2,}d", "(?:a|bc)(?:a|bc)+d"),
+        ("(?:a|bc){3,}", "(?:a|bc){2}(?:a|bc)+"),
+        ("(?:e|){2,}d", "(?:e|)(?:e|)+d"),
+        ("(?:e|){3,}d", "(?:e|){2}(?:e|)+d"),
+        (r"\b(?:a ){2,}\b", r"\b(?:a )(?:a )+\b"),
+        (r"(?:a\b){2,}", r"(?:a\b)(?:a\b)+"),
+        (r"(?:\ba ?){3,}c", r"(?:\ba ?){2}(?:\ba ?)+c"),
+        ("(?:a{2,}b){2,3}c", "(?:aa+b){2,3}c"),
+        ("(?:a{3,}b)?c", "(?:a{2}a+b)?c"),
+        ("(?:a{3,}b)*c", "(?:a{2}a+b)*c"),
+        ("(?:a{3,}b)+c", "(?:a{2}a+b)+c"),
+        ("(?:a{3,}b){3}c", "(?:a{2}a+b){3}c"),
+        (
+            "(?:(?:ab){3,}c){3,}",
+            "(?:(?:ab){2}(?:ab)+c){2}(?:(?:ab){2}(?:ab)+c)+",
+        ),
+        ("(?:a{2,3}b){3,}", "(?:a{2,3}b){2}(?:a{2,3}b)+"),
+        ("a{2,4}a{3,}b", "a{2,4}a{2}a+b"),
+        ("a{3,}a{2,4}b", "a{2}a+a{2,4}b"),
+        ("a{3,}?b", "a{2}?a+?b"),
+        ("(?i)k{3,}", "(?i)k{2}k+"),
+        ("x[a-z]{40,}y", "x[a-z]{39}[a-z]+y"),
+        ("(?:ab|c){20,}d", "(?:ab|c){19}(?:ab|c)+d"),
+    ];
+
+    /// `X{n,}` whose written `X{n-1}X+` the parser or `hir_optimize`
+    /// rewrite differently from `X{n,}` itself, so the results differ in
+    /// shape, not in what they match; only the matching is checked.
+    /// - A body of assertions only: the parser reduces `X{n,}` to one `X`.
+    /// - A body `Y?`, `Y*` or `Y+`: `hir_optimize` merges it into a written
+    ///   `+` (`(?:Y+)+` is `Y+`), not into `{n,}`.
+    /// - A body that is a counted repetition, behind the same one: in the
+    ///   written form the two are adjacent and merged.
+    const DECOMPOSE_MATCH_ONLY: &[&str] = &[
+        r"(?:\b){2,}x",
+        r"(?:^){2,}x",
+        r"(?:\b\B){2,}x",
+        r"(?:(?:\b)?){2,}x",
+        "(?:e?){2,}d",
+        "(?:e*){3,}d",
+        "(?:e+){2,}d",
+        "(?:(?:ab)?){3,}c",
+        "(?:[ab]*){2,}c",
+        "(?:(?:ab)+){3,}c",
+        "a{2,3}(?:a{2,3}){2,}b",
+    ];
+
+    /// The three configurations of `match_tests!`, with `decompose`.
+    fn decompose_configs(decompose: bool) -> [RegexConfig; 3] {
+        [(32, true), (0, true), (0, false)].map(|(max_unroll_states, merge_repetitions)| {
+            RegexConfig {
+                max_unroll_states,
+                merge_repetitions,
+                decompose_unbounded: decompose,
+                ..Default::default()
+            }
+        })
+    }
+
+    /// The option compiles `X{n,}` to exactly what `X{n-1}X+` compiles to
+    /// without it: same NFA, counters and tier analyses, same estimate.
+    /// A build with no counter left has as many states as estimated, as
+    /// `run_match_test` checks for every Tier 1 entry.
+    #[test]
+    fn test_decompose_unbounded_is_the_written_decomposition() {
+        for &(pattern, written) in DECOMPOSE_CASES {
+            let hir = super::parse_hir(pattern).expect("pattern parses");
+            let written_hir = super::parse_hir(written).expect("pattern parses");
+            let estimated = RegexBuilder::estimate_nfa_states(&hir);
+            assert_eq!(
+                estimated,
+                RegexBuilder::estimate_nfa_states(&written_hir),
+                "`{pattern}` vs `{written}`: estimate"
+            );
+            for (on, off) in decompose_configs(true)
+                .into_iter()
+                .zip(decompose_configs(false))
+            {
+                let label = format!(
+                    "`{pattern}` vs `{written}` (unroll={} merge={})",
+                    on.max_unroll_states, on.merge_repetitions
+                );
+                let decomposed = build_regex_with_config(pattern, on);
+                let reference = build_regex_with_config(written, off);
+                assert_eq!(
+                    decomposed.dump(true).to_string(),
+                    reference.dump(true).to_string(),
+                    "{label}: different regex"
+                );
+                assert_eq!(decomposed.engine(), reference.engine(), "{label}: engine");
+                assert_eq!(
+                    decomposed.memory_size(),
+                    reference.memory_size(),
+                    "{label}: memory"
+                );
+                if compute_min_tier(&decomposed) == 1 {
+                    assert_eq!(
+                        estimated,
+                        decomposed.states.len() - 1,
+                        "{label}: estimate of a build without counters"
+                    );
+                }
+            }
+        }
+    }
+
+    /// An `X{n,}` small enough to be unrolled compiles as it does without
+    /// the option, whatever its body: the unroller builds `X{n-1}X+` too.
+    #[test]
+    fn test_decompose_unbounded_keeps_unrolled_repetitions() {
+        for pattern in [
+            "a{20,}b",
+            "(?:ab){5,}c",
+            "(?:a|bc){4,}d",
+            "(?:e+){2,}d",
+            "(?:e?){3,}d",
+            "(?:(?:ab)*){3,}c",
+            r"(?:\ba ){3,}",
+        ] {
+            let [on, ..] = decompose_configs(true);
+            let [off, ..] = decompose_configs(false);
+            let plain = build_regex_with_config(pattern, off);
+            assert_eq!(plain.num_counters, 0, "`{pattern}` must unroll");
+            assert_eq!(
+                build_regex_with_config(pattern, on).dump(true).to_string(),
+                plain.dump(true).to_string(),
+                "`{pattern}` must not change"
+            );
+        }
+    }
+
+    /// Off by default.  On, an unbounded count `{n,}` becomes the exact
+    /// count `{n-1}` (none for `n = 2`); `{0,}`, `{1,}` and bounded
+    /// repetitions are left alone.
+    #[test]
+    fn test_decompose_unbounded_scope() {
+        assert!(!RegexConfig::default().decompose_unbounded);
+        for (pattern, min, exact) in [
+            ("a{2,}b", 2, None),
+            ("a{3,}b", 3, Some(2)),
+            ("(?:ab){40,}c", 40, Some(39)),
+        ] {
+            let [_, off, _] = decompose_configs(false);
+            let [_, on, _] = decompose_configs(true);
+            let plain = build_regex_with_config(pattern, off);
+            assert_eq!(plain.num_counters, 1, "`{pattern}` without the option");
+            let info = plain.counter_info(0);
+            assert_eq!((info.min, info.max), (min, usize::MAX), "`{pattern}` off");
+            let decomposed = build_regex_with_config(pattern, on);
+            match exact {
+                None => assert_eq!(decomposed.num_counters, 0, "`{pattern}` on"),
+                Some(n) => {
+                    assert_eq!(decomposed.num_counters, 1, "`{pattern}` on");
+                    let info = decomposed.counter_info(0);
+                    assert_eq!((info.min, info.max), (n, n), "`{pattern}` on");
+                }
+            }
+        }
+        for pattern in [
+            "a*b",
+            "a+b",
+            "(?:ab)*c",
+            "(?:ab)+c",
+            "a{2,5}b",
+            "(?:ab){40,60}c",
+            "a{3}",
+        ] {
+            for (on, off) in decompose_configs(true)
+                .into_iter()
+                .zip(decompose_configs(false))
+            {
+                assert_eq!(
+                    build_regex_with_config(pattern, on).dump(true).to_string(),
+                    build_regex_with_config(pattern, off).dump(true).to_string(),
+                    "`{pattern}` must not change"
+                );
+            }
+        }
+        // `X{n-1}` beyond `max_repetition`: `X{n,}` never had that limit.
+        let re = build_regex_with_config(
+            "(?:ab|c){1500,}d",
+            RegexConfig {
+                decompose_unbounded: true,
+                max_estimated_states: 8192,
+                ..Default::default()
+            },
+        );
+        let info = re.counter_info(0);
+        assert_eq!((info.min, info.max), (1499, 1499));
+    }
+
+    /// Deeply nested `{n,}` are rejected by the compile limit as quickly
+    /// with the option as without it.
+    #[test]
+    fn test_decompose_unbounded_nested_is_rejected() {
+        let mut pattern = String::from("a");
+        for _ in 0..32 {
+            pattern = format!("(?:{pattern}){{2,}}");
+        }
+        let result = Regex::with_config(
+            &pattern,
+            RegexConfig {
+                decompose_unbounded: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            matches!(result, Err(Error::PatternTooComplex { .. })),
+            "expected PatternTooComplex, got {result:?}"
+        );
+    }
+
+    /// The copy of the body in the loop duplicates the counters inside it,
+    /// so a body with 128 of them fits without the option (129 counters)
+    /// and not with it (257).
+    #[test]
+    fn test_decompose_unbounded_too_many_counters() {
+        let pattern = format!("(?:{}){{3,}}", "a{2,3}b".repeat(128));
+        let [_, off, _] = decompose_configs(false);
+        let [_, on, _] = decompose_configs(true);
+        let plain = build_regex_with_config(&pattern, off);
+        assert_eq!(plain.num_counters, 129);
+        let result = Regex::with_config(&pattern, on);
+        assert!(
+            matches!(result, Err(Error::TooManyCounters)),
+            "expected TooManyCounters, got {result:?}"
+        );
+    }
+
+    /// Every engine that runs a decomposed build agrees with the `regex`
+    /// crate: every input up to length 4 or 5 over two alphabets, the
+    /// NFA-walk inputs, runs around the count of the long bodies, and a
+    /// few case variants.
+    #[test]
+    fn test_decompose_unbounded_matches() {
+        fn all_inputs(alphabet: &[u8], max_len: usize) -> Vec<String> {
+            let mut out = vec![String::new()];
+            let mut level = vec![String::new()];
+            for _ in 0..max_len {
+                level = level
+                    .iter()
+                    .flat_map(|s| {
+                        alphabet.iter().map(move |&b| {
+                            let mut t = s.clone();
+                            t.push(b as char);
+                            t
+                        })
+                    })
+                    .collect();
+                out.extend(level.iter().cloned());
+            }
+            out
+        }
+        let long = |n: usize| {
+            let mut v = Vec::new();
+            for k in [n - 1, n, n + 1, 2 * n] {
+                v.push(format!("x{}y", "q".repeat(k)));
+                v.push(format!("{}d", "ab".repeat(k)));
+                v.push(format!("{}d", "c".repeat(k)));
+            }
+            v
+        };
+        let patterns = DECOMPOSE_CASES
+            .iter()
+            .map(|&(pattern, _)| pattern)
+            .chain(DECOMPOSE_MATCH_ONLY.iter().copied());
+        for pattern in patterns {
+            let oracle = regex::bytes::Regex::new(&format!("(?s-u){pattern}"))
+                .expect("regex crate should parse pattern");
+            let mut strings = all_inputs(b"abcdex y", 4);
+            strings.extend(all_inputs(b"abcd", 5));
+            strings.extend(long(40));
+            strings.extend(long(20));
+            strings.extend(["kk", "kkk", "KkK", "kKkK", "kk k"].map(String::from));
+            let inputs: Vec<(&str, bool)> = strings
+                .iter()
+                .map(|s| (s.as_str(), oracle.is_match(s.as_bytes())))
+                .collect();
+            for config in decompose_configs(true) {
+                let label = format!(
+                    "decompose unroll={} merge={}",
+                    config.max_unroll_states, config.merge_repetitions
+                );
+                let re = build_regex_with_config(pattern, config.clone());
+                let mut tier3 = Tier3Known::default();
+                test_all_tiers(pattern, &re, &oracle, &inputs, &label, &mut tier3);
+                let generated = generate_nfa_inputs(&re, 1000);
+                test_generated(pattern, &re, &oracle, &generated, &label, true);
+                test_auto(pattern, &re, &oracle, &inputs, &generated, &label);
+                crate::grouped_nfa::tests::check_match_test_build(
+                    pattern, &config, &re, &oracle, &inputs, &generated, &label,
+                );
+                crate::grouped_nfa::sparse::tests::check_match_test_build(
+                    pattern, &config, &re, &oracle, &inputs, &generated, &label,
+                );
+                tier3.finish(pattern);
+            }
         }
     }
 
