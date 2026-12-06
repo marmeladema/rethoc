@@ -4236,6 +4236,12 @@ pub enum AnyMatcher<'a> {
 
 impl<'a> AnyMatcher<'a> {
     /// Feed an entire byte slice through the matcher.
+    ///
+    /// A thin dispatcher: only the two table-driven tiers are inlined here.
+    /// The other engines keep their `chunk` and `finish` out of line, so a
+    /// stream of a Tier 1 or Tier 2 pattern does not pay for the registers
+    /// and the frame the heavier engines need. With one codegen unit the
+    /// inliner would otherwise merge every engine into this function.
     #[inline]
     pub fn chunk(&mut self, input: &[u8]) {
         match self {
@@ -4250,6 +4256,8 @@ impl<'a> AnyMatcher<'a> {
     }
 
     /// Signal end-of-input and return the final match result.
+    ///
+    /// A thin dispatcher, as [`AnyMatcher::chunk`] is.
     #[inline]
     pub fn finish(self) -> bool {
         match self {
@@ -4747,6 +4755,8 @@ impl<'a> NfaMatcher<'a> {
     /// Stops early if a match has already been found, since further input
     /// cannot change the outcome (our API only reports existence, not
     /// positions or counts).
+    // Out of line: `AnyMatcher::chunk` stays a thin dispatcher (see there).
+    #[inline(never)]
     pub fn chunk(&mut self, input: &[u8]) {
         if self.ever_matched {
             return;
@@ -4801,6 +4811,8 @@ impl<'a> NfaMatcher<'a> {
     ///
     /// Consumes the matcher, since no further input can be fed after
     /// end-of-input has been signalled.
+    // Out of line: `AnyMatcher::finish` stays a thin dispatcher (see there).
+    #[inline(never)]
     pub fn finish(mut self) -> bool {
         if self.ever_matched {
             // Free all remaining contexts before returning.

@@ -4267,6 +4267,9 @@ impl<'a> Tier3DfaMatcher<'a> {
         resolved_mae
     }
 
+    /// Signal end-of-input and return the final match result.
+    // Out of line: `AnyMatcher::finish` stays a thin dispatcher (see there).
+    #[inline(never)]
     pub fn finish(mut self) -> bool {
         if self.ever_matched {
             return true;

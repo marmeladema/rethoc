@@ -1889,12 +1889,15 @@ pub struct SparseMatcher<'a> {
 
 impl SparseMatcher<'_> {
     /// Feed the next bytes of the input.
-    #[inline]
+    // Out of line: `AnyMatcher::chunk` stays a thin dispatcher (see there).
+    #[inline(never)]
     pub fn chunk(&mut self, input: &[u8]) {
         self.stream.chunk(self.regex, self.scratch, input);
     }
 
     /// Signal end of input and return the final result.
+    // Out of line: `AnyMatcher::finish` stays a thin dispatcher (see there).
+    #[inline(never)]
     pub fn finish(self) -> bool {
         self.stream.finish(self.regex, self.scratch)
     }
