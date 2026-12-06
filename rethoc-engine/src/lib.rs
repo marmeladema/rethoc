@@ -111,8 +111,10 @@ pub enum Error {
     /// A look-around assertion other than `^` (Start) or `$` (End) was
     /// encountered (e.g. `\b`, `\B`).
     UnsupportedLook(hir::Look),
-    /// A bounded repetition `{n,m}` where `m` exceeds the configured
-    /// `max_repetition` limit.  Contains `(actual_max, limit)`.
+    /// A repetition whose count exceeds the repetition limit
+    /// ([`RegexConfig::max_repetition`], at most [`MAX_REPETITION_LIMIT`]):
+    /// `m` in `X{n,m}` or `X{m}`, `n` in `X{n,}`.  Contains
+    /// `(count, limit)`.
     RepetitionTooLarge(usize, usize),
     /// The pattern requires more than 256 counters.
     TooManyCounters,
@@ -139,8 +141,8 @@ impl fmt::Display for Error {
             Self::UnsupportedLook(look) => {
                 write!(f, "unsupported look-around assertion: {:?}", look)
             }
-            Self::RepetitionTooLarge(max, limit) => {
-                write!(f, "repetition max {} exceeds limit {}", max, limit)
+            Self::RepetitionTooLarge(count, limit) => {
+                write!(f, "repetition count {} exceeds limit {}", count, limit)
             }
             Self::TooManyCounters => {
                 write!(f, "pattern requires more than {} counters", MAX_COUNTERS)
@@ -1573,9 +1575,13 @@ use indexmap::IndexSet;
 /// ```
 #[derive(Clone, Debug)]
 pub struct RegexConfig {
-    /// Maximum allowed `max` value for bounded repetitions (e.g.
-    /// `a{1,1000}`).  Patterns exceeding this limit are rejected at
-    /// compile time.  Default: 1000.
+    /// Largest repetition count allowed: `m` in `X{n,m}` and `X{m}`, `n` in
+    /// `X{n,}` (a pattern exceeding it is rejected at compile time with
+    /// [`Error::RepetitionTooLarge`]).  No counter the compiler builds
+    /// exceeds it either: adjacent repetitions are merged
+    /// ([`merge_repetitions`](Self::merge_repetitions)) only while the sum
+    /// stays within it.  Values above [`MAX_REPETITION_LIMIT`] are treated
+    /// as that limit.  Default: 1000.
     pub max_repetition: usize,
     /// Maximum number of internal states the compiler may produce when
     /// unrolling a bounded repetition into concatenated copies (e.g.
@@ -1586,8 +1592,9 @@ pub struct RegexConfig {
     /// use counters).  Default: 32.
     pub max_unroll_states: usize,
     /// Whether to merge adjacent bounded repetitions with identical
-    /// bodies into a single repetition (e.g. `.{0,1000}.{0,1000}` is
-    /// rewritten to `.{0,2000}`).
+    /// bodies into a single repetition (e.g. `.{0,400}.{0,400}` is
+    /// rewritten to `.{0,800}`), as long as the merged count stays within
+    /// [`max_repetition`](Self::max_repetition).
     ///
     /// Merging reduces the number of counters and often enables a
     /// faster execution tier.  Default: `true`.
@@ -1602,8 +1609,6 @@ pub struct RegexConfig {
     /// separately.  The copy of `X` in the loop is extra: when `X` holds
     /// bounded repetitions of its own, the pattern may exceed the number of
     /// repetitions a regex can hold ([`Error::TooManyCounters`]).
-    /// `X{n-1}` is accepted for any `n` here, not only up to
-    /// [`max_repetition`](Self::max_repetition), since `X{n,}` is.
     /// Default: `false`.
     pub decompose_unbounded: bool,
     /// Maximum estimated fully-unrolled state count allowed for a
@@ -1704,6 +1709,11 @@ impl fmt::Display for Engine {
     }
 }
 
+/// The largest [`RegexConfig::max_repetition`] that takes effect.  The
+/// counting tiers keep a count in a `u32` and use `u32::MAX` for "no
+/// upper bound", so a finite count must stay below it.
+pub const MAX_REPETITION_LIMIT: usize = u32::MAX as usize - 1;
+
 impl Default for RegexConfig {
     fn default() -> Self {
         Self {
@@ -1785,9 +1795,8 @@ impl RegexBuilder {
         &mut self.config
     }
 
-    /// Set the maximum allowed `max` value for bounded repetitions
-    /// (e.g. `a{1,1000}`).  Patterns exceeding this limit are rejected
-    /// at compile time.  Default: 1000.
+    /// Set the largest repetition count allowed
+    /// ([`RegexConfig::max_repetition`]).  Default: 1000.
     pub fn max_repetition(&mut self, limit: usize) -> &mut Self {
         self.config.max_repetition = limit;
         self
@@ -2092,6 +2101,8 @@ impl RegexBuilder {
     /// Used by the `max_estimated_states` complexity limit and by
     /// `try_unroll` to compute body costs for budget decisions.
     pub(crate) fn estimate_nfa_states(hir: &Hir) -> usize {
+        // Saturating: the result is compared with a limit, and a wrapped
+        // sum or product would let any pattern under it.
         match hir.kind() {
             // Single-byte literal → 1 Byte state.
             HirKind::Literal(lit) if lit.0.len() == 1 => 1,
@@ -2106,12 +2117,18 @@ impl RegexBuilder {
             // Capture is just a wrapper.
             HirKind::Capture(cap) => Self::estimate_nfa_states(&cap.sub),
             // Concatenation: sum of children.
-            HirKind::Concat(children) => children.iter().map(Self::estimate_nfa_states).sum(),
+            HirKind::Concat(children) => children
+                .iter()
+                .map(Self::estimate_nfa_states)
+                .fold(0, usize::saturating_add),
             // Alternation: sum of children + (N-1) Split states.
             HirKind::Alternation(children) => {
-                let sum: usize = children.iter().map(Self::estimate_nfa_states).sum();
+                let sum = children
+                    .iter()
+                    .map(Self::estimate_nfa_states)
+                    .fold(0, usize::saturating_add);
                 let n = children.len();
-                sum + n.saturating_sub(1)
+                sum.saturating_add(n.saturating_sub(1))
             }
             HirKind::Repetition(rep) => {
                 let inner = Self::estimate_nfa_states(&rep.sub);
@@ -2124,28 +2141,28 @@ impl RegexBuilder {
                 }
                 match (min, max) {
                     // X? → inner + 1 Split
-                    (0, 1) => inner + 1,
+                    (0, 1) => inner.saturating_add(1),
                     // X* → inner + 1 Split (body + Split loop)
-                    (0, usize::MAX) => inner + 1,
+                    (0, usize::MAX) => inner.saturating_add(1),
                     // X+ single-atom → inner (self-loop, no Split)
                     // X+ generic    → inner + 1 (body + Split)
                     (1, usize::MAX) => {
                         if is_atom {
                             inner
                         } else {
-                            inner + 1
+                            inner.saturating_add(1)
                         }
                     }
                     // X{n} fixed → n copies
-                    _ if min == max => min * inner,
+                    _ if min == max => min.saturating_mul(inner),
                     // X{0,max} → (X{1,max})? = inner_cost + 1 Split
                     (0, _) => {
                         if is_atom {
                             // dense {1,max} = max states, + 1 Split for ?
-                            max + 1
+                            max.saturating_add(1)
                         } else {
                             // generic {1,max} = max*inner + (max-1), + 1 Split for ?
-                            max * inner + max
+                            max.saturating_mul(inner).saturating_add(max)
                         }
                     }
                     // X{min,∞} (min ≥ 2) → (min-1) copies + X+
@@ -2155,7 +2172,7 @@ impl RegexBuilder {
                             min
                         } else {
                             // (min-1)*inner + inner + 1 Split
-                            min * inner + 1
+                            min.saturating_mul(inner).saturating_add(1)
                         }
                     }
                     // X{min,max} bounded non-fixed (min ≥ 1)
@@ -2165,7 +2182,7 @@ impl RegexBuilder {
                             max
                         } else {
                             // generic: max copies + (max-min) Split states
-                            max * inner + (max - min)
+                            max.saturating_mul(inner).saturating_add(max - min)
                         }
                     }
                 }
@@ -2199,7 +2216,7 @@ impl RegexBuilder {
 
         if min == max {
             // Fixed: X{N} → X·X·…·X  (N copies)
-            let cost = min * body_nfa;
+            let cost = min.saturating_mul(body_nfa);
             if cost > limit {
                 return Ok(false);
             }
@@ -2227,7 +2244,7 @@ impl RegexBuilder {
             // Postfix sequence (max body copies total):
             //   X×max  ?  (Cat ?)×(optional-1)  Cat×min
             let optional = max - min;
-            let cost = max * body_nfa + optional;
+            let cost = max.saturating_mul(body_nfa).saturating_add(optional);
             if cost > limit {
                 return Ok(false);
             }
@@ -2251,7 +2268,7 @@ impl RegexBuilder {
 
         // Unbounded: X{min,∞} where min >= 2 → X·…·X·X+
         //   (min-1) copies then X+.  Cost: min*body_nfa + 1
-        let cost = min * body_nfa + 1;
+        let cost = min.saturating_mul(body_nfa).saturating_add(1);
         if cost > limit {
             return Ok(false);
         }
@@ -2274,11 +2291,41 @@ impl RegexBuilder {
         Ok(())
     }
 
+    /// The repetition limit in effect: [`RegexConfig::max_repetition`],
+    /// at most [`MAX_REPETITION_LIMIT`].
+    fn repetition_limit(&self) -> usize {
+        self.config.max_repetition.min(MAX_REPETITION_LIMIT)
+    }
+
+    /// Reject `X{min,max}` (`max == usize::MAX` for no upper bound) whose
+    /// count, `max` or else `min`, exceeds the repetition limit.
+    fn check_repetition(&self, min: usize, max: usize) -> Result<(), Error> {
+        let count = if max == usize::MAX { min } else { max };
+        let limit = self.repetition_limit();
+        if count > limit {
+            return Err(Error::RepetitionTooLarge(count, limit));
+        }
+        Ok(())
+    }
+
+    /// Close a counted repetition.  Every counter goes through here, so
+    /// no counter exceeds the repetition limit whatever built it.
+    fn push_counter_loop(
+        &mut self,
+        counter: CounterIdx,
+        min: usize,
+        max: usize,
+    ) -> Result<(), Error> {
+        self.check_repetition(min, max)?;
+        self.postfix
+            .push(RegexHirNode::CounterLoop { counter, min, max });
+        Ok(())
+    }
+
     /// Emit postfix for a bounded repetition with the given min/max/sub.
     ///
-    /// Used by the consecutive-repetition merger in the Concat handler.
-    /// The `max_repetition` check is skipped because the individual
-    /// repetitions were already validated by `regex-syntax`.
+    /// Used by the consecutive-repetition merger in the Concat handler,
+    /// which keeps the merged count within the repetition limit.
     fn emit_bounded_repetition(&mut self, sub: &Hir, min: usize, max: usize) -> Result<(), Error> {
         debug_assert!(min <= max);
         if max == 0 {
@@ -2299,8 +2346,7 @@ impl RegexBuilder {
             let before = self.postfix.len();
             self.hir2postfix(sub)?;
             if self.postfix.len() > before {
-                self.postfix
-                    .push(RegexHirNode::CounterLoop { counter, min, max });
+                self.push_counter_loop(counter, min, max)?;
             }
         } else {
             // {0,max}: lower to (body{1,max})?
@@ -2308,11 +2354,7 @@ impl RegexBuilder {
             let before = self.postfix.len();
             self.hir2postfix(sub)?;
             if self.postfix.len() > before {
-                self.postfix.push(RegexHirNode::CounterLoop {
-                    counter,
-                    min: 1,
-                    max,
-                });
+                self.push_counter_loop(counter, 1, max)?;
                 self.postfix.push(RegexHirNode::RepeatZeroOne);
             }
         }
@@ -2434,7 +2476,7 @@ impl RegexBuilder {
                 let mut i = 0;
                 while i < children.len() {
                     // Merge consecutive bounded repetitions with identical
-                    // bodies.  E.g. `.{0,1000}.{0,1000}.{0,1000}` → `.{0,3000}`.
+                    // bodies.  E.g. `.{0,300}.{0,300}.{0,300}` → `.{0,900}`.
                     //
                     // Only merge genuine bounded counters (max > 1, finite)
                     // — not `?` (0,1), `*` (0,∞), or `+` (1,∞).
@@ -2445,6 +2487,10 @@ impl RegexBuilder {
                         && rep.min < rep_max
                     {
                         {
+                            // Each repetition is within the limit (checked
+                            // here); the run stops before the sum exceeds it.
+                            let limit = self.repetition_limit();
+                            self.check_repetition(rep.min as usize, rep_max as usize)?;
                             let mut merged_min = rep.min as usize;
                             let mut merged_max = rep_max as usize;
                             let mut j = i + 1;
@@ -2454,9 +2500,10 @@ impl RegexBuilder {
                                     && rep2_max > 1
                                     && rep2.min < rep2_max
                                     && rep2.sub == rep.sub
+                                    && merged_max.saturating_add(rep2_max as usize) <= limit
                                 {
-                                    merged_min = merged_min.saturating_add(rep2.min as usize);
-                                    merged_max = merged_max.saturating_add(rep2_max as usize);
+                                    merged_min += rep2.min as usize;
+                                    merged_max += rep2_max as usize;
                                     j += 1;
                                     continue;
                                 }
@@ -2464,8 +2511,6 @@ impl RegexBuilder {
                             }
                             if j > i + 1 {
                                 // Merged run of j - i repetitions into one.
-                                // Bypass max_repetition: individual reps were
-                                // already validated by regex-syntax.
                                 let before = self.postfix.len();
                                 self.emit_bounded_repetition(&rep.sub, merged_min, merged_max)?;
                                 if self.postfix.len() > before {
@@ -2530,10 +2575,7 @@ impl RegexBuilder {
                     return Ok(());
                 }
 
-                // Reject repetitions exceeding the compile-time cap.
-                if max != usize::MAX && max > self.config.max_repetition {
-                    return Err(Error::RepetitionTooLarge(max, self.config.max_repetition));
-                }
+                self.check_repetition(min, max)?;
 
                 if self.config.decompose_unbounded && max == usize::MAX && min >= 2 {
                     return self.emit_decomposed_unbounded(&rep.sub, min);
@@ -2551,8 +2593,8 @@ impl RegexBuilder {
     /// and an unrolled `X{min,}` does not change.
     ///
     /// `X{min-1}` goes through [`emit_repetition`](Self::emit_repetition),
-    /// so it is unrolled or counted as a written `X{min-1}` would be, except
-    /// that it skips the `max_repetition` check, which `X{min,}` never had;
+    /// so it is unrolled or counted as a written `X{min-1}` would be (within
+    /// the repetition limit, as `X{min,}` is checked against it);
     /// `X{1}` is `X` itself, as `regex-syntax` makes a written `X{1}`.  A
     /// `?`, `*` or `+` on `X` is not merged into the `+`: `hir_optimize`
     /// would do that for a written `(?:Y+)+`, not the unroller.
@@ -2625,8 +2667,7 @@ impl RegexBuilder {
             let before = self.postfix.len();
             self.hir2postfix(sub)?;
             if self.postfix.len() > before {
-                self.postfix
-                    .push(RegexHirNode::CounterLoop { counter, min, max });
+                self.push_counter_loop(counter, min, max)?;
             }
             // else: body is empty — repetition of nothing is nothing.
         } else {
@@ -2636,11 +2677,7 @@ impl RegexBuilder {
             let before = self.postfix.len();
             self.hir2postfix(sub)?;
             if self.postfix.len() > before {
-                self.postfix.push(RegexHirNode::CounterLoop {
-                    counter,
-                    min: 1,
-                    max,
-                });
+                self.push_counter_loop(counter, 1, max)?;
                 self.postfix.push(RegexHirNode::RepeatZeroOne);
             }
             // else: body is empty — repetition of nothing is nothing.
@@ -5888,6 +5925,7 @@ mod tests {
         builds.push((0, false, build_regex_with_config(pattern, config(0, false))));
         for (unroll, merge, re) in &builds {
             let label = format!("unroll={unroll} merge={merge}");
+            assert_counters_within(re, RegexConfig::default().max_repetition, &label);
             test_all_tiers(pattern, re, &oracle, inputs, &label, &mut tier3);
             // NFA-guided input generation: walk the NFA with
             // counter-boundary schedules to produce structurally
@@ -16351,6 +16389,219 @@ mod tests {
         }
     }
 
+    /// Bodies with known estimates, built so that one more operation in
+    /// the estimate or in `try_unroll` overflows a 64-bit `usize`:
+    /// - `W`: `2^32 + 1` states;
+    /// - `V`: `(2^64 - 1) / 3` states, so three copies are `usize::MAX`
+    ///   exactly and anything added to them overflows;
+    /// - `Z`: `2^33` states, so `2^31` copies are `2^64`.
+    const SAT_W: &str = "(?:ab){2147483648}c";
+    const SAT_V: &str = "(?:(?:ab){2147483648}c){1431655765}";
+    const SAT_Z: &str = "(?:abcd){2147483648}";
+
+    /// The building blocks have the estimates the saturation tests rely on.
+    #[test]
+    fn test_saturation_bodies() {
+        let estimate = |p: &str| RegexBuilder::estimate_nfa_states(&super::parse_hir(p).unwrap());
+        assert_eq!(estimate(SAT_W), (1 << 32) + 1);
+        assert_eq!(estimate(SAT_V), usize::MAX / 3);
+        assert_eq!(estimate(&format!("(?:{SAT_V}){{3}}")), usize::MAX);
+        assert_eq!(estimate(SAT_Z), 1 << 33);
+    }
+
+    /// An estimate that overflows saturates at `usize::MAX` in every arm,
+    /// rather than wrapping to a small count that passes the limit.
+    #[test]
+    fn test_estimate_nfa_states_saturates() {
+        // Exactly `usize::MAX`: one more state overflows.
+        let y = format!("(?:{SAT_V}){{3}}");
+        let cases = [
+            format!("{y}d"),                        // concatenation
+            format!("(?:{y}|d)"),                   // alternation, branches
+            format!("(?:{y}|)"),                    // alternation, its Split
+            format!("(?:{y})?"),                    // `?`
+            format!("(?:{y})*"),                    // `*`
+            format!("(?:{y})+"),                    // `+`
+            format!("(?:{SAT_Z}){{2147483648}}"),   // X{n}
+            format!("(?:{SAT_Z}){{0,2147483648}}"), // X{0,m}: copies
+            format!("(?:{SAT_V}){{0,3}}"),          // X{0,m}: Splits
+            format!("(?:{SAT_Z}){{2147483648,}}"),  // X{n,}: copies
+            format!("(?:{SAT_V}){{3,}}"),           // X{n,}: Split
+            format!("(?:{SAT_Z}){{2,2147483648}}"), // X{n,m}: copies
+            format!("(?:{SAT_V}){{2,3}}"),          // X{n,m}: Splits
+                                                    // A dense `a{0,m}` is `m + 1`: `m` is at most `u32::MAX`, so
+                                                    // it cannot overflow on a 64-bit target.
+        ];
+        for pattern in &cases {
+            let hir = super::parse_hir(pattern).expect("pattern parses");
+            assert_eq!(
+                RegexBuilder::estimate_nfa_states(&hir),
+                usize::MAX,
+                "`{pattern}`"
+            );
+            let result = Regex::new(pattern);
+            assert!(
+                matches!(
+                    result,
+                    Err(Error::PatternTooComplex {
+                        estimated: usize::MAX,
+                        ..
+                    })
+                ),
+                "`{pattern}`: {result:?}"
+            );
+        }
+    }
+
+    /// `try_unroll` saturates the cost of the copies: a wrapped cost would
+    /// be under the unrolling limit and expand a body of billions of
+    /// states.  With the estimate and repetition limits lifted, each of
+    /// these keeps its counter; a wrapped cost would unroll it into copies
+    /// that each bring their own counters, or more than a regex can hold.
+    #[test]
+    fn test_try_unroll_cost_saturates() {
+        let config = RegexConfig {
+            max_repetition: usize::MAX,
+            max_estimated_states: usize::MAX,
+            max_unroll_states: 1000,
+            ..Default::default()
+        };
+        for (pattern, counters) in [
+            (format!("x(?:{SAT_Z}){{2147483648}}y"), 2), // X{n}: 2^64 copies
+            (format!("x(?:{SAT_Z}){{2147483647,2147483648}}y"), 2), // X{n,m}
+            (format!("x(?:{SAT_Z}){{2147483648,}}y"), 2), // X{n,}
+            (format!("x(?:{SAT_V}){{2,3}}y"), 3),        // X{n,m}: + Split
+            (format!("x(?:{SAT_V}){{3,}}y"), 3),         // X{n,}: + Split
+        ] {
+            let re = Regex::with_config(&pattern, config.clone())
+                .unwrap_or_else(|e| panic!("`{pattern}`: {e}"));
+            assert_eq!(re.num_counters, counters, "`{pattern}`");
+        }
+    }
+
+    // -------------------------------------------------------------------
+    // RegexConfig::max_repetition
+    // -------------------------------------------------------------------
+
+    /// Every counter of `re` is within `limit`: its `max`, or its `min`
+    /// when it has no upper bound.
+    fn assert_counters_within(re: &Regex, limit: usize, label: &str) {
+        for i in 0..re.num_counters {
+            let info = re.counter_info(i);
+            let count = if info.max == usize::MAX {
+                info.min
+            } else {
+                info.max
+            };
+            assert!(
+                count <= limit,
+                "{label}: counter {i} {{{},{}}} exceeds {limit}",
+                info.min,
+                info.max
+            );
+        }
+    }
+
+    /// The limit applies to the largest finite count of every repetition:
+    /// `m` in `X{m}` and `X{n,m}`, `n` in `X{n,}`.
+    #[test]
+    fn test_max_repetition_counts() {
+        for (pattern, count) in [
+            ("x.{1001}y", 1001),
+            ("x.{0,1001}y", 1001),
+            ("x.{5,1001}y", 1001),
+            ("x.{1001,}y", 1001),
+            ("x(?:ab){1001,}y", 1001),
+            ("x.{1000}(?:a.{1001,})?y", 1001),
+        ] {
+            for config in decompose_configs(false)
+                .into_iter()
+                .chain(decompose_configs(true))
+            {
+                let result = Regex::with_config(pattern, config);
+                assert!(
+                    matches!(result, Err(Error::RepetitionTooLarge(c, 1000)) if c == count),
+                    "`{pattern}`: {result:?}"
+                );
+            }
+        }
+        for pattern in ["x.{1000}y", "x.{0,1000}y", "x.{1000,}y", "x(?:ab){1000,}y"] {
+            for config in decompose_configs(false)
+                .into_iter()
+                .chain(decompose_configs(true))
+            {
+                let re = build_regex_with_config(pattern, config);
+                assert_counters_within(&re, 1000, pattern);
+            }
+        }
+    }
+
+    /// Adjacent repetitions are merged only while the merged count stays
+    /// within the limit; the run goes on with the next one.
+    #[test]
+    fn test_max_repetition_bounds_merging() {
+        let counters = |pattern: &str| {
+            let re = build_regex_with_config(pattern, decompose_configs(false)[1].clone());
+            (0..re.num_counters)
+                .map(|i| {
+                    let info = re.counter_info(i);
+                    (info.min, info.max)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(counters("x.{0,500}.{0,500}y"), [(1, 1000)]);
+        assert_eq!(counters("x.{0,600}.{0,600}y"), [(1, 600), (1, 600)]);
+        assert_eq!(counters("x.{0,400}.{0,400}.{0,400}y"), [(1, 800), (1, 400)]);
+        assert_eq!(
+            counters("x.{2,600}.{3,400}.{1,900}y"),
+            [(5, 1000), (1, 900)]
+        );
+        // What they match is unchanged.
+        for pattern in ["^x.{0,600}.{0,600}y$", "x.{2,600}.{3,400}.{1,900}y"] {
+            let oracle = regex::bytes::Regex::new(&format!("(?s-u){pattern}"))
+                .expect("regex crate should parse pattern");
+            for config in decompose_configs(false) {
+                let label = format!(
+                    "unroll={} merge={}",
+                    config.max_unroll_states, config.merge_repetitions
+                );
+                let re = build_regex_with_config(pattern, config);
+                assert_counters_within(&re, 1000, pattern);
+                let generated = generate_nfa_inputs(&re, 200);
+                test_generated(pattern, &re, &oracle, &generated, &label, false);
+                test_auto(pattern, &re, &oracle, &[], &generated, &label);
+            }
+        }
+    }
+
+    /// A `max_repetition` above [`MAX_REPETITION_LIMIT`] is that limit: a
+    /// count must stay below `u32::MAX`, which the counting tiers use for
+    /// "no upper bound".  Merging stops there too.
+    #[test]
+    fn test_max_repetition_is_capped() {
+        let config = RegexConfig {
+            max_repetition: usize::MAX,
+            max_estimated_states: usize::MAX,
+            max_unroll_states: 0,
+            ..Default::default()
+        };
+        let top = u32::MAX as usize;
+        let result = Regex::with_config(&format!("xa{{{top}}}y"), config.clone());
+        assert!(
+            matches!(result, Err(Error::RepetitionTooLarge(c, MAX_REPETITION_LIMIT)) if c == top),
+            "{result:?}"
+        );
+        let result = Regex::with_config(&format!("xa{{{top},}}y"), config.clone());
+        assert!(
+            matches!(result, Err(Error::RepetitionTooLarge(c, MAX_REPETITION_LIMIT)) if c == top),
+            "{result:?}"
+        );
+        let half = MAX_REPETITION_LIMIT / 2 + 1;
+        let re = build_regex_with_config(&format!("xa{{0,{half}}}a{{0,{half}}}y"), config);
+        assert_eq!(re.num_counters, 2);
+        assert_counters_within(&re, MAX_REPETITION_LIMIT, "two halves");
+    }
+
     // -------------------------------------------------------------------
     // RegexConfig::decompose_unbounded
     // -------------------------------------------------------------------
@@ -16546,17 +16797,28 @@ mod tests {
                 );
             }
         }
-        // `X{n-1}` beyond `max_repetition`: `X{n,}` never had that limit.
-        let re = build_regex_with_config(
-            "(?:ab|c){1500,}d",
-            RegexConfig {
-                decompose_unbounded: true,
+        // `X{n,}` is held to `max_repetition` with or without the option,
+        // so `X{n-1}` always is.
+        for decompose_unbounded in [false, true] {
+            let config = RegexConfig {
+                decompose_unbounded,
                 max_estimated_states: 8192,
                 ..Default::default()
-            },
-        );
-        let info = re.counter_info(0);
-        assert_eq!((info.min, info.max), (1499, 1499));
+            };
+            let result = Regex::with_config("(?:ab|c){1001,}d", config.clone());
+            assert!(
+                matches!(result, Err(Error::RepetitionTooLarge(1001, 1000))),
+                "{result:?}"
+            );
+            let re = build_regex_with_config("(?:ab|c){1000,}d", config);
+            let info = re.counter_info(0);
+            let expected = if decompose_unbounded {
+                (999, 999)
+            } else {
+                (1000, usize::MAX)
+            };
+            assert_eq!((info.min, info.max), expected);
+        }
     }
 
     /// Deeply nested `{n,}` are rejected by the compile limit as quickly
