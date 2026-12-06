@@ -365,6 +365,8 @@ scripts/perf.py wall reengage:'tier2_overlap' tier1_assertions:'tier2/bytewise' 
 
 Run `wall` as well as `gate` after a change to a hot loop: the same
 instruction count can be several per cent slower on the clock.
+`docs/hot-loop-kernels.md` is the recipe for giving a hot loop a
+specialised kernel, with the Tier 2 live run as the worked example.
 
 The Criterion cases used for Tier 2 wall-clock comparisons (the bytewise
 ones are cross-tier controls in the assertion suite):
