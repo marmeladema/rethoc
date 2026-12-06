@@ -1405,6 +1405,8 @@ impl<'a> Tier4DfaMatcher<'a> {
     }
 
     /// Feed a byte slice.
+    // Out of line: `AnyMatcher::chunk` stays a thin dispatcher (see there).
+    #[inline(never)]
     pub fn chunk(&mut self, input: &[u8]) {
         for &b in input {
             if self.ever_matched {
@@ -1415,6 +1417,8 @@ impl<'a> Tier4DfaMatcher<'a> {
     }
 
     /// Signal end-of-input and return match result.
+    // Out of line: `AnyMatcher::finish` stays a thin dispatcher (see there).
+    #[inline(never)]
     pub fn finish(mut self) -> bool {
         if self.ever_matched {
             // Free remaining contexts.

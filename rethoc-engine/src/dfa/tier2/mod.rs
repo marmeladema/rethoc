@@ -2441,12 +2441,23 @@ impl<'a> Tier2DfaMatcher<'a> {
             return;
         }
 
-        if let [byte] = input
-            && self.current == Tier2StateId::START
-            && !self.has_live_counters
-            && !self.prefilter.accepts(*byte)
-        {
-            // Test a singleton in place instead of starting a SIMD scan.
+        if let [byte] = input {
+            if self.current == Tier2StateId::START
+                && !self.has_live_counters
+                && !self.prefilter.accepts(*byte)
+            {
+                // Test a singleton in place instead of starting a SIMD scan.
+                return;
+            }
+            // One byte is one step: the scanning loops below would set up
+            // a run (idle, dead or prefiltered) that has nothing to skip.
+            // A stream fed one byte, or byte by byte, pays for that setup
+            // on every call (`bench_short_streams`).
+            if self.cache.stride == 256 {
+                self.advance::<true>(input, 0);
+            } else {
+                self.advance::<false>(input, 0);
+            }
             return;
         }
 
@@ -2513,8 +2524,8 @@ impl<'a> Tier2DfaMatcher<'a> {
             if self.status != SearchStatus::Searching {
                 return;
             }
-            // chunk() already checked an idle singleton against the prefilter.
-            if self.current == Tier2StateId::START && !self.has_live_counters && input.len() > 1 {
+            // chunk() takes a singleton itself, so there is input to skip.
+            if self.current == Tier2StateId::START && !self.has_live_counters {
                 if let Some(offset) = finder(&input[i..]) {
                     i += offset;
                 } else {
@@ -2931,6 +2942,131 @@ mod tests {
                             (cache_a, memory_a),
                             (cache_b, memory_b),
                             &[head, tail],
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// What a matcher has come to, in terms that do not depend on the
+    /// ids its cache gave to states: the NFA states and context of the
+    /// current state, the search status, and every phase's instances
+    /// (oldest value, count, total of the deltas, deltas).
+    type ChunkingSnapshot = (
+        String,
+        SearchStatus,
+        (bool, usize),
+        Vec<(u32, u32, u32, Vec<u32>)>,
+    );
+
+    fn chunking_snapshot(m: &Tier2DfaMatcher) -> ChunkingSnapshot {
+        // Once a match is found nothing reads the state again, and the
+        // paths stop on it at different points (before or after dropping
+        // the states of a counter with no instance left).
+        if m.status == SearchStatus::Matched {
+            return ("matched".to_string(), m.status, (false, 0), Vec::new());
+        }
+        let state = if m.current.is_dead() {
+            "dead".to_string()
+        } else {
+            let state = &m.cache.inner.states[m.current.idx()];
+            format!("{:?} {:?}", state.nfa_states, state.context)
+        };
+        let (_, status, live, phases) = live_snapshot(m);
+        let phases = phases
+            .into_iter()
+            .map(|(oldest, count, total_delta, _head, deltas)| (oldest, count, total_delta, deltas))
+            .collect();
+        (state, status, live, phases)
+    }
+
+    /// However the input is cut, the matcher ends in the same place: fed
+    /// whole (the scanning loops), byte by byte (one step per call, taken
+    /// in `chunk` itself) and split in two at every point, which mixes
+    /// both.  Every input up to five bytes over a small alphabet; patterns
+    /// with and without a prefilter, anchored ones that end dead, a
+    /// two-byte body and two counters; each cut on its own cache, with
+    /// the default state cap and the smallest one, with and without byte
+    /// classes.
+    #[test]
+    fn test_chunking_does_not_change_the_state() {
+        const ALPHABET: &[u8] = b"abc\n";
+        let mut inputs: Vec<Vec<u8>> = vec![Vec::new()];
+        let mut from = 0;
+        for _ in 0..5 {
+            let end = inputs.len();
+            for i in from..end {
+                for &byte in ALPHABET {
+                    let mut input = inputs[i].clone();
+                    input.push(byte);
+                    inputs.push(input);
+                }
+            }
+            from = end;
+        }
+
+        for pattern in [
+            "a.{0,3}c",
+            "^a.{2,4}c",
+            "^ab{2,3}c",
+            "a.{2,}c",
+            "[ab].{1,3}c",
+            ".{2,4}c",
+            "a(?:bc){2,3}a",
+            "a{2,3}b{2,3}c",
+            "\n(?:[ab]{2,4}|(?:b[bc]){2,3})$",
+            r"\ba.{1,2}c",
+            "(?m)a.{0,2}$",
+        ] {
+            for (classes, max_states) in [
+                (false, None),
+                (false, Some(crate::dfa::DFA_MIN_STATES)),
+                (true, None),
+                (true, Some(crate::dfa::DFA_MIN_STATES)),
+            ] {
+                let re = if classes {
+                    build_with_byte_classes(pattern)
+                } else {
+                    build(pattern)
+                };
+                assert!(re.tier2_eligible, "`{pattern}` must be tier 2 eligible");
+                let analysis = re.tier2_analysis.as_ref().unwrap();
+                let mut memories = [(); 3].map(|()| DfaMemory::default());
+                let mut caches = [(); 3].map(|()| Tier2DfaCache::new());
+                for (cache, memory) in caches.iter_mut().zip(&mut memories) {
+                    if let Some(max_states) = max_states {
+                        cache.set_max_states(max_states);
+                    }
+                    cache.prepare(memory, &re, analysis);
+                }
+                let mut run = |which: usize, chunks: &[&[u8]]| {
+                    let mut m = Tier2DfaMatcher::new(
+                        &mut caches[which],
+                        &mut memories[which],
+                        &re,
+                        analysis,
+                    );
+                    for chunk in chunks {
+                        m.chunk(chunk);
+                    }
+                    let snapshot = chunking_snapshot(&m);
+                    (snapshot, m.finish())
+                };
+                for input in &inputs {
+                    let whole = run(0, &[input]);
+                    let bytewise: Vec<&[u8]> = input.chunks(1).collect();
+                    assert_eq!(
+                        run(1, &bytewise),
+                        whole,
+                        "`{pattern}` on {input:?}, byte by byte"
+                    );
+                    for split in 1..input.len() {
+                        let (head, tail) = input.split_at(split);
+                        assert_eq!(
+                            run(2, &[head, tail]),
+                            whole,
+                            "`{pattern}` on {input:?}, split at {split}"
                         );
                     }
                 }
