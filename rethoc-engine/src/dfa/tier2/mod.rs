@@ -75,11 +75,10 @@ impl DiffCounter {
     }
 
     /// Pre-allocate the ring buffer.  `max_instances` is the counter's
-    /// `max` value — capped to avoid huge allocations for unbounded
-    /// repetitions.  The ring grows on demand if more capacity is needed.
+    /// `max` value — capped to avoid huge allocations for large bounds.
+    /// The ring grows on demand if more capacity is needed.
     fn reserve(&mut self, max_instances: usize) {
         // Cap initial allocation: 4096 entries = 16 KB per phase.
-        // Unbounded counters (max = usize::MAX) start small and grow.
         let cap = max_instances.clamp(1, 4096).next_power_of_two();
         if self.ring.len() < cap {
             self.ring.resize(cap, 0);
@@ -178,6 +177,12 @@ impl DiffCounter {
 // Per-counter metadata (no heap)
 // ---------------------------------------------------------------------------
 
+/// [`CounterMeta::max`] of a counter with no upper bound (`X{n,}`).
+///
+/// Such a counter keeps one saturating instance per phase instead of one
+/// per seed: see [`CounterState::seed`] and [`CounterState::increment`].
+const UNBOUNDED: u32 = u32::MAX;
+
 /// Per-counter metadata indexing into the flat phases array.
 #[derive(Clone, Debug)]
 struct CounterMeta {
@@ -187,9 +192,21 @@ struct CounterMeta {
     num_phases: usize,
     /// Which phase fires CInc on the current byte (cycles 0..L-1).
     active_phase: usize,
-    /// Counter parameters.
+    /// Counter parameters.  `max` is [`UNBOUNDED`] for `X{n,}`.
     min: u32,
     max: u32,
+}
+
+impl CounterMeta {
+    /// Ring entries to reserve per phase: one for an unbounded counter,
+    /// whose phases never hold more than one instance.
+    fn ring_reserve(&self) -> usize {
+        if self.max == UNBOUNDED {
+            1
+        } else {
+            self.max as usize
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -336,9 +353,10 @@ struct Transition {
     /// Seeds to apply BEFORE counter_increment.
     ///
     /// These come from Phase 1 deferred-assertion resolution on counting
-    /// transitions where the resolved path consumed the L=1 counter body
-    /// (initial_value > 0).  The seed must be visible to the increment
-    /// so the counter can break on this very transition.
+    /// transitions where the resolved path consumed the L=1 counter body.
+    /// Their value is 0, like every seed: the increment on this same
+    /// transition counts the consumed byte.  The seed must be visible to
+    /// the increment so the counter can break on this very transition.
     pre_seeds: Box<[(CounterIdx, u32)]>,
     /// Seeds to apply AFTER counter_increment and counter_reset.
     ///
@@ -607,20 +625,33 @@ impl CounterState {
         self.phases.clear();
         self.meta.clear();
         for spec in counters {
+            // Finite counts are held to `MAX_REPETITION_LIMIT` at compile
+            // time, so they fit in a `u32` and never read as `UNBOUNDED`.
+            debug_assert!(
+                spec.min <= crate::MAX_REPETITION_LIMIT
+                    && (spec.max == usize::MAX || spec.max <= crate::MAX_REPETITION_LIMIT),
+                "tier 2 counter {{{},{}}} past the repetition limit",
+                spec.min,
+                spec.max,
+            );
             let nph = spec.body_byte_length.max(1);
-            let phase_start = self.phases.len();
-            for _ in 0..nph {
-                let mut dc = DiffCounter::new();
-                dc.reserve(spec.max);
-                self.phases.push(dc);
-            }
-            self.meta.push(CounterMeta {
-                phase_start,
+            let meta = CounterMeta {
+                phase_start: self.phases.len(),
                 num_phases: nph,
                 active_phase: 0,
                 min: spec.min as u32,
-                max: spec.max as u32,
-            });
+                max: if spec.max == usize::MAX {
+                    UNBOUNDED
+                } else {
+                    spec.max as u32
+                },
+            };
+            for _ in 0..nph {
+                let mut dc = DiffCounter::new();
+                dc.reserve(meta.ring_reserve());
+                self.phases.push(dc);
+            }
+            self.meta.push(meta);
         }
         self.total_phases = self.phases.len();
     }
@@ -636,9 +667,9 @@ impl CounterState {
         self.phases.resize(self.total_phases, DiffCounter::new());
         for m in &mut self.meta {
             m.active_phase = 0;
-            let max = m.max as usize;
+            let reserve = m.ring_reserve();
             for p in &mut self.phases[m.phase_start..m.phase_start + m.num_phases] {
-                p.reserve(max);
+                p.reserve(reserve);
             }
         }
     }
@@ -665,6 +696,10 @@ impl CounterState {
 
     /// Increment the active phase of counter `c_idx`.
     /// Returns `true` if any instance can break (oldest >= min).
+    ///
+    /// An unbounded counter's phase holds one instance (see
+    /// [`seed`](Self::seed)), whose value stops at `min`: past it no count
+    /// is observable, and nothing expires.
     #[inline(always)]
     fn increment(&mut self, c_idx: usize) -> bool {
         let m = &self.meta[c_idx];
@@ -673,6 +708,13 @@ impl CounterState {
         let phase = &mut self.phases[phase_idx];
         if phase.is_empty() {
             return false;
+        }
+        if m.max == UNBOUNDED {
+            debug_assert_eq!(phase.count, 1, "unbounded phase with several instances");
+            if phase.oldest < m.min {
+                phase.increment_all();
+            }
+            return phase.oldest >= m.min;
         }
         phase.increment_all();
         let can_break = phase.oldest >= m.min;
@@ -735,8 +777,31 @@ impl CounterState {
             m.active_phase - 1
         };
         let phase_idx = m.phase_start + target_phase;
-        let was_empty = self.phases[phase_idx].is_empty();
-        self.phases[phase_idx].alloc_new_with_value(initial_value);
+        let phase = &mut self.phases[phase_idx];
+        if m.max == UNBOUNDED {
+            if phase.is_empty() {
+                phase.alloc_new_with_value(initial_value.min(m.min));
+                self.live_count += 1;
+            } else {
+                // Without an upper bound only the oldest instance of a
+                // phase is observable, so the new one is dropped:
+                // - every instance of the phase increments in lockstep, and
+                //   the break test reads the oldest value only;
+                // - nothing removes the oldest instance while keeping
+                //   younger ones: the only partial removal is the expiry at
+                //   `max` in `increment`, which an unbounded counter never
+                //   reaches; the resets clear a whole phase or every phase;
+                // - a seed is never larger than the phase's youngest value
+                //   (every seed, pre-seed and start seed has the value 0,
+                //   and `alloc_new_with_value` assumes the same), so the
+                //   oldest one dominates it.  Both stop at `min`, as an
+                //   instance started in an empty phase would.
+                debug_assert!(initial_value.min(m.min) <= phase.oldest);
+            }
+            return;
+        }
+        let was_empty = phase.is_empty();
+        phase.alloc_new_with_value(initial_value);
         if was_empty {
             self.live_count += 1;
         }
@@ -1694,10 +1759,10 @@ impl<'a> Tier2DfaMatcher<'a> {
         let mut any_can_break = false;
 
         // Apply pre_seeds BEFORE counter_increment.
-        // These are resolved seeds (initial_value > 0) from Phase 1
-        // deferred-assertion resolution on L=1 counter bodies.  The seed
-        // must be visible to the increment so the counter can break on
-        // this very transition.
+        // These are resolved seeds (value 0, counted by the increment
+        // below) from Phase 1 deferred-assertion resolution on L=1 counter
+        // bodies.  The seed must be visible to the increment so the
+        // counter can break on this very transition.
         for (counter, initial_value) in &t.pre_seeds {
             let c_idx = counter.idx();
             if c_idx < self.cache.counters.meta.len() {
@@ -2088,7 +2153,14 @@ impl fmt::Display for Tier2DfaMatcher<'_> {
                 let phase_idx = meta.phase_start + meta.active_phase;
                 if phase_idx < self.cache.counters.phases.len() {
                     let dc = &self.cache.counters.phases[phase_idx];
-                    if dc.count > 0 {
+                    if dc.count > 0 && meta.max == UNBOUNDED {
+                        // One instance standing for every younger one.
+                        write!(
+                            f,
+                            "c{ci}: oldest={} (unbounded, saturates at {})",
+                            dc.oldest, meta.min
+                        )?;
+                    } else if dc.count > 0 {
                         write!(
                             f,
                             "c{ci}: {} inst oldest={} youngest={}",
@@ -3071,12 +3143,12 @@ mod tests {
         assert!(match_tier2(&mut mem, &re, &long_input));
     }
 
-    // ── Ring buffer growth for unbounded counters ──
+    // ── Long runs on unbounded counters ──
 
     #[test]
-    fn test_prepare_ring_grows_for_unbounded() {
-        // a{2,}b — unbounded counter, ring starts at the initial cap
-        // and must grow for long inputs.
+    fn test_prepare_long_run_unbounded() {
+        // a{2,}b — unbounded counter: one saturating instance per phase,
+        // however long the run (see the CounterState tests below).
         let re = build("a{2,}b");
         let mut mem = MatcherMemory::default();
 
@@ -3372,6 +3444,90 @@ mod tests {
 
         // Increment should still work correctly after growth.
         assert!(cs.increment(0)); // oldest=1 >= min=1
+    }
+
+    // ── unbounded counters ──
+
+    #[test]
+    fn test_counter_state_populate_unbounded() {
+        let cs = make_counter_state(&[(40, usize::MAX, 2), (3, 7, 1)]);
+        assert_eq!(cs.meta[0].max, UNBOUNDED);
+        assert_eq!(cs.meta[1].max, 7);
+        // One ring entry per phase: an unbounded phase never uses its ring.
+        assert_eq!(cs.phases[0].ring.len(), 1);
+        assert_eq!(cs.phases[1].ring.len(), 1);
+        // A bounded counter still reserves up to its `max`.
+        assert_eq!(cs.phases[2].ring.len(), 8);
+    }
+
+    #[test]
+    fn test_counter_state_unbounded_saturates() {
+        let mut cs = make_counter_state(&[(5, usize::MAX, 1)]);
+        let cap = cs.phases[0].ring.len();
+        for i in 1..=10_000u32 {
+            cs.seed(0, 0);
+            let can_break = cs.increment(0);
+            // The oldest instance was seeded first: i increments.
+            assert_eq!(can_break, i >= 5, "after {i} increments");
+            assert_eq!(cs.phases[0].count, 1);
+            assert_eq!(cs.phases[0].oldest, i.min(5));
+            cs.advance_all_phases();
+        }
+        assert_eq!(cs.phases[0].ring.len(), cap);
+        assert_eq!(cs.phases[0].total_delta, 0);
+        assert_eq!(cs.live_count, 1);
+    }
+
+    #[test]
+    fn test_counter_state_unbounded_multi_phase() {
+        // body_len=3: one instance per phase, seeded on every byte.
+        let mut cs = make_counter_state(&[(4, usize::MAX, 3)]);
+        let mut breaks = 0;
+        for _ in 0..3000 {
+            cs.seed(0, 0);
+            if cs.increment(0) {
+                breaks += 1;
+            }
+            cs.advance_all_phases();
+        }
+        for p in &cs.phases {
+            assert_eq!(p.count, 1);
+            assert_eq!(p.oldest, 4);
+            assert_eq!(p.ring.len(), 1);
+        }
+        assert_eq!(cs.live_count, 3);
+        assert!(breaks > 0);
+        cs.reset_counter(0);
+        assert!(!cs.has_live());
+    }
+
+    #[test]
+    fn test_counter_state_unbounded_reset_restarts_count() {
+        let mut cs = make_counter_state(&[(3, usize::MAX, 1)]);
+        cs.seed(0, 0);
+        for _ in 0..10 {
+            cs.increment(0);
+        }
+        assert_eq!(cs.phases[0].oldest, 3);
+        // A seed into a live phase does not restart the count.
+        cs.seed(0, 0);
+        assert!(cs.increment(0));
+        // After a reset the next seed starts from 0 again.
+        cs.reset_active_phase(0);
+        assert!(!cs.has_live());
+        cs.seed(0, 0);
+        assert!(!cs.increment(0));
+        assert!(!cs.increment(0));
+        assert!(cs.increment(0));
+    }
+
+    #[test]
+    fn test_counter_state_unbounded_seed_value_capped_at_min() {
+        let mut cs = make_counter_state(&[(3, usize::MAX, 1)]);
+        cs.seed(0, 10);
+        assert_eq!(cs.phases[0].oldest, 3);
+        assert!(cs.increment(0));
+        assert_eq!(cs.phases[0].oldest, 3);
     }
 
     // ── ensure_phases idempotent ──

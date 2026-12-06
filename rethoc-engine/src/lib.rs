@@ -14836,6 +14836,98 @@ mod tests {
                 ("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbc", false),
             ],
         }
+        // Bug 82: an unbounded tier 2 counter kept one instance per seed,
+        // with `u32::MAX` as its bound: memory grew with the run, and a
+        // count past 2^32 expired.  Now each phase keeps one instance that
+        // saturates at `min`.  Every byte of a run seeds here.
+        test_tier2_unbounded_counter_saturates {
+            pattern: r"x.{40,}y",
+            memory: 981,
+            min_tier: 2,
+            inputs: [
+                ("xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaay", false),
+                ("xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaay", true),
+                ("xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaay", true),
+                ("xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaay", true),
+                ("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxy", false),
+                ("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxy", true),
+                ("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxy", true),
+                ("", false),
+            ],
+        }
+        // Bug 82, two-byte body: one saturating instance per phase.  An
+        // `a` interrupts the body, so the seeds do not overlap.
+        test_tier2_unbounded_counter_saturates_multi_byte_body {
+            pattern: r"a(?:xy){20,}c",
+            memory: 1015,
+            min_tier: 2,
+            inputs: [
+                ("axyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyc", false),
+                ("axyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyc", true),
+                ("axyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyc", true),
+                ("axyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyc", true),
+                ("axyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxc", false),
+                ("axyaxyaxyaxyaxyaxyaxyaxyaxyaxyaxyaxyaxyaxyaxyaxyaxyaxyaxyaxyaxyaxyaxyaxyaxyaxyaxyaxyaxyaxyc", false),
+                ("axyaxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyc", true),
+                ("aaxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyc", false),
+                ("axyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyyxyxyxyxyxyxyxyxyxyxyxyc", false),
+                ("axyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyaxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyc", false),
+                ("", false),
+            ],
+        }
+        // Bug 82, two-byte body whose seed byte is also a body byte: a run
+        // of `a` seeds into both phases while both hold a live instance.
+        test_tier2_unbounded_counter_saturates_overlapping_seeds {
+            pattern: r"a(?:[ax][ay]){20,}c",
+            memory: 1079,
+            min_tier: 2,
+            inputs: [
+                ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac", false),
+                ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac", true),
+                ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac", true),
+                ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac", true),
+                ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaxc", false),
+                ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaayyaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac", false),
+                ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaayyaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac", true),
+                ("xyxyaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac", false),
+                ("axyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyxyaac", true),
+            ],
+        }
+        // Bug 82 with two unbounded counters, each saturating in turn.
+        test_tier2_two_unbounded_counters_saturate {
+            pattern: r"[a-z]{40,}=[0-9]{40,}",
+            memory: 1050,
+            min_tier: 2,
+            inputs: [
+                ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa=1111111111111111111111111111111111111111", false),
+                ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa=111111111111111111111111111111111111111", false),
+                ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa=1111111111111111111111111111111111111111", true),
+                ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa=111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111", true),
+                ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb=1111111111111111111111111111111111111111", false),
+                ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa=111111111111111111111111111111111111111-2222222222222222222222222222222222222222", false),
+                ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa=111111111111111111111111111111111111111111111=222222222222222222222222222222222222222", true),
+                ("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx=1111111111111111111111111111111111111111=2222222222222222222222222222222222222222", false),
+                ("", false),
+            ],
+        }
+        // Bug 82 with a word boundary after the saturating counter.
+        test_tier2_unbounded_counter_saturates_before_boundary {
+            pattern: r"a.{40,}\b",
+            memory: 993,
+            min_tier: 2,
+            inputs: [
+                ("abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", false),
+                ("abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", true),
+                ("abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb ", false),
+                ("a                                        b", true),
+                ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", true),
+                ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", false),
+                ("a                                                                                ", false),
+                ("a                                                                                b", true),
+                ("a---------------------------------------------\n                                       ", false),
+                ("", false),
+            ],
+        }
     }
 
     /// Every 12-letter word over `a`/`b`, concatenated: 49 KB that take a
