@@ -86,6 +86,14 @@ Repetitions are unrolled up to `max_unroll_states` and same-body
 repetitions merged, so a pattern may need counters only with unrolling or
 merging disabled. Many counter-tier bugs only show up that way.
 
+Every repetition count (`m` in `X{n,m}` and `X{m}`, `n` in `X{n,}`) is
+held to `max_repetition` (default 1000), and so is every counter the
+compiler builds: merging stops before the sum exceeds it, and each counter
+is checked where it is created. `max_repetition` takes effect up to
+`MAX_REPETITION_LIMIT` (`u32::MAX - 1`): the counting tiers store counts in
+a `u32` and use `u32::MAX` for "no upper bound". `estimate_nfa_states`
+saturates rather than wrapping.
+
 `RegexConfig::decompose_unbounded` (CLI `--decompose-unbounded`, also on
 `sweep`; off by default) compiles `X{n,}` (`n >= 2`) as `X{n-1}X+`: the
 form `estimate_nfa_states` counts and `try_unroll` builds, so an unrolled
