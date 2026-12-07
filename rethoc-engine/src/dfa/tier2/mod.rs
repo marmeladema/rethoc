@@ -698,6 +698,10 @@ pub(crate) struct CounterState {
     phases: Vec<DiffCounter>,
     /// Per-counter metadata (phase range, active_phase, min, max).
     meta: Vec<CounterMeta>,
+    /// The counters with more than one phase, as indexes into `meta`:
+    /// the only ones whose active phase moves, so the only ones
+    /// [`advance_all_phases`](Self::advance_all_phases) visits.
+    multi_phase: Vec<u32>,
     /// Total number of phase slots (sum of num_phases across counters).
     /// Computed once in [`Tier2DfaCache::prepare`].
     total_phases: usize,
@@ -711,6 +715,7 @@ impl CounterState {
         Self {
             phases: Vec::new(),
             meta: Vec::new(),
+            multi_phase: Vec::new(),
             total_phases: 0,
             live_count: 0,
         }
@@ -723,6 +728,7 @@ impl CounterState {
     fn populate(&mut self, counters: &[crate::CounterInfo]) {
         self.phases.clear();
         self.meta.clear();
+        self.multi_phase.clear();
         for spec in counters {
             // Finite counts are held to `MAX_REPETITION_LIMIT` at compile
             // time, so they fit in a `u32` and never read as `UNBOUNDED`.
@@ -749,6 +755,9 @@ impl CounterState {
                 let mut dc = DiffCounter::new();
                 dc.reserve(meta.ring_reserve());
                 self.phases.push(dc);
+            }
+            if nph > 1 {
+                self.multi_phase.push(self.meta.len() as u32);
             }
             self.meta.push(meta);
         }
@@ -789,6 +798,7 @@ impl CounterState {
     fn clear(&mut self) {
         self.phases.clear();
         self.meta.clear();
+        self.multi_phase.clear();
         self.total_phases = 0;
         self.live_count = 0;
     }
@@ -840,11 +850,16 @@ impl CounterState {
     }
 
     /// Advance active_phase for every counter (called on every byte).
+    ///
+    /// A counter with a one-byte body has a single phase, which stays the
+    /// active one: only the others are visited.  On
+    /// `tier2_overlap_mixed_lengths`, where one counter of two needs it,
+    /// visiting both was fourteen instructions more per byte.
     #[inline]
     fn advance_all_phases(&mut self) {
-        // Wrap by comparison: `%` is a division on every byte, also when a
-        // one-byte body has a single phase.
-        for m in &mut self.meta {
+        for &c_idx in &self.multi_phase {
+            let m = &mut self.meta[c_idx as usize];
+            // Wrap by comparison: `%` is a division on every byte.
             let next = m.active_phase + 1;
             m.active_phase = if next == m.num_phases { 0 } else { next };
         }
@@ -4254,6 +4269,69 @@ mod tests {
         cs.seed(0, 0);
         cs.seed(1, 0);
         assert!(cs.has_live());
+    }
+
+    // ── counters with several phases ──
+
+    /// Only a counter with more than one phase is listed, and only its
+    /// active phase moves; a one-byte body stays on its single phase.
+    #[test]
+    fn test_counter_state_advances_only_counters_with_several_phases() {
+        let mut cs = make_counter_state(&[(1, 5, 1), (2, 10, 2), (1, 3, 1), (1, 4, 3)]);
+        assert_eq!(cs.multi_phase, [1, 3]);
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            cs.advance_all_phases();
+            seen.push(cs.meta.iter().map(|m| m.active_phase).collect::<Vec<_>>());
+        }
+        assert_eq!(
+            seen,
+            [
+                [0, 1, 0, 1],
+                [0, 0, 0, 2],
+                [0, 1, 0, 0],
+                [0, 0, 0, 1],
+                [0, 1, 0, 2],
+                [0, 0, 0, 0],
+            ]
+        );
+    }
+
+    /// The list follows the counters of the regex the state was last
+    /// populated for, also when a cache goes from one regex to another
+    /// without being cleared in between.
+    #[test]
+    fn test_counter_state_lists_several_phases_per_populate() {
+        let mut cs = make_counter_state(&[(1, 5, 2)]);
+        assert_eq!(cs.multi_phase, [0]);
+
+        let info = |specs: &[(usize, usize, usize)]| -> Vec<crate::CounterInfo> {
+            specs
+                .iter()
+                .enumerate()
+                .map(
+                    |(index, &(min, max, body_byte_length))| crate::CounterInfo {
+                        index,
+                        min,
+                        max,
+                        body_byte_length,
+                    },
+                )
+                .collect()
+        };
+        cs.populate(&info(&[(1, 5, 1), (1, 5, 3)]));
+        assert_eq!(cs.multi_phase, [1]);
+        cs.advance_all_phases();
+        assert_eq!((cs.meta[0].active_phase, cs.meta[1].active_phase), (0, 1));
+
+        cs.populate(&info(&[(1, 5, 1), (2, 6, 1)]));
+        assert!(cs.multi_phase.is_empty());
+        cs.advance_all_phases();
+        assert_eq!((cs.meta[0].active_phase, cs.meta[1].active_phase), (0, 0));
+
+        cs.populate(&info(&[(1, 5, 2)]));
+        cs.clear();
+        assert!(cs.multi_phase.is_empty());
     }
 
     // ── ring buffer growth ──
