@@ -4236,13 +4236,22 @@ pub enum AnyMatcher<'a> {
 
 impl<'a> AnyMatcher<'a> {
     /// Feed an entire byte slice through the matcher.
-    ///
-    /// A thin dispatcher: only the two table-driven tiers are inlined here.
-    /// The other engines keep their `chunk` and `finish` out of line, so a
-    /// stream of a Tier 1 or Tier 2 pattern does not pay for the registers
-    /// and the frame the heavier engines need. With one codegen unit the
-    /// inliner would otherwise merge every engine into this function.
-    #[inline]
+    // A dispatcher inlined into its caller, with what each engine chose
+    // to inline there:
+    //
+    // - Tier 1 its whole scan, so that feeding it costs no call;
+    // - Tier 2 and Tier 3 their test for a search that is over, and
+    //   Tier 2 a chunk of one byte; their scans are functions of their
+    //   own;
+    // - the other engines nothing: their `chunk` is out of line.
+    //
+    // The boundaries are stated on each engine and not left to the
+    // inliner.  With one codegen unit it merged every engine into this
+    // function (3,100 instructions).  With only the DFA tiers left in it
+    // (2,300) it still saved six registers on entry, and a chunk fed to
+    // a finished Tier 2 stream cost 25 instructions instead of a test
+    // (`bench_bytewise` in `reengage_profile`).
+    #[inline(always)]
     pub fn chunk(&mut self, input: &[u8]) {
         match self {
             Self::Dfa(d) => d.chunk(input),
@@ -4256,8 +4265,8 @@ impl<'a> AnyMatcher<'a> {
     }
 
     /// Signal end-of-input and return the final match result.
-    ///
-    /// A thin dispatcher, as [`AnyMatcher::chunk`] is.
+    // A thin dispatcher: the engines whose `finish` is more than a test
+    // keep it out of line.
     #[inline]
     pub fn finish(self) -> bool {
         match self {

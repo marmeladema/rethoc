@@ -1,6 +1,7 @@
 //! Callgrind benchmarks for prefilter re-engagement and matcher setup.
 //!
-//! Deterministic counts for long scans and repeated short streams, with
+//! Deterministic counts for long scans, repeated short streams and a
+//! stream fed byte by byte after its search is over, with
 //! regression limits: the run fails when a case, compared with a baseline
 //! (the previous run, or a named one),
 //!
@@ -18,12 +19,7 @@
 //! Run with: `cargo bench --bench reengage_profile`
 //! (needs `valgrind` and a matching `gungraun-runner`).
 //!
-//! Compare a branch with `main`:
-//!
-//! ```text
-//! git checkout main   && cargo bench --bench reengage_profile -- --save-baseline=main
-//! git checkout branch && cargo bench --bench reengage_profile -- --baseline=main
-//! ```
+//! Compare the working tree with `main`: `scripts/perf.py gate`.
 
 use std::hint::black_box;
 
@@ -84,6 +80,22 @@ fn bench_scan((re, haystack): (Regex, Vec<u8>)) -> bool {
     black_box(cases::scan(&mut memory, &re, black_box(&haystack)))
 }
 
+// A stream fed one byte per call.  The case is over after a hundred
+// bytes (anchored, and the gap has run out), so nearly every call is a
+// chunk with nothing to do: what the count shows is the price of entering
+// `chunk`, which a caller that feeds small pieces pays the most often.
+// (A plain comment: the macro below accepts no doc attribute.)
+#[library_benchmark]
+#[bench::tier2_anchored_gap_once(args = ("tier2_anchored_gap_once"), setup = setup)]
+fn bench_bytewise((re, haystack): (Regex, Vec<u8>)) -> bool {
+    let mut memory = MatcherMemory::default();
+    let mut matcher = memory.matcher(&re);
+    for chunk in black_box(&haystack).chunks(1) {
+        matcher.chunk(chunk);
+    }
+    black_box(matcher.finish())
+}
+
 fn setup_overlap(case: cases::OverlapCase) -> (Regex, Vec<u8>) {
     case.compile(HAYSTACK_SIZE)
 }
@@ -139,7 +151,12 @@ fn measure_stream_construction(re: &Regex, memory: &mut MatcherMemory) -> usize 
 
 library_benchmark_group!(
     name = reengage,
-    benchmarks = [bench_scan, bench_overlap, bench_short_streams]
+    benchmarks = [
+        bench_scan,
+        bench_overlap,
+        bench_bytewise,
+        bench_short_streams
+    ]
 );
 
 fn profile_config(entry_point: EntryPoint) -> LibraryBenchmarkConfig {

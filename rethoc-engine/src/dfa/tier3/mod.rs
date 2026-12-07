@@ -3712,12 +3712,24 @@ impl<'a> Tier3DfaMatcher<'a> {
         }
     }
 
+    /// Feed the next bytes of the input.
+    // Only the test for a search that is over is inlined into the caller,
+    // as in Tier 2.
     #[inline(always)]
     pub fn chunk(&mut self, input: &[u8]) {
         if self.ever_matched {
             return;
         }
+        self.chunk_scan(input);
+    }
 
+    /// [`chunk`](Self::chunk) for a search that is still on.
+    ///
+    /// Out of line: the arms below pass their prefilter's bytes on the
+    /// stack, and the tier dispatcher would set up a frame for them on
+    /// every call, whichever engine the call is for.
+    #[inline(never)]
+    fn chunk_scan(&mut self, input: &[u8]) {
         // Dispatch once per chunk so the prefilter is monomorphized into
         // the scanning loop: a byte-set test for the byte at hand and a
         // SIMD finder for skipping.  Without a prefilter every byte is a
@@ -3772,9 +3784,10 @@ impl<'a> Tier3DfaMatcher<'a> {
     /// which lets the compiler drop the start-state test from its fast
     /// path altogether.
     ///
-    /// Deliberately not `#[inline(always)]`: there is one instantiation
-    /// per prefilter kind, and forcing all of them into the caller (the
-    /// tier dispatcher) measurably slows this loop and the other tiers'.
+    /// Not inlined: there is one instantiation per prefilter kind, and
+    /// forcing all of them into the caller (then the tier dispatcher)
+    /// measurably slowed this loop and the other tiers'.
+    #[inline(never)]
     fn chunk_impl<const PREFILTER: bool>(
         &mut self,
         input: &[u8],

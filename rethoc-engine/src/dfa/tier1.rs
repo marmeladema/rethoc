@@ -632,6 +632,13 @@ impl<'a> DfaMatcher<'a> {
         }
     }
 
+    /// Feed the next bytes of the input.
+    // Inlined into the caller with its scan, unlike the other tiers'.
+    // As a function of its own the scan cost a call and six saved
+    // registers per chunk: 27% more instructions fed byte by byte, and 8
+    // to 10% on 16 KiB chunks of dense candidates
+    // (`tier1_assertions_profile`: `lf_bytewise`, `literal_dense_direct`,
+    // `end_direct`).
     #[inline(always)]
     pub fn chunk(&mut self, input: &[u8]) {
         if self.ever_matched {

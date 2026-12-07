@@ -2124,12 +2124,16 @@ impl<'a> Tier2DfaMatcher<'a> {
     /// bytes of `rest` for as long as an instance stays live.  Returns how
     /// many those were.
     ///
-    /// Out of line, and a loop: a stretch of live bytes is one call from
-    /// the scanning loop, where a call per byte cost eleven per cent on a
-    /// pattern with two counters (`tier2_overlap_mixed_lengths`).  The
-    /// general step keeps some thirty-five values in play; inlined into
-    /// the scanning loops, they shared those loops' registers and stack
-    /// frame, and the idle path changed with every edit to the step.
+    /// Out of line, and it takes the whole stretch: live bytes are one
+    /// call from the scanning loop, where a call per byte cost eleven per
+    /// cent on a pattern with two counters
+    /// (`tier2_overlap_mixed_lengths`).  The general step keeps some
+    /// thirty-five values in play; inlined into the scanning loops, they
+    /// shared those loops' registers and stack frame, and the idle path
+    /// changed with every edit to the step.
+    ///
+    /// The function itself only picks the loop:
+    /// [`counted_loop`](Self::counted_loop) with or without the live run.
     ///
     /// It stops where the scanning loops have something else to do: with
     /// no live instance (the idle run or the prefilter may apply), on DEAD
@@ -2153,7 +2157,14 @@ impl<'a> Tier2DfaMatcher<'a> {
     /// against 2.39 ms).  Presumably what the general step keeps in
     /// registers was arranged around a call that could happen between two
     /// steps; only the timing was measured.
-    #[inline(always)]
+    ///
+    /// Not inlined, so that the two loops are two functions.  Inlined into
+    /// [`counted_run`](Self::counted_run) they were kept apart or merged
+    /// depending on code elsewhere: moving the body of `chunk` into a
+    /// function of its own, which touches neither, cost that same case
+    /// seven per cent in instructions and a third more mispredicted
+    /// branches.
+    #[inline(never)]
     fn counted_loop<const DIRECT: bool, const LIVE: bool>(
         &mut self,
         mut slot: usize,
@@ -2258,8 +2269,9 @@ impl<'a> Tier2DfaMatcher<'a> {
     ///
     /// Not inlined, and the run is inlined into it: the run's code then
     /// does not depend on its caller.  That is
-    /// [`counted_run`](Self::counted_run), after an edge that went through
-    /// the counters; the scanning loops never test for it before a byte.
+    /// [`counted_loop`](Self::counted_loop), after an edge that went
+    /// through the counters; the scanning loops never test for it before
+    /// a byte.
     /// Such a test at the top of `chunk_prefilter`'s loop, even with this
     /// out of line, made its idle path seven instructions per byte longer
     /// (`tier2_dense_candidates`, where no instance is ever live).
@@ -2303,7 +2315,8 @@ impl<'a> Tier2DfaMatcher<'a> {
 
     /// The edge at `slot` when it goes through the counters: it counts or
     /// seeds, or an instance is live.  It handles any number of counters
-    /// and phases; [`counted_run`](Self::counted_run) is its only caller.
+    /// and phases; [`counted_loop`](Self::counted_loop) is its only
+    /// caller.
     #[inline(always)]
     fn step_counted(&mut self, slot: usize) {
         let cache = &mut *self.cache;
@@ -2450,12 +2463,24 @@ impl<'a> Tier2DfaMatcher<'a> {
         self.has_live_counters = self.cache.counters.has_live();
     }
 
+    /// Feed the next bytes of the input.
+    // Two things are inlined into the caller, and the scans are not:
+    //
+    // - the test for a search that is over, so that a stream that has
+    //   matched, or that is anchored and dead, takes each further chunk
+    //   with a test and no call.  Inlined whole into the tier dispatcher,
+    //   that test came after the dispatcher had saved six registers for
+    //   the scans: 25 instructions for a chunk with nothing to do
+    //   (`bench_bytewise`);
+    // - a chunk of one byte, which is one step.  The scans would set up a
+    //   run (idle, dead or prefiltered) that has nothing to skip, and a
+    //   stream fed byte by byte would pay a call and that setup on every
+    //   byte (`bench_short_streams`, `tier2_profile` bytewise).
     #[inline(always)]
     pub fn chunk(&mut self, input: &[u8]) {
         if self.status != SearchStatus::Searching {
             return;
         }
-
         if let [byte] = input {
             if self.current == Tier2StateId::START
                 && !self.has_live_counters
@@ -2464,10 +2489,6 @@ impl<'a> Tier2DfaMatcher<'a> {
                 // Test a singleton in place instead of starting a SIMD scan.
                 return;
             }
-            // One byte is one step: the scanning loops below would set up
-            // a run (idle, dead or prefiltered) that has nothing to skip.
-            // A stream fed one byte, or byte by byte, pays for that setup
-            // on every call (`bench_short_streams`).
             if self.cache.stride == 256 {
                 self.advance::<true>(input, 0);
             } else {
@@ -2475,7 +2496,13 @@ impl<'a> Tier2DfaMatcher<'a> {
             }
             return;
         }
+        self.chunk_scan(input);
+    }
 
+    /// [`chunk`](Self::chunk) for more than one byte, or none, of a search
+    /// that is still on.
+    #[inline(never)]
+    fn chunk_scan(&mut self, input: &[u8]) {
         // Prefilter-aware scanning: when the DFA is in the start state and
         // a prefilter is available, use memchr to skip ahead to the next
         // candidate byte instead of stepping byte-by-byte.  This is
@@ -2530,8 +2557,8 @@ impl<'a> Tier2DfaMatcher<'a> {
     /// Bulk scan with the prefilter. At [`Tier2StateId::START`] (state zero)
     /// with no live counters, the finder may skip to the next candidate.
     /// The cache interns the start state first and preserves its id on eviction.
-    /// Keeping this loop out of line keeps its specializations out of the
-    /// common chunk dispatcher.
+    /// Keeping this loop out of line keeps its specializations, one per
+    /// kind of prefilter, out of [`chunk_scan`](Self::chunk_scan).
     #[inline(never)]
     fn chunk_prefilter(&mut self, input: &[u8], finder: impl Fn(&[u8]) -> Option<usize>) {
         let mut i = 0;
