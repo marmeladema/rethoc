@@ -91,15 +91,26 @@ If none of these holds, a kernel adds code and nothing else.
   merged every engine into `AnyMatcher::chunk` and `finish` (`finish`:
   129 instructions to 965), and short streams of Tier 1 and Tier 2 took
   7% and 11% more instructions.  A boundary that matters is stated with
-  `#[inline(never)]` and a comment, not left to the profile.
+  an inline attribute and a comment, not left to the profile.
+- **Which side of a boundary a test is on matters.**  A chunk fed to a
+  finished stream cost 25 instructions while the test for it sat inside
+  a function that saves six registers on entry, and one test once it
+  was inlined into the caller (`bench_bytewise`).
+- **Out of line is not always the stable choice.**  Tier 1's scan as a
+  function of its own cost 27% more instructions fed byte by byte: on
+  `main` the caller's loop contained it.
+- **Code over the register budget moves with its surroundings.**  The
+  general counted step lost 7% in instructions on a two-counter pattern
+  when an unrelated function body moved, and stopped moving once its
+  loop was a function of its own (`counted_loop`).  Then a saving in it
+  stays: advancing only the counters with several phases gave 7% back.
 
 ## What it does not cover
 
 - The kernel is selected by one flag computed at compile time
   (`live_run`).  A second kernel would need a selection that names the
   shape, not a second flag.
-- One byte per `chunk` call cannot use a run: a live counter fed byte by
-  byte is 8% slower on the clock than it was before this work
-  (`tier2_anchored_gap_once_bytewise`).
+- One byte per `chunk` call cannot use a run: a live single counter fed
+  byte by byte takes the general step for every byte.
 - Nothing checks the compiled code in CI beyond the size assertion; the
   `asm` and `wall` comparisons are run by hand.
