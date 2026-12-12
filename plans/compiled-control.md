@@ -1,0 +1,686 @@
+# Compiled control for the grouped NFA
+
+Status: plan, nothing implemented. Written 2026-12-12 against `5567cf6`,
+revised the same day after reading the literature (section 14) and after
+checking the soundness claims (section 15). An
+experiment plan, not an automatic-selection change. It follows
+[the grouped plan](grouped-nfa.md) and reuses the conventions of
+[the sparse counting experiment](sparse-counting-sets.md): a separately
+forceable variant, checked against the NFA, measured before any decision.
+
+"Compiled control" is a working name.
+
+## 1. Decision and experiment question
+
+Build a separately forceable execution variant of the grouped NFA in which
+the *control* is a table built completely at compile time, and a stream
+holds only a **match state**: a control-state id and, for counted scopes,
+count registers. No cache, no eviction, no worker scratch, nothing learned
+while matching.
+
+Do not add a numbered tier, change Tier 1 or Tier 2, or change default
+dispatch during the experiment.
+
+Decided on 2026-12-12: this variant is to be built although
+[the engine directions](../docs/research/counting-engine-directions.md)
+rank a deterministic control after other work ("a new deterministic tier
+is not a prerequisite") and warn that general determinisation is unsafe
+for untrusted patterns. The limits of section 7 are the answer to the
+warning.
+
+Question: for which patterns can the control be built within compile-time
+limits, and is matching from the table at least as fast as the engine
+selected today (warm Tier 1, Tier 2, the grouped NFA), once compile time,
+table size and per-stream memory are counted?
+
+Why it may be worth it:
+
+- **Many streams of many patterns.** Per-stream state is a few bytes and
+  fixed by the pattern; there is no `MatcherMemory` to size, share or warm.
+- **No cache regime.** Nothing to evict, so no behaviour that depends on
+  `RETHOC_DFA_STATES`, and invariant 4 holds by construction.
+- **Per-state acceleration.** A state known at compile time can carry a
+  cheaper way to consume bytes (section 8).
+
+## 2. What it is
+
+Without counters it is the subset construction over the grouped plan,
+followed by minimisation: the minimal DFA of the pattern for unanchored
+search with a sticky match. Tier 1 builds the same sets lazily into a cache
+and does not minimise.
+
+With counters it is the subset construction on the control part only. A
+control state is the set of live rows; the contents of the counted rows
+stay as data in the stream. A transition is a fixed list of register
+operations and a next state that may depend on tests of the registers.
+
+In the literature this is an XFA (a DFA with scratch memory and update
+instructions) whose data is never determinised, and a counting-set
+automaton whose sets are kept per state instead of per counter. Section 14
+gives the sources; sections 5 to 8 say which of their techniques are
+adopted.
+
+## 3. Evidence so far (probe C0)
+
+A throwaway probe enumerated the reachable live-row sets of every unique
+CRS pattern (303), each compiled with default unrolling and with every
+repetition as a counter, compile limit lifted. Counter-free plans were
+minimised; plans with counters were not, and their counts are upper bounds
+(every continue/break outcome the bounds allow is followed).
+
+Taking the better compilation per pattern:
+
+| Control states | Patterns |
+|---|---|
+| at most 256 | 241 |
+| 257 to 4,096 | 38 |
+| 4,097 to 65,536 | 5 |
+| 65,537 to 1,000,000 | 7 |
+| still growing at 1,000,000 | 4 |
+| not explored (grouped analysis: too many states) | 8 |
+
+For the 284 that fit a `u16`: table size (states × byte classes × 2 bytes)
+median about 1 KB, 90th percentile 35 KB, largest 3.4 MB; 247 need no
+registers, the others a median of 64 bytes and at most 704.
+
+Observations that shape the plan:
+
+- **Minimisation is required.** `(?:ASIA|AKIA|AROA|AIDA)[A-Z0-7]{16}`
+  unrolled has 5,472 raw sets and 24 minimal states.
+- **Raw can exceed a limit the minimal table meets.** Rule 941170: 112,781
+  raw, 5,970 minimal. Four patterns fit a `u16` only after minimisation.
+- **Registers shrink control.** Rule 951240: 32,177 minimal states
+  unrolled, 2,524 with two counters and 32 bytes of registers.
+- **Cost concentrates in rejected patterns.** With a 65,536 cap the median
+  exploration is under 1 ms and 248 patterns take under 10 ms; the 15 that
+  hit the cap take 2 to 6 s each. Minimisation is negligible.
+
+The probe, its results and a summary script are in
+`target/compare/control-states/` (untracked); the probe source is not
+committed.
+
+## 4. Scope
+
+Admitted: what the grouped analysis admits (`analysis.rs`: flat scopes,
+acyclic zero-width graph, reviewed assertions, row budget), and whose
+control fits the limits of section 7. Counted bodies of several states are
+in scope, since registers are kept per state as in the exact engine.
+
+Out of scope for the experiment:
+
+- nested counters and zero-width cycles (rejected by the shared analysis);
+- automatic selection;
+- a canonical minimal form for control states with registers (none exists,
+  section 14); only the safe merge of section 6 is done;
+- decomposing a pattern into literals and smaller automata before building;
+- sharing a table between patterns (multi-pattern scanning).
+
+## 5. Definitions
+
+All of these are computed from the grouped plan (`GroupedNfaPlan`) and
+nothing else, so that the table is a function of the engine it stands for.
+
+**Raw node.** A node that can hold a row after a byte is consumed: the
+target of a consuming edge.
+
+**Previous-byte class.** Two bytes are in one class when no assertion of
+the plan tells them apart as the previous byte, whatever follows: any next
+byte, an unknown next byte (end of a chunk), or the end of input. Class 0
+is the start of input. A plan without assertions has one class.
+
+**Byte class.** Two bytes are in one class when every consuming node
+accepts both or neither with the same targets, every assertion evaluates
+alike with each as the next byte after every previous-byte class, and both
+are in the same previous-byte class.
+
+**Control state.** A pair (L, p): the set L of live raw nodes and the
+previous-byte class p. Two more states are distinguished: `MATCH`, entered
+when a closure reaches `Match` and never left, and `DEAD` (section 6,
+step 4).
+
+**Step.** From (L, p) on a byte of class c: seed the start node, apply the
+zero-width transfers of the live nodes in the plan's topological order
+with assertions evaluated for (p, c), go to `MATCH` if `Match` is reached,
+otherwise let every live consumer that accepts c move its row; the result
+is (L', class of the byte as a previous byte). This is `close` followed by
+`consume` in `exact.rs`, on sets of nodes instead of rows.
+
+**Register.** The row of a raw node inside a counted scope. Rows of nodes
+outside any scope hold one bit, which is membership in L, and are not
+stored.
+
+**Operations.** What a step does to registers, in execution order:
+`Seed(r)` (insert count 0), `Move(r, r')` and `Union(r, r')` (transfers
+between rows of one scope), `Shift(r, r', min, max)` (the increment, as
+`increment` in `exact.rs`), `Clear(r)`.
+
+**Outcome.** A `Shift` of a nonempty row reports two bits: *continues*
+(some incremented count stays below `max`, or the counter is unbounded)
+and *breaks* (some incremented count is at least `min`). Both are tests on
+the extremes of the row, as the guards of a counting-set automaton are.
+The combinations that can occur are fixed by the bounds:
+
+| Bounds | continues only | breaks only | both |
+|---|---|---|---|
+| `{min,max}`, `max = 1` | no | yes | no |
+| `{min,max}`, `min <= 1 < max` | no | yes | yes |
+| `{min,max}`, `2 <= min` | yes | yes | yes |
+| `{min,}`, `min <= 1` | no | no | yes |
+| `{min,}`, `2 <= min` | yes | no | yes |
+
+**Transition.** For (state, byte class), in two phases, because what a
+step does after an increment depends on its outcome (a break seeds the
+next counter, a continue keeps the body live):
+
+1. the `Shift`s of the live increment rows, which report their outcome
+   bits;
+2. for each outcome combination that the table above allows, an operation
+   list for the rest of the step and the next state.
+
+A transition without `Shift` has one list and one next state. Phase 1 does
+not depend on phase 2: the input of a `Shift` is a union of raw rows of
+its scope. A `Seed` or another `Shift`'s result can reach an increment by
+zero-width steps only through a body that matches the empty string, which
+the shared analysis rejects as a zero-width cycle. The build checks this
+on every transition and rejects the variant if it ever fails.
+
+The operations of one step are a simultaneous assignment (new rows from
+old rows). Executing them needs a temporary of at most the stream's
+register words, on the stack.
+
+**End flags.** *final*: the closure at end of input reaches `Match`.
+*certain*: the closure with the next byte unknown reaches `Match`; it is
+needed only to report a match between chunks as early as the exact stream
+does, not for the answer of `finish`. In a state with live increment rows
+both depend on the registers, so they are stored per outcome combination
+like a next state, and `finish` evaluates the `Shift` tests without
+changing the registers. They stand for the exact stream's provisional
+closures.
+
+## 6. Construction
+
+Seven steps. Every loop is bounded by a limit of section 7; exceeding one
+rejects the variant and nothing else.
+
+1. **Classes.** Compute the previous-byte and byte classes of section 5
+   once from the plan.
+
+2. **Exploration with early stop.** Breadth-first from (empty, 0), sets
+   interned in one arena by a hash of their words. Stop and reject on the
+   first state past the raw cap: nearly all construction time goes to
+   patterns that end up rejected (section 3), so the cap is the bound on
+   wasted compile time. At most cap × byte classes steps, each over at most
+   the plan's nodes.
+
+3. **Outcomes.** A step whose closure applies `Shift` to k live rows
+   produces one successor per allowed combination, at most 3^k. Only the
+   combinations of the table in section 5 are generated, and a `Shift`
+   whose source row is not live generates none. Reject above the outcome
+   limit. This follows the counting-set construction, which builds guards
+   only from the transitions actually taken and drops unsatisfiable ones.
+
+4. **Dead states.** One backward pass from `MATCH` and from the *final*
+   states marks every state from which no match can follow; they become
+   the single state `DEAD`. For an unanchored pattern none exist, since the
+   start is reseeded at every byte; for an anchored one the stream can stop
+   reading, as it does after a match.
+
+5. **Subsumption (optional, C1b).** Prune each set before interning it.
+   Call a raw node *eligible* when it is outside every counted scope and
+   its zero-width closure reaches no increment and no assertion. Let S be
+   the greatest relation on raw nodes that contains every pair (q, q),
+   relates two different nodes only if both are eligible, and for which
+   (q, p) in S with q different from p implies:
+   - if the closure of q reaches `Match`, so does the closure of p;
+   - for every byte class c and every raw successor q' of q on c, the
+     closure of p reaches `Match` or p has a raw successor p' on c with
+     (q', p') in S.
+
+   S is computed by refinement from all pairs. From a set L, drop q when
+   some other p in L has (q, p) in S, keeping the lower-numbered node of
+   two that simulate each other. Since p then matches, no later, on every
+   continuation on which q matches, and a match is sticky, the set's
+   answers are unchanged (argument and check in section 15). In the AWS
+   pattern a count node simulates every earlier count node and every
+   prefix node: 5,471 raw states become 27, against 23 minimal. On CRS it
+   halves the raw states and recovers the four patterns that a 65,536 cap
+   rejects although their minimal table fits, but only one of them under a
+   16,384 cap. The relation costs up to nodes² × byte classes per round and
+   has its own node limit, above which pruning is skipped, not the build.
+   No paper read does this on NFA states; the derivative engines do the
+   equivalent on regex terms.
+
+6. **Minimisation.** Without registers: Hopcroft's algorithm on the
+   explored automaton, initial partition by the end flags; the result is
+   the minimal DFA. With registers: the same refinement, but two states
+   may share a block only if, for every byte class, their operation lists
+   are identical and their outcome combinations lead to the same blocks.
+   That merge is safe and is not a minimal form.
+
+7. **Table.** Counter-free: `next[state][byte class]`, a `u16`. With
+   registers: the entry names an action (operation list, and next state
+   indexed by the outcome bits). States are numbered so that a comparison
+   tells `MATCH`, `DEAD`, accelerated states (section 8) and the rest
+   apart.
+
+The variant uses the regex's own compilation, once. Which unrolling suits
+it is open question 4.
+
+## 7. Compile-time limits (invariant 2)
+
+Deterministic limits, not time:
+
+| Limit | Default to start with | Basis |
+|---|---|---|
+| Raw control states explored | 16,384 | CRS curve below; Hyperscan's DFA threshold is the same value |
+| Final control states | 65,535 (`u16` id) | |
+| Table bytes | 4 MiB | states × classes × entry size, plus actions |
+| Outcome combinations per transition | 81 (four live increments) | To be confirmed in C4; rule 932300 has 17 counters |
+| Nodes for the simulation relation | 512 | Above it, no pruning |
+| Register words per stream | 128 (1 KiB) | Also the size of the step's temporary; CRS needs at most 88 |
+
+Admission on CRS by raw cap, default unrolling (303 patterns):
+
+| Raw cap | Admitted | Rejected although the minimal table fits |
+|---|---|---|
+| 1,024 | 252 | 15 |
+| 4,096 | 267 | 9 |
+| 16,384 | 279 | 2 |
+| 65,536 | 280 | 4 |
+| 262,144 | 286 | 0 |
+
+16,384 admits all but one of what 65,536 does at about a quarter of the
+worst-case work. The third column is what step 5 could recover. C1 reports
+admission and build time as functions of each limit and confirms or moves
+the defaults.
+
+## 8. Runtime
+
+```text
+Stream  { id: u16, registers: [u64; R] }      R fixed by the pattern, 0 without counters
+chunk   for each byte: entry = next[id][class[byte]]
+        counter-free: id = entry
+        otherwise:    run the action's Shifts, collect their outcome bits,
+                      run the operation list of that combination,
+                      id = its next state
+        stop at MATCH or DEAD
+finish  final[id], or final[id][outcome bits] with live increment rows
+```
+
+The previous byte is in the control state, so the stream stores no `prev`,
+`at_start` or `matched`.
+
+### Register representations
+
+Chosen per counted scope at compile time. C4 implements the first; the
+others are C5 and each must be shown equal to the first.
+
+| Representation | When it is exact | Source |
+|---|---|---|
+| Bitset row, shift and mask | always (the exact engine's rows) | `exact.rs` |
+| Largest count only (one integer) | the counter is `{min,}`; or it is finite and the node its break leads to reaches `Match` through splits alone: no consumed byte, no assertion, no other counter | this plan; section 15, claim 1 |
+| The single count (one integer) | in no explored transition does a row of the scope receive from two live sources (a raw row, a `Seed`, a `Move`, a `Union` or a `Shift` result each count as one) | this plan, after counter-unambiguity (PLDI 2022), whose exact analysis is NP-hard and is not used; section 15, claim 2 |
+| Circular bitset with the smallest count at or above `min` | always; constant-time shift and range test for wide rows | bit-vector automata, OOPSLA 2023 |
+
+The AWS pattern is the second row (its break is the match); `#[0-9a-f]{6};`
+is the third (a new `#` kills the old attempt). `x[xa]{3}y` and `x[xa]{3}$`
+are neither: a byte or an assertion stands between the break and the
+match, and two counts are needed.
+
+### Accelerated states
+
+Added only where C3 or C5 measurements justify them.
+
+- **Scan.** A state s whose transition is s itself, with no operation, on
+  every byte class except a set E, where the bytes of E fit an existing
+  search: at most three bytes (`memchr`), at most eight (`memclass`), or a
+  range of at most 16 values (`memrange`). The stream searches for the
+  next byte of E. States whose E is larger are not accelerated; the
+  derivative engines report that vectorised search loses there. First
+  version: only states of plans with one previous-byte class.
+- **Run.** A state whose only live register is the row r of a one-node
+  body, and a set X of byte classes on which the transition is the single
+  operation `Shift(r, r)` returning to the same state when the outcome is
+  "continues only". Let k be the length of the stretch of X bytes ahead
+  and m the largest count in r; the stream shifts r by
+  `min(k, min - 1 - m)` at once and then steps normally. Requires
+  `min >= 2`. Not in the literature read.
+
+## 9. Proposed code and API boundaries
+
+Names describe new work, not existing APIs:
+
+- `grouped_nfa/compiled.rs`: `CompiledPlan` (tables, flags, actions),
+  construction and minimisation, `CompiledStream`, rejection type. Split
+  if it grows.
+- `grouped_nfa/analysis.rs`: reuse `structure`; no change expected.
+- `RegexBuilder::build`: opt-in analysis on the final graph,
+  `RegexConfig::compiled_control: bool`, default false, stored beside the
+  sparse analysis so that a regex compiled without it does not grow.
+  Rejection never fails compilation.
+- Forcing: `MatcherMemory::matcher_compiled()` for API symmetry (it uses no
+  memory) and a standalone `CompiledStream`.
+- CLI and checkers: `--compiled-control`, exclusive with `--tier`,
+  `--grouped-nfa`, `--sparse-counting`; in `match`, `grep`, `info`, `dump`,
+  `brute`, `fuzz`, `shrink`, `sweep`. Forced rejection is explicit.
+- `info.rs`, `dump.rs`, `Display`: admission or rejection reason, raw and
+  final state counts, byte classes, table bytes, register words and
+  representation per scope, accelerated states. `--debug` prints the state
+  id and registers after each chunk.
+
+## 10. Milestones
+
+| Stage | Deliverable | Exit gate |
+|---|---|---|
+| C0 | Probe and CRS numbers (done, section 3) | Limits and staging chosen |
+| C1 | Counter-free plans: steps 1, 2, 4, 6, 7; stream; assertions; end flags; forced only | Agrees with the NFA on everything admitted, whole and byte by byte; CRS report of admission, sizes and build time against each limit |
+| C1b | Step 5 (subsumption); worth it mainly for a cap above 16,384 or for build time (section 15, claim 3) | Pruned and unpruned builds give the same minimal table on every test pattern both can build |
+| C2 | Tooling: CLI flag, checkers, proptests, fuzz targets, `info`/`dump` | Sweeps and a `fuzz --batch` range clean with the backend listed |
+| C3 | Timing of C1 against Tier 1 (cold and warm) and the grouped NFA; `Scan` if it pays | Decision criteria of section 12 |
+| C4 | Counted scopes: bitset registers, actions, outcomes (step 3), safe merge | Agrees with the NFA and with the exact rows at every byte |
+| C5 | One-integer registers, `Run`, circular rows, each where measured to pay | Each agrees with the C4 registers; timing against Tier 2 and grouped |
+| C6 | Report: coverage, compile cost, table and stream memory, throughput; adoption decision | Any selection change is a separate patch |
+
+C1 to C3 stand on their own: a counter-free result is useful even if the
+counted part is dropped.
+
+## 11. Verification requirements
+
+- **Differential**: every admitted pattern in `match_tests!`, the proptests
+  and both matching fuzz targets, in the three compile configurations,
+  whole input and byte by byte. A rejected pattern is reported, not counted
+  as a pass.
+- **Structure**: built without subsumption and before minimisation, the
+  control state's live set must equal the exact stream's `raw_active`
+  after every byte, and in C4 the registers must equal its rows word for
+  word. This ties the table to the engine it is derived from, not only to
+  the answers.
+- **Subsumption and minimisation**: for every test pattern, the builds
+  with and without subsumption minimise to the same table up to
+  renumbering (compared after numbering states breadth-first). The
+  minimised and unminimised tables agree on every test input.
+- **Register representations**: each one-integer or circular register is
+  run beside the bitset row and compared after every byte, on the pattern
+  families of the sweeps and on inputs with overlapping attempts.
+- **Patterns from the literature**, as regression entries:
+  `(a|aa){5}`, `a{1,3}a{3}`, `.*(aa){6}` (where a set per counter
+  over-approximates); `.*a.{n}b` and `[^\r\n&]{294}` (where XFA
+  construction ran out of memory); `.*a{2}` against
+  `.*(b a{n}|c d{n})`-shaped patterns (ambiguous against unambiguous);
+  `AKIA[A-Z0-7]{16}"` on `AKIAAKIA`, 16 class bytes and a quote (needs two
+  counts).
+- **Limits**: a test on each side of every limit of section 7; a rejected
+  construction leaves the regex usable on its selected engine.
+- **End flags**: chunk-end and `finish` results against the exact stream
+  for every assertion kind (`assertion_tests` families).
+- `bless_memory.py --check` unchanged for regexes compiled without the
+  option.
+
+## 12. Performance and memory experiment
+
+Follow [the benchmark method](../docs/research/counting-benchmark-method.md).
+Compile outside scan timing; report compile time separately.
+
+- **Corpus**: CRS admission, raw and final states, table bytes, register
+  words, construction time, as functions of the limits.
+- **Throughput**: the `reengage`, `tier1_assertions` and `tier2` Criterion
+  fixtures with the variant forced, against the automatically selected
+  engine; Tier 1 both cold and warm; chunks of 1, 16, MTU-like, 16 KiB and
+  whole input.
+- **Dense candidates**: inputs where the prefilter fires often, since the
+  cost of leaving and re-entering a skip is one place the table should win.
+- **Many streams**: 500+ patterns per stream, chunks interleaved across
+  streams; resident memory and throughput against the current engines with
+  their caches.
+- **Controls**: patterns where minimisation gains nothing, and patterns
+  just above each limit.
+
+### Decision criteria
+
+Proceed past C3 only if the counter-free variant is not slower than warm
+Tier 1 on the gate fixtures and clearly faster or smaller in at least one
+measured deployment shape (cold start, many streams, dense candidates).
+Proceed to a selection proposal only for a structural class with stated
+limits and measured crossovers. Default dispatch stays Tier 1, Tier 2,
+grouped NFA, Tier 4, NFA until separately reviewed.
+
+## 13. Open questions
+
+1. Table layout: by byte class (smaller) or by byte (no class lookup).
+2. Whether the outcome combinations need pruning beyond the table of
+   section 5, for patterns with many live counters.
+3. Whether `Scan` can cover states that differ only in the previous-byte
+   class.
+4. Default compilation for the variant: unrolled (larger control, no
+   registers) or counters (smaller control, registers). The probe shows
+   neither dominates.
+5. Multi-pattern: [the engine goal](../research_notes/engine-goal.md)
+   prefers designs that compose to one pass over a rule set. A table per
+   pattern does not; a product of tables multiplies states. XFA's bits for
+   `.*A.*B` shapes and Hyperscan's decomposition are the known ways around
+   it and are out of scope here.
+
+## 14. Prior work in the repository's collection
+
+Read on 2026-12-12 in `research_notes/regex-matching-research-2020-2026/text/`
+(file names below without the `.md`). Line numbers refer to those
+extractions. The key quotations were checked against the files; the rest
+is as reported by a first reading and should be re-read before it is
+relied on in a proof.
+
+### The same shape
+
+- **XFA** (`2008-sp-smith-xfa-extended-automata`): a DFA with scratch
+  memory (bits, counters) and update instructions on transitions, built
+  from an NFA by determinising transitions and then the data domain. The
+  closest published design. Differences: its construction is partly manual;
+  it determinises the data, so `.*a.{n}b` runs out of memory while building
+  (1894-1899) and counter-based signatures were left out of its evaluation;
+  we keep the counts as a bitset that is never determinised. It states that
+  minimisation "is not possible for XFAs as there is no single canonical
+  minimal form" (1042-1044), which supports leaving control states with
+  registers unminimised (section 6, step 6).
+- **Counting-set automata** (`2020-oopsla-turonova-counting-set-automata`):
+  control states are subsets of the counting automaton's states, registers
+  are sets of counts, guards test the smallest and largest count. Built
+  ahead of time, as here. Two things to take: a transition is generated
+  only for guard combinations that occur on the transitions involved, and
+  unsatisfiable combinations are dropped (1193-1198, 1351), which is the
+  outcome scheme of section 5; and because guards read only the
+  extremes, a set can be an offset and a queue with constant-time
+  operations (272-280), an alternative to a wide bitset. One thing to
+  avoid: with one set per counter the construction over-approximates
+  unless the automaton is "uniform" (1421-1427), and `(a|aa){5}` is not. Our
+  rows are per state, as in the exact grouped engine, which is why the
+  structure check of section 11 is against those rows.
+- **Synchronizing counting** (`2023-fossacs-holik-synchronizing-counting`):
+  the class for which the determinised automaton does not replicate
+  counters (definition at 908-909). Every one-class body is in it. It gives
+  cheap sets, not a single integer, and its determinisation can be doubly
+  exponential in the pattern, which is the reason for section 7.
+
+### Deciding that one integer is enough
+
+- **Counter-unambiguity**
+  (`2022-pldi-kong-hardware-codesign-inmemory-matching`, definition 3.1 at
+  572-579): a state is unambiguous when no input puts two tokens with
+  different counts on it. Decided by reachability in the product of the
+  token system with itself; exact analysis is NP-hard, and a conservative
+  version replaces the other repetitions by `*`. It also yields a witness
+  input, useful for tests. It covers the case "a new attempt kills the old
+  one". By its definition the AWS pattern is ambiguous (two counts are
+  live after `AKIAAKIA`), so the dominance cases are outside it.
+- **Bit-vector automata** (`2023-oopsla-leglaunec-bit-vector-automata`):
+  a circular array makes the shift constant-time, and an integer holding
+  the smallest count at or above `min` makes the range test constant-time
+  (1500-1505). Both apply to wide rows. Nothing in it consumes a stretch
+  of equal classes in bulk: the `Run` kind is not from the literature read.
+
+### Keeping the construction small
+
+- **Subsumption in derivative engines**
+  (`2023-pldi-moseley-derivative-nonbacktracking-matching` 1283-1440;
+  `2025-cav-varatalu-regex-decision-procedures-resharp` 58-66): an
+  alternative subsumed by another is dropped, and the CAV paper says that
+  omitting this gives explosions up to 2^k. This is the idea of section 6's
+  subsumption on regex terms instead of NFA states. Moseley notes that in
+  automata such checks "would require global analysis": that analysis is
+  the simulation preorder. No paper read prunes subsets by simulation
+  during determinisation, so this part has precedent in idea only. By the
+  printed rewrite rules, the derivative engines would not collapse the AWS
+  pattern; the semantic check would.
+- **Dead states**
+  (`2021-pldi-stanford-symbolic-boolean-derivatives` 1051-1061): for a
+  complete build, one backward reachability pass from the accepting states
+  marks every state that can never match; they become one dead state,
+  which is also a state to skip from.
+- **Hyperscan** (`2019-nsdi-wang-hyperscan-fast-multipattern-regex`):
+  builds a DFA unless it exceeds 16,384 states, then falls back to a
+  bit-parallel NFA (1236-1250): the same cap the CRS curve of section 7
+  points to. It decomposes patterns into literals and small automata before
+  determinising, which is the known answer for the long alternations that
+  exceed our cap; out of scope here.
+
+### Acceleration
+
+- **Skippable states**
+  (`2023-arxiv-varatalu-derivative-extended-regex-matching` 229-238): a
+  state that changes on only part of the alphabet is searched with a
+  vectorised scan for those bytes, in the inner loop and not only at the
+  start. This is the `Scan` kind. RE# warns that it loses for large sets
+  such as `[a-zA-Z]`.
+- **Hyperscan** accelerates cyclic states with a large self-loop set by
+  searching for the first one or two exceptional bytes (1540-1545).
+- **HyperFlex** (`2025-arxiv-liu-hyperflex-simd-dfa-model`): a hot region
+  of at most 63 states stepped with byte permutes over batches of bytes.
+  Compatible with a 16-bit id if hot states are numbered low, but it is
+  not byte-at-a-time and register operations break its composition. A
+  later option at most.
+
+### Not found
+
+Nothing in the collection addresses matching without a cache at small
+per-stream state in a many-streams deployment, or minimisation of a
+deterministic automaton with registers.
+
+## 15. Soundness: arguments and checks
+
+Done on 2026-12-12, before any implementation, because an unsound variant
+is worse than none. Each claim has an argument and, where a mechanical
+check was possible without building the variant, a check against the
+exact grouped engine with a negative control (the same check applied
+where the condition does not hold must find a difference). The checks are
+a test module kept with the probe in `target/compare/control-states/`;
+they become tests of the variant in C1b and C5. A bounded check is
+evidence, not a proof: inputs up to length 9 over alphabets of 2 to 6
+bytes, bounds up to 5.
+
+All three arguments rest on one fact about the exact engine: expanding
+its rows gives exactly the NFA's threads (node, count), and threads do not
+interact. A frontier matches on a continuation iff one of its threads
+does.
+
+### Claim 1: the largest count of a row is enough
+
+*Statement.* For a `{min,}` counter, or a finite counter whose break node
+reaches `Match` through splits alone, replacing every row of the scope by
+its largest count changes no answer.
+
+*Argument.* Let h map a row to its largest count. `Seed`, `Move`, `Union`
+commute with h (the largest count of a union is the larger of the two).
+For `{min,}`: every incremented count continues, saturating at `min`, and
+the increment breaks iff the largest incremented count is `min`; both are
+functions of h. For the finite case: a count at or above `min` breaks, and
+the break reaches `Match` in the same closure, after which the stream
+never leaves `MATCH`. So in every state before the match all counts of the
+scope are below `min`, hence below `max`, hence all continue, and the
+largest incremented count is h plus one. In both cases the outcome bits
+and the next rows' largest counts are functions of the largest counts, so
+h is preserved step by step and the live set and the outcomes agree.
+
+*What the first wording got wrong.* "Leads to `Match` with no assertion in
+between" did not exclude a consumed byte. `x[xa]{3}y` (a byte in between)
+and `x[xa]{3}$` (an assertion in between) both need two counts.
+
+*Check.* The exact stream was run on every input with its rows projected
+to their largest count after every byte, and compared with the plain run
+after every byte and at `finish`: ten patterns, among them `x(?:a|aa){3,}y`,
+`x[xa]{4}`, `(?:xa|xb)[xab]{4}`, `x[xa]{3,}y[ya]{3}`; no difference, with
+the projection removing counts on thousands of inputs in six of them.
+Negative control: forced on `x[xa]{3}y`, `x[xa]{3}$` and `x[xa]{2,3}y`,
+the same projection changes answers on 304, 264 and 360 inputs.
+
+### Claim 2: a single count
+
+*Statement.* If in no explored transition a row of a scope receives from
+two live sources, then no row of that scope ever holds two counts.
+
+*Argument.* Induction on the input. The exploration follows every outcome
+the bounds allow, so each concrete step is one of the explored
+transitions, with the same live rows. A row with one live source holds
+what that source produces: one count from a `Seed`, at most the source's
+counts from a `Move`, and at most one continuing count from the `Shift`
+of a row with one count. The condition is conservative: two sources that
+carry the same count are refused.
+
+*Check.* On nine patterns the analysis was compared with the largest
+number of counts seen in any row over all inputs: every scope declared
+single never held more than one (`#[0a]{3};`, `x(?:ab){2,3}y`,
+`x(?:a|b){2,4}y`, `x(?:ab|cd){2,3}y`, both scopes of `xa{2,5}yb{2,5}z`),
+and every scope declared many did hold two or three (`x[xa]{3}y`,
+`(?:xa|xb)[xab]{4}`, `x(?:a|aa){2,3}y`, `[ab]{3}c`).
+
+### Claim 3: subsumption
+
+*Statement.* Pruning live sets by the relation S of section 6 changes no
+answer, nor the byte at which a match is first reported.
+
+*Argument.* An eligible node carries no count, and its closure is the
+same at every boundary. For different nodes with (q, p) in S, by induction
+on the continuation: if the thread at q matches at once, so does p; if it
+consumes a byte into q', then either p matches at once or p consumes the
+same byte into p' with (q', p') in S, and p' equal to q' is the same
+thread (its successors are outside every scope or at count zero). So p
+matches on every continuation on which q does, and no later. S is
+transitive, so every dropped node is simulated by a kept one (the maximal
+nodes, lowest number among equals). The pruned set stays a subset of the
+unpruned one and covers it, step after step, so it reports a match iff
+the unpruned set does, at the same byte.
+
+*Check.* For a counter-free pattern the minimal automaton is canonical, so
+soundness is testable exactly: build with and without pruning, minimise
+both, compare after numbering states breadth-first. Identical on eleven
+hand-picked patterns (assertions, alternations, overlapping prefixes) and
+on all 251 counter-free CRS patterns both builds complete under a 65,536
+cap. Negative control: with the relation replaced by "everything simulates
+everything" the comparison fails. Effect on CRS: 85,588 raw states become
+43,282, fewer in 117 patterns; rules 941170, 942380, 951240 and 932231,
+which exceed 65,536 raw states unpruned, complete with 13,071, 46,269,
+34,482 and 42,171, and their minimal sizes equal those found earlier with
+a 1,000,000 cap.
+
+### Argued, not checked
+
+These hold by construction or by a standard argument; nothing short of
+the implementation checks them, and the structure test of section 11 is
+that check.
+
+- **The table against the exact engine.** A step of the table is `close`
+  and `consume` specialised to a live set and an outcome combination. The
+  points that needed care are now in section 5: operations depend on the
+  outcomes, the `Shift` inputs do not (checked at build time), the
+  operations are a simultaneous assignment, and the end flags depend on
+  the registers.
+- **Outcome table.** By cases on the bounds; a `Shift` of a nonempty row
+  has at least one outcome bit set.
+- **Previous-byte classes.** By definition no assertion distinguishes two
+  bytes of a class, including at a chunk end and at end of input. The
+  first probe left those two cases out of the definition.
+- **Merge with registers.** Two states with identical operations and
+  outcome maps into the same blocks behave alike from equal registers;
+  this is a bisimulation.
+- **Dead states.** The exploration over-approximates what is reachable,
+  so a state it cannot bring to a match cannot match.
+- **`Run`.** While the largest count m satisfies m + j < `min`, j steps on
+  stretch bytes each take the "continues only" transition back to the
+  same state, and their effect is adding j to every count.
