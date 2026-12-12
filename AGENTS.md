@@ -87,7 +87,8 @@ everything it admits; the checking commands do with `--sparse-counting`.
 NFA, **never selected automatically**.  The stepping of the grouped plan
 is done at compile time, into a minimised table; a stream is one state id
 (no scratch, no cache).  So far it admits plans without counted scopes
-whose construction stays within its limits (16,384 raw states).
+whose construction stays within its limits (16,384 raw states, after
+dropping from each set the nodes another one covers).
 `RegexConfig::compiled_control` requests it;
 `MatcherMemory::matcher_compiled()` and `CompiledStream` force it, and
 never fall back.  `match_tests!`, the proptests and the cargo-fuzz targets
