@@ -1,0 +1,1446 @@
+//! Counted scopes of the compiled control (milestone C4 of
+//! `plans/compiled-control.md`).
+//!
+//! With counters, a raw state of the grouped NFA is more than a set of
+//! nodes: the rows of the nodes inside a counted scope hold counts.  The
+//! construction determinises the set and leaves the counts where they
+//! are.  A *control state* is the set of live raw nodes and the
+//! previous-byte class; a *register* is the row of a raw node inside a
+//! scope, kept in the stream, exactly the row the grouped stream would
+//! hold.
+//!
+//! A step of a control state on a byte class is found by running the
+//! grouped step on symbols instead of rows:
+//!
+//! - every row of the closure is a union of *terms*: a register, a seed
+//!   (count 0, from a `CounterInstance`), or the continuing counts of an
+//!   increment of this step;
+//! - an increment (*shift*) takes the union of some registers.  What it
+//!   reports, whether a count continues and whether one breaks, is not
+//!   known before the stream runs: the step is explored once for every
+//!   combination of reports that the bounds allow, and each has its own
+//!   next state and its own assignments to the registers;
+//! - no shift takes a seed or another shift's result (a counted body
+//!   consumes a byte): the shifts of a step are the same whatever they
+//!   report.  The construction checks it, and rejects the plan otherwise.
+//!
+//! So a transition is either plain (a next state) or an *action*: its
+//! shifts, and for each combination of their reports a next state and the
+//! registers to assign, all of them from the registers before the step.
+//! Whether a state is final, and whether it has matched whatever follows
+//! (*certain*), can depend on the registers in the same way: these are
+//! *probes*, actions that assign nothing and lead to `MATCH` or `DEAD`.
+//!
+//! States are merged when they have the same actions and lead to merged
+//! states: safe, and not a minimal form (none is known for automata with
+//! registers).
+
+use std::collections::HashMap;
+
+use super::super::exact::increment;
+use super::super::{Increment, Op, Row, Scope, Succ};
+#[cfg(test)]
+use super::has;
+use super::{
+    CompiledLimits, CompiledPlan, CompiledRejection, DEAD, Explorer, Interner, MATCH, Needles, Sim,
+    minimise_from, ones, set,
+};
+use crate::StateIdx;
+
+/// An entry of a register state's row with this bit is an action; the
+/// others are next states.
+const ACTION: u32 = 1 << 31;
+/// No probe.
+const NONE: u32 = u32::MAX;
+/// A term below this is a register (its first word); with this bit, a
+/// seed; with [`CONT`], what a shift lets continue (its number while the
+/// step is explored, its first word among the shift results in the code).
+const SEED: u32 = 1 << 30;
+const CONT: u32 = 1 << 31;
+
+/// A first place and a length (in the code, among the shifts), or a pair
+/// of that shape.
+type Span = (u32, u32);
+
+/// What an increment of a nonempty row can report, as (some count
+/// continues, some count breaks), by its bounds.
+pub(super) fn outcomes(inc: Increment) -> &'static [(bool, bool)] {
+    match inc {
+        Increment::Finite { max: 1, .. } => &[(false, true)],
+        Increment::Finite { min, .. } if min <= 1 => &[(false, true), (true, true)],
+        Increment::Finite { .. } => &[(true, false), (false, true), (true, true)],
+        Increment::Saturating { min } if min <= 1 => &[(true, true)],
+        Increment::Saturating { .. } => &[(true, false), (true, true)],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The table's side for register states
+// ---------------------------------------------------------------------------
+
+/// An increment of an action: of the union of the registers `srcs`.
+#[derive(Clone, Copy, Debug)]
+struct Shift {
+    inc: Increment,
+    /// Words of the rows of its scope.
+    words: u16,
+    /// First word of what continues, among the shift results of a step.
+    cont: u16,
+    /// The registers it takes, in `code`.
+    srcs: (u32, u32),
+    /// Place of each report (bit 0: continues, bit 1: breaks) among those
+    /// the bounds allow, or `u8::MAX`.
+    local: [u8; 4],
+    /// Reports the bounds allow.
+    radix: u8,
+}
+
+/// A transition that reads or writes registers: `shifts`, then the
+/// [`Out`] at `outs` plus the number of the combination of their reports.
+#[derive(Clone, Copy, Debug)]
+struct Action {
+    shifts: (u32, u32),
+    outs: u32,
+}
+
+/// What an action does for one combination of reports.
+#[derive(Clone, Copy, Debug)]
+struct Out {
+    /// The next state, shifted to its row's index.
+    next: u32,
+    /// The assignments, in `code`: for each register assigned, its first
+    /// word, its words, the number of its terms and the terms.
+    code: (u32, u32),
+}
+
+/// The part of a plan with counted scopes that the table of plain states
+/// does not hold.
+pub(super) struct Counted {
+    /// Words of the registers of a stream.
+    register_words: usize,
+    /// `acts[((state - scan_end) << shift) + class]` for a register state:
+    /// a next state shifted to its row's index, or [`ACTION`] and an
+    /// action.
+    acts: Box<[u32]>,
+    /// For each register state, its certain probe or [`NONE`].
+    certain: Box<[u32]>,
+    /// The states whose being final depends on the registers, in order,
+    /// and their probes.
+    final_probes: Box<[(u16, u32)]>,
+    actions: Box<[Action]>,
+    outs: Box<[Out]>,
+    shifts: Box<[Shift]>,
+    code: Box<[u32]>,
+    /// The live set of each state and the register of each node, when the
+    /// states were not merged: for checking against the grouped stream.
+    #[cfg(test)]
+    pub(super) layout: Option<Layout>,
+}
+
+/// What a state stands for (tests).
+#[cfg(test)]
+pub(crate) struct Layout {
+    /// Words of a set of nodes.
+    pub(crate) a: usize,
+    /// For each state, its live raw nodes (`a` words); empty for `MATCH`
+    /// and `DEAD`.
+    pub(crate) sets: Vec<u64>,
+    /// First register word of each node, or `u32::MAX`.
+    pub(crate) reg_of: Vec<u32>,
+}
+
+impl Counted {
+    pub(super) fn register_words(&self) -> usize {
+        self.register_words
+    }
+
+    pub(super) fn actions(&self) -> usize {
+        self.actions.len()
+    }
+
+    pub(super) fn heap_bytes(&self) -> usize {
+        size_of::<Self>()
+            + (self.acts.len() + self.certain.len() + self.code.len()) * size_of::<u32>()
+            + self.final_probes.len() * size_of::<(u16, u32)>()
+            + self.actions.len() * size_of::<Action>()
+            + self.outs.len() * size_of::<Out>()
+            + self.shifts.len() * size_of::<Shift>()
+    }
+
+    /// The entry of the register state at `row` (its place among the
+    /// register states, shifted) on `class`.
+    #[inline]
+    pub(super) fn entry(&self, row: usize, class: usize) -> u32 {
+        self.acts[row + class]
+    }
+
+    /// Step by the entry `entry` of a register state.
+    #[inline]
+    pub(super) fn step(&self, entry: u32, registers: &mut [u64]) -> u32 {
+        if entry & ACTION == 0 {
+            entry
+        } else {
+            self.run(entry & !ACTION, registers)
+        }
+    }
+
+    /// The certain probe of register state `index`: whether the stream
+    /// has matched whatever follows.
+    #[inline]
+    pub(super) fn certain(&self, index: usize, registers: &mut [u64]) -> bool {
+        let probe = self.certain[index];
+        probe != NONE && self.run(probe, registers) == u32::from(MATCH)
+    }
+
+    /// Whether finishing in `state`, which no flag says is final, is a
+    /// match.
+    pub(super) fn is_final(&self, state: u16, registers: &mut [u64]) -> bool {
+        match self.final_probes.binary_search_by_key(&state, |p| p.0) {
+            Ok(i) => self.run(self.final_probes[i].1, registers) == u32::from(MATCH),
+            Err(_) => false,
+        }
+    }
+
+    /// Run `action` on `registers` and return the next state.
+    fn run(&self, action: u32, registers: &mut [u64]) -> u32 {
+        // The temporaries are on the stack, sized by the registers.
+        match self.register_words {
+            0..=4 => self.run_in::<4>(action, registers),
+            5..=16 => self.run_in::<16>(action, registers),
+            _ => self.run_in::<MAX_REGISTER_WORDS>(action, registers),
+        }
+    }
+
+    #[inline(always)]
+    fn run_in<const N: usize>(&self, action: u32, registers: &mut [u64]) -> u32 {
+        let action = self.actions[action as usize];
+        // What each shift lets continue; a shift's source and result.
+        let mut conts = [0u64; N];
+        let mut scratch = [[0u64; N]; 2];
+        let (mut index, mut radix) = (0usize, 1usize);
+        let (start, len) = (action.shifts.0 as usize, action.shifts.1 as usize);
+        for shift in &self.shifts[start..start + len] {
+            let w = shift.words as usize;
+            let scratch = scratch.as_flattened_mut();
+            scratch[..2 * w].fill(0);
+            let srcs = &self.code[shift.srcs.0 as usize..(shift.srcs.0 + shift.srcs.1) as usize];
+            for &src in srcs {
+                for i in 0..w {
+                    scratch[i] |= registers[src as usize + i];
+                }
+            }
+            let (src, out) = (
+                Row {
+                    off: 0,
+                    words: w as u32,
+                },
+                Row {
+                    off: w as u32,
+                    words: w as u32,
+                },
+            );
+            let (cont, brk) = increment(scratch, src, out, shift.inc);
+            let at = shift.cont as usize;
+            conts[at..at + w].copy_from_slice(&scratch[w..2 * w]);
+            let local = shift.local[usize::from(cont) | usize::from(brk) << 1];
+            assert!(
+                local != u8::MAX,
+                "an increment reported what its bounds exclude"
+            );
+            index += usize::from(local) * radix;
+            radix *= usize::from(shift.radix);
+        }
+        let out = self.outs[action.outs as usize + index];
+        let code = &self.code[out.code.0 as usize..(out.code.0 + out.code.1) as usize];
+        if !code.is_empty() {
+            // All assignments read the registers as they were.
+            let mut new = [0u64; N];
+            let mut pc = 0;
+            while pc < code.len() {
+                let (dst, w, n) = (
+                    code[pc] as usize,
+                    code[pc + 1] as usize,
+                    code[pc + 2] as usize,
+                );
+                for &term in &code[pc + 3..pc + 3 + n] {
+                    if term & CONT != 0 {
+                        let at = (term & !CONT) as usize;
+                        for i in 0..w {
+                            new[dst + i] |= conts[at + i];
+                        }
+                    } else if term & SEED != 0 {
+                        new[dst] |= 1;
+                    } else {
+                        for i in 0..w {
+                            new[dst + i] |= registers[term as usize + i];
+                        }
+                    }
+                }
+                pc += 3 + n;
+            }
+            let mut pc = 0;
+            while pc < code.len() {
+                let (dst, w, n) = (
+                    code[pc] as usize,
+                    code[pc + 1] as usize,
+                    code[pc + 2] as usize,
+                );
+                registers[dst..dst + w].copy_from_slice(&new[dst..dst + w]);
+                pc += 3 + n;
+            }
+        }
+        out.next
+    }
+
+    /// The entries of register state `index` (rows of `stride` classes at
+    /// `1 << shift` apart), for display.
+    pub(super) fn show_row(&self, index: usize, shift: u32, stride: usize) -> String {
+        debug_assert!(index < self.certain.len());
+        let row = index << shift;
+        let entries: Vec<String> = self.acts[row..row + stride]
+            .iter()
+            .map(|&e| {
+                if e & ACTION == 0 {
+                    format!("{}", e >> shift)
+                } else {
+                    format!("a{}", e & !ACTION)
+                }
+            })
+            .collect();
+        let mut text = format!("[{}]", entries.join(", "));
+        if self.certain[index] != NONE {
+            text.push_str(&format!(" certain by a{}", self.certain[index]));
+        }
+        text
+    }
+
+    /// How `state` tells whether it is final, when its registers decide:
+    /// for display.
+    pub(super) fn show_final(&self, state: u16) -> Option<String> {
+        let i = self
+            .final_probes
+            .binary_search_by_key(&state, |p| p.0)
+            .ok()?;
+        Some(format!("final by a{}", self.final_probes[i].1))
+    }
+
+    /// The actions, for display.
+    pub(super) fn show_actions(&self, shift: u32) -> Vec<String> {
+        let terms = |terms: &[u32]| -> String {
+            let all: Vec<String> = terms
+                .iter()
+                .map(|&t| {
+                    if t & CONT != 0 {
+                        format!("cont@{}", t & !CONT)
+                    } else if t & SEED != 0 {
+                        "seed".to_string()
+                    } else {
+                        format!("r{t}")
+                    }
+                })
+                .collect();
+            all.join(" | ")
+        };
+        let mut lines = Vec::new();
+        for (i, action) in self.actions.iter().enumerate() {
+            let mut line = format!("a{i}:");
+            let mut combos = 1usize;
+            let (start, len) = (action.shifts.0 as usize, action.shifts.1 as usize);
+            for shift in &self.shifts[start..start + len] {
+                let srcs =
+                    &self.code[shift.srcs.0 as usize..(shift.srcs.0 + shift.srcs.1) as usize];
+                line.push_str(&format!(
+                    " shift({}; {:?}) -> cont@{};",
+                    terms(srcs),
+                    shift.inc,
+                    shift.cont
+                ));
+                combos *= usize::from(shift.radix);
+            }
+            for out in &self.outs[action.outs as usize..action.outs as usize + combos] {
+                line.push_str(&format!(" [-> {}", out.next >> shift));
+                let code = &self.code[out.code.0 as usize..(out.code.0 + out.code.1) as usize];
+                let mut pc = 0;
+                while pc < code.len() {
+                    let n = code[pc + 2] as usize;
+                    line.push_str(&format!(
+                        ", r{} = {}",
+                        code[pc],
+                        terms(&code[pc + 3..pc + 3 + n])
+                    ));
+                    pc += 3 + n;
+                }
+                line.push(']');
+            }
+            lines.push(line);
+        }
+        lines
+    }
+
+    #[cfg(test)]
+    pub(super) fn same(&self, other: &Counted) -> bool {
+        self.register_words == other.register_words
+            && self.acts == other.acts
+            && self.certain == other.certain
+            && self.final_probes == other.final_probes
+            && self.code == other.code
+            && self.actions.len() == other.actions.len()
+            && self.outs.len() == other.outs.len()
+            && self
+                .outs
+                .iter()
+                .zip(&other.outs)
+                .all(|(a, b)| (a.next, a.code) == (b.next, b.code))
+    }
+}
+
+/// Work charged for a combination of a step beside what its closure and
+/// its consumption count: allocations and table lookups, in the unit of
+/// [`CompiledLimits::max_work`] (about what a node of a closure costs).
+const COMBO_WORK: u64 = 48;
+
+/// The most register words a plan can ask for
+/// ([`CompiledLimits::max_register_words`] is at most this): the size of a
+/// step's temporaries.
+pub(super) const MAX_REGISTER_WORDS: usize = 128;
+
+// ---------------------------------------------------------------------------
+// The step on symbols
+// ---------------------------------------------------------------------------
+
+/// A shift as the exploration finds it: the registers it takes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ShiftSpec {
+    inc: Increment,
+    words: u32,
+    srcs: Vec<u32>,
+}
+
+/// Add the terms `from` to the sorted `into`.
+fn merge(into: &mut Vec<u32>, from: &[u32]) -> u64 {
+    for &t in from {
+        if let Err(at) = into.binary_search(&t) {
+            into.insert(at, t);
+        }
+    }
+    (into.len() + from.len()) as u64
+}
+
+/// The grouped step on symbols.
+struct Sym<'e, 'a> {
+    ex: &'e Explorer<'a>,
+    /// First register word of each raw node inside a scope, or [`NONE`].
+    reg_of: Vec<u32>,
+    /// The closure: its live nodes, and the terms of those inside a scope.
+    live: Vec<u64>,
+    terms: Vec<Vec<u32>>,
+    touched: Vec<u32>,
+    /// The shifts the closure met, in node order.
+    shifts: Vec<ShiftSpec>,
+    /// After a byte: the same for the raw nodes.
+    next: Vec<u64>,
+    next_terms: Vec<Vec<u32>>,
+    next_touched: Vec<u32>,
+}
+
+impl<'e, 'a> Sym<'e, 'a> {
+    fn new(ex: &'e Explorer<'a>, reg_of: Vec<u32>) -> Self {
+        let n = ex.plan.nodes.len();
+        Sym {
+            ex,
+            reg_of,
+            live: vec![0; ex.a],
+            terms: vec![Vec::new(); n],
+            touched: Vec::new(),
+            shifts: Vec::new(),
+            next: vec![0; ex.a],
+            next_terms: vec![Vec::new(); n],
+            next_touched: Vec::new(),
+        }
+    }
+
+    fn give(terms: &mut [Vec<u32>], touched: &mut Vec<u32>, to: u32, from: &[u32]) -> u64 {
+        let row = &mut terms[to as usize];
+        if row.is_empty() {
+            touched.push(to);
+        }
+        merge(row, from)
+    }
+
+    /// The closure of the raw set `raw` and the start node where the
+    /// assertions of `pass` pass, the shift numbered `j` reporting what
+    /// `digits[j]` says of those its bounds allow (the first, past the
+    /// digits).  Returns whether it reaches `Match`.
+    fn close(&mut self, raw: &[u64], pass: u64, digits: &[u8]) -> Result<bool, CompiledRejection> {
+        let ex = self.ex;
+        let nodes = &ex.plan.nodes;
+        for t in self.touched.drain(..) {
+            self.terms[t as usize].clear();
+        }
+        self.shifts.clear();
+        self.live.copy_from_slice(raw);
+        let mut work = raw.len() as u64;
+        for n in ones(raw) {
+            if nodes[n as usize].scope != Scope::Outside {
+                let reg = self.reg_of[n as usize];
+                debug_assert_ne!(reg, NONE, "a raw node inside a scope has a register");
+                work += Self::give(&mut self.terms, &mut self.touched, n, &[reg]);
+            }
+        }
+        set(&mut self.live, ex.plan.start);
+        let mut matched = false;
+        // Zero-width edges go from a lower to a higher node: one pass.
+        for w in 0..self.live.len() {
+            let mut done = 0u64;
+            loop {
+                let word = self.live[w] & !done;
+                if word == 0 {
+                    break;
+                }
+                let bit = word.trailing_zeros();
+                done |= 1 << bit;
+                work += 1;
+                let n = w * 64 + bit as usize;
+                let node = &nodes[n];
+                let counted = node.scope != Scope::Outside;
+                let mine = std::mem::take(&mut self.terms[n]);
+                let to = |sym: &mut Self, out: Succ| {
+                    set(&mut sym.live, out.node);
+                    if counted {
+                        Self::give(&mut sym.terms, &mut sym.touched, out.node, &mine)
+                    } else {
+                        0
+                    }
+                };
+                match node.op {
+                    Op::Split { out, out1 } => {
+                        work += to(self, out);
+                        work += to(self, out1);
+                    }
+                    Op::Assert { kind, out } => {
+                        let i = ex.kinds.iter().position(|k| *k == kind).expect("listed");
+                        if pass >> i & 1 != 0 {
+                            work += to(self, out);
+                        }
+                    }
+                    Op::CounterInstance { out } => {
+                        set(&mut self.live, out.node);
+                        work += Self::give(&mut self.terms, &mut self.touched, out.node, &[SEED]);
+                    }
+                    Op::CounterIncrement { out, out1, inc } => {
+                        if mine.iter().any(|t| t & (SEED | CONT) != 0) {
+                            return Err(CompiledRejection::DependentIncrement);
+                        }
+                        let j = self.shifts.len();
+                        self.shifts.push(ShiftSpec {
+                            inc,
+                            words: node.row.words,
+                            srcs: mine.clone(),
+                        });
+                        let allowed = outcomes(inc);
+                        let digit = digits.get(j).copied().unwrap_or(0);
+                        let (cont, brk) = allowed[usize::from(digit)];
+                        if cont {
+                            set(&mut self.live, out.node);
+                            work += Self::give(
+                                &mut self.terms,
+                                &mut self.touched,
+                                out.node,
+                                &[CONT | j as u32],
+                            );
+                        }
+                        if brk {
+                            set(&mut self.live, out1.node);
+                        }
+                    }
+                    Op::Match => matched = true,
+                    Op::Edge { .. } | Op::Table(_) => {}
+                }
+                self.terms[n] = mine;
+            }
+        }
+        ex.work.set(ex.work.get() + work);
+        Ok(matched)
+    }
+
+    /// Consume a byte of class `c` from the closure into `next`.
+    fn consume(&mut self, c: usize) {
+        let ex = self.ex;
+        let nodes = &ex.plan.nodes;
+        for t in self.next_touched.drain(..) {
+            self.next_terms[t as usize].clear();
+        }
+        self.next.fill(0);
+        let accept = &ex.accept[c * ex.a..(c + 1) * ex.a];
+        let b = ex.reps[c];
+        let mut work = self.live.len() as u64;
+        for w in 0..self.live.len() {
+            let mut word = self.live[w] & accept[w];
+            while word != 0 {
+                let n = w * 64 + word.trailing_zeros() as usize;
+                word &= word - 1;
+                work += 1;
+                let node = &nodes[n];
+                let counted = node.scope != Scope::Outside;
+                let to = |sym: &mut Self, target: u32| {
+                    set(&mut sym.next, target);
+                    if counted {
+                        Self::give(
+                            &mut sym.next_terms,
+                            &mut sym.next_touched,
+                            target,
+                            &sym.terms[n],
+                        )
+                    } else {
+                        0
+                    }
+                };
+                match node.op {
+                    Op::Edge { out, out_exit } => {
+                        work += to(self, out.node);
+                        if out_exit != Succ::NONE {
+                            work += to(self, out_exit.node);
+                        }
+                    }
+                    Op::Table(t) => {
+                        let target = ex.byte_tables[t][b];
+                        work += to(self, ex.plan.node_of[target.idx()]);
+                    }
+                    _ => unreachable!("only consumers accept"),
+                }
+            }
+        }
+        ex.work.set(ex.work.get() + work);
+    }
+
+    /// The assignments that make the registers of `next` from those before
+    /// the step: for each register that is not just kept, its first word,
+    /// its words and its terms.  `conts[j]` is the first word of what
+    /// shift `j` lets continue.
+    fn code(&self, conts: &[u32]) -> Vec<u32> {
+        let nodes = &self.ex.plan.nodes;
+        let mut code = Vec::new();
+        for n in ones(&self.next) {
+            let node = &nodes[n as usize];
+            if node.scope == Scope::Outside {
+                continue;
+            }
+            let dst = self.reg_of[n as usize];
+            let terms = &self.next_terms[n as usize];
+            debug_assert!(!terms.is_empty(), "a live row has a source");
+            if terms[..] == [dst] {
+                continue;
+            }
+            code.extend([dst, node.row.words, terms.len() as u32]);
+            code.extend(terms.iter().map(|&t| {
+                if t & CONT != 0 {
+                    CONT | conts[(t & !CONT) as usize]
+                } else {
+                    t
+                }
+            }));
+        }
+        code
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exploration
+// ---------------------------------------------------------------------------
+
+/// What a transition does to the registers, apart from where it leads:
+/// its shifts and the assignments of each combination of their reports.
+struct OpSpec {
+    shifts: Vec<ShiftSpec>,
+    combos: Vec<Vec<u32>>,
+}
+
+/// The raw automaton of a plan, before states are merged.  A row has one
+/// *letter* per byte class and two more, the final and the certain probe;
+/// a letter is an operation (0: none) and one target per combination of
+/// the reports of its shifts.
+struct Raw {
+    classes: [u8; 256],
+    /// Byte classes.
+    k: usize,
+    /// `[row * (k + 2) + letter]`: the operation, and the place of its
+    /// targets in `targets`.
+    letters: Vec<(u32, u32)>,
+    targets: Vec<u32>,
+    /// Operation `i + 1`.
+    ops: Vec<OpSpec>,
+    start: u32,
+    explored: usize,
+    work: u64,
+    register_words: usize,
+    /// The interned set of each row from 2 on, the sets, and the register
+    /// of each node.
+    #[cfg(test)]
+    set_of: Vec<u32>,
+    #[cfg(test)]
+    sets: Interner,
+    #[cfg(test)]
+    reg_of: Vec<u32>,
+}
+
+impl Raw {
+    fn rows(&self) -> usize {
+        self.letters.len() / (self.k + 2)
+    }
+
+    /// The targets of `letter` of `row`.
+    fn targets(&self, row: usize, letter: usize) -> &[u32] {
+        let (op, at) = self.letters[row * (self.k + 2) + letter];
+        let n = match op {
+            0 => 1,
+            op => self.ops[op as usize - 1].combos.len(),
+        };
+        &self.targets[at as usize..at as usize + n]
+    }
+}
+
+/// The letters and operations as exploration finds them.
+struct Letters {
+    letters: Vec<(u32, u32)>,
+    targets: Vec<u32>,
+    ops: Vec<OpSpec>,
+    op_ids: HashMap<Vec<u32>, u32>,
+    /// Words of the operations kept, for the limit on the table.
+    op_words: usize,
+}
+
+impl Letters {
+    /// The letter of the shifts `shifts` whose combinations lead to
+    /// `combos` (a target row and assignments each).
+    fn letter(
+        &mut self,
+        shifts: &[ShiftSpec],
+        combos: Vec<(u32, Vec<u32>)>,
+        limits: &CompiledLimits,
+    ) -> Result<(u32, u32), CompiledRejection> {
+        let at = self.targets.len() as u32;
+        let alike = combos.iter().all(|c| *c == combos[0]);
+        if alike && combos[0].1.is_empty() {
+            // Whatever the shifts report: a plain transition.
+            self.targets.push(combos[0].0);
+            return self.fits(limits).map(|()| (0, at));
+        }
+        // Alike, and no shift result is assigned: the shifts need not
+        // run.
+        let (shifts, combos) = if alike && combos[0].1.iter().all(|t| t & CONT == 0) {
+            (&[][..], vec![combos[0].clone()])
+        } else {
+            (shifts, combos)
+        };
+        let mut key: Vec<u32> = vec![shifts.len() as u32];
+        for s in shifts {
+            let (kind, min, max) = match s.inc {
+                Increment::Finite { min, max } => (0, min, max),
+                Increment::Saturating { min } => (1, min, 0),
+            };
+            key.extend([kind, min, max, s.words, s.srcs.len() as u32]);
+            key.extend(&s.srcs);
+        }
+        for (_, code) in &combos {
+            key.push(code.len() as u32);
+            key.extend(code);
+        }
+        let next = self.ops.len() as u32 + 1;
+        let words = key.len();
+        let op = *self.op_ids.entry(key).or_insert(next);
+        if op == next {
+            self.op_words += words;
+            self.ops.push(OpSpec {
+                shifts: shifts.to_vec(),
+                combos: combos.iter().map(|c| c.1.clone()).collect(),
+            });
+        }
+        self.targets.extend(combos.iter().map(|c| c.0));
+        self.fits(limits).map(|()| (op, at))
+    }
+
+    fn fits(&self, limits: &CompiledLimits) -> Result<(), CompiledRejection> {
+        if self.targets.len() > limits.max_raw_entries {
+            return Err(CompiledRejection::RawTableTooLarge {
+                entries: self.targets.len(),
+                limit: limits.max_raw_entries,
+            });
+        }
+        let bytes = self.op_words * size_of::<u32>();
+        if bytes > limits.max_table_bytes {
+            return Err(CompiledRejection::TableTooLarge {
+                bytes,
+                limit: limits.max_table_bytes,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Every combination of the reports of the shifts of a closure.
+struct Combos {
+    shifts: Vec<ShiftSpec>,
+    /// First word of what each shift lets continue.
+    conts: Vec<u32>,
+    digits: Vec<u8>,
+    total: usize,
+    at: usize,
+}
+
+impl Combos {
+    /// Close for the first combination; `Ok(matched)`.
+    fn first(
+        sym: &mut Sym,
+        raw: &[u64],
+        pass: u64,
+        limits: &CompiledLimits,
+    ) -> Result<(Self, bool), CompiledRejection> {
+        let matched = sym.close(raw, pass, &[])?;
+        let shifts = sym.shifts.clone();
+        let mut total = 1usize;
+        let mut conts = Vec::with_capacity(shifts.len());
+        let mut words = 0;
+        for s in &shifts {
+            total = total.saturating_mul(outcomes(s.inc).len());
+            conts.push(words);
+            words += s.words;
+        }
+        if total > limits.max_outcomes {
+            return Err(CompiledRejection::TooManyOutcomes {
+                limit: limits.max_outcomes,
+            });
+        }
+        // One shift per counter, each as wide as a register of its scope.
+        debug_assert!(words as usize <= MAX_REGISTER_WORDS);
+        let digits = vec![0; shifts.len()];
+        Ok((
+            Combos {
+                shifts,
+                conts,
+                digits,
+                total,
+                at: 0,
+            },
+            matched,
+        ))
+    }
+
+    /// Close for the next combination, if there is one.
+    fn next(
+        &mut self,
+        sym: &mut Sym,
+        raw: &[u64],
+        pass: u64,
+    ) -> Result<Option<bool>, CompiledRejection> {
+        self.at += 1;
+        if self.at == self.total {
+            return Ok(None);
+        }
+        // The combination's number in the base of the shifts' reports,
+        // the first shift lowest: as a stream computes it.
+        let mut rest = self.at;
+        for (digit, s) in self.digits.iter_mut().zip(&self.shifts) {
+            let radix = outcomes(s.inc).len();
+            *digit = (rest % radix) as u8;
+            rest /= radix;
+        }
+        let matched = sym.close(raw, pass, &self.digits)?;
+        if sym.shifts != self.shifts {
+            return Err(CompiledRejection::DependentIncrement);
+        }
+        Ok(Some(matched))
+    }
+}
+
+/// The rows of the raw automaton as exploration finds them.
+struct Rows {
+    sets: Interner,
+    /// Row of each interned set: `MATCH` for one that is certain whatever
+    /// its registers hold.
+    row_of: Vec<u32>,
+    /// Interned set of each row from 2 on, and the final and the certain
+    /// probe of these rows.
+    set_of: Vec<u32>,
+    probes: Vec<[(u32, u32); 2]>,
+}
+
+impl Rows {
+    /// The row of the raw state `key`, new or not.
+    fn row(
+        &mut self,
+        sym: &mut Sym,
+        out: &mut Letters,
+        key: &[u64],
+        limits: &CompiledLimits,
+    ) -> Result<u32, CompiledRejection> {
+        let (i, new) = self.sets.intern(key);
+        if !new {
+            return Ok(self.row_of[i]);
+        }
+        if self.sets.len() > limits.max_raw_states {
+            return Err(CompiledRejection::TooManyRawStates {
+                limit: limits.max_raw_states,
+            });
+        }
+        let a = key.len() - 1;
+        let (set, p) = (&key[..a], key[a] as usize);
+        // The letter of a probe, and whether every combination matches.
+        let probe = |sym: &mut Sym, out: &mut Letters, pass: u64| {
+            let (mut combos, mut matched) = Combos::first(sym, set, pass, limits)?;
+            let mut all = Vec::with_capacity(combos.total);
+            loop {
+                all.push((u32::from(if matched { MATCH } else { DEAD }), Vec::new()));
+                within_work(sym.ex, limits)?;
+                match combos.next(sym, set, pass)? {
+                    Some(m) => matched = m,
+                    None => break,
+                }
+            }
+            let always = all.iter().all(|c| c.0 == u32::from(MATCH));
+            out.letter(&combos.shifts, all, limits).map(|l| (l, always))
+        };
+        let (unknown, at_end) = (sym.ex.unknown[p], sym.ex.at_end[p]);
+        let (certain, always) = probe(sym, out, unknown)?;
+        let row = if always {
+            // Matched whatever follows, whatever the registers hold.
+            u32::from(MATCH)
+        } else {
+            let (fin, _) = probe(sym, out, at_end)?;
+            let row = self.set_of.len() as u32 + 2;
+            self.set_of.push(i as u32);
+            self.probes.push([fin, certain]);
+            row
+        };
+        self.row_of.push(row);
+        Ok(row)
+    }
+}
+
+/// Checked at every combination of a step and of a probe: a row has up
+/// to `max_outcomes` of them a letter, so a check a row would let one row
+/// cost many times the limit.
+fn within_work(ex: &Explorer, limits: &CompiledLimits) -> Result<(), CompiledRejection> {
+    if ex.work.get() > limits.max_work {
+        return Err(CompiledRejection::TooMuchWork {
+            limit: limits.max_work,
+        });
+    }
+    Ok(())
+}
+
+/// The nodes a raw set can hold: the targets of the consumers.
+fn raw_nodes(ex: &Explorer) -> Vec<u64> {
+    let mut raw = vec![0u64; ex.a];
+    for node in ex.plan.nodes.iter() {
+        match node.op {
+            Op::Edge { out, out_exit } => {
+                set(&mut raw, out.node);
+                if out_exit != Succ::NONE {
+                    set(&mut raw, out_exit.node);
+                }
+            }
+            Op::Table(t) => {
+                for &b in &ex.reps {
+                    let target = ex.byte_tables[t][b];
+                    if target != StateIdx::NONE {
+                        set(&mut raw, ex.plan.node_of[target.idx()]);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    raw
+}
+
+/// Explore the control states of the plan of `ex`.
+fn explore(ex: &Explorer, limits: &CompiledLimits) -> Result<Raw, CompiledRejection> {
+    assert!(
+        limits.max_register_words <= MAX_REGISTER_WORDS,
+        "a step's temporaries hold at most {MAX_REGISTER_WORDS} words"
+    );
+    let nodes = &ex.plan.nodes;
+    let (a, k) = (ex.a, ex.reps.len());
+
+    // A register for every raw node inside a scope.
+    let mut reg_of = vec![NONE; nodes.len()];
+    let mut register_words = 0usize;
+    for n in ones(&raw_nodes(ex)) {
+        let node = &nodes[n as usize];
+        if node.scope != Scope::Outside {
+            reg_of[n as usize] = register_words as u32;
+            register_words += node.row.words as usize;
+        }
+    }
+    if register_words > limits.max_register_words {
+        return Err(CompiledRejection::TooManyRegisters {
+            words: register_words,
+            limit: limits.max_register_words,
+        });
+    }
+
+    let sim = Sim::new(ex, limits.max_sim_work);
+    if sim.is_none() {
+        ex.work.set(0);
+    }
+    let mut seen = vec![0u64; a];
+    let mut sym = Sym::new(ex, reg_of);
+    let mut out = Letters {
+        letters: Vec::new(),
+        targets: Vec::new(),
+        ops: Vec::new(),
+        op_ids: HashMap::new(),
+        op_words: 0,
+    };
+    // `MATCH` and `DEAD` loop, and neither probe of theirs has a shift.
+    for row in [MATCH, DEAD] {
+        for letter in 0..k + 2 {
+            let target = if letter == k + 1 { DEAD } else { row };
+            out.letters.push((0, out.targets.len() as u32));
+            out.targets.push(u32::from(target));
+        }
+    }
+
+    let mut rows = Rows {
+        sets: Interner::new(a + 1),
+        row_of: Vec::new(),
+        set_of: Vec::new(),
+        probes: Vec::new(),
+    };
+
+    let mut key = vec![0u64; a + 1];
+    let start = rows.row(&mut sym, &mut out, &key, limits)?;
+    let mut raw = vec![0u64; a + 1];
+    let mut found: Vec<(Option<Vec<u64>>, Vec<u32>)> = Vec::new();
+    let mut done = 0;
+    while done < rows.set_of.len() {
+        raw.copy_from_slice(rows.sets.get(rows.set_of[done] as usize));
+        let p = raw[a] as usize;
+        for c in 0..k {
+            let pass = ex.before[p * k + c];
+            let (mut combos, mut matched) = Combos::first(&mut sym, &raw[..a], pass, limits)?;
+            found.clear();
+            loop {
+                if matched {
+                    found.push((None, Vec::new()));
+                } else {
+                    sym.consume(c);
+                    key[..a].copy_from_slice(&sym.next);
+                    if let Some(sim) = &sim {
+                        sim.prune(ex, &mut key[..a], &mut seen);
+                    }
+                    key[a] = u64::from(ex.prev_class[ex.reps[c] as usize]);
+                    found.push((Some(key.clone()), sym.code(&combos.conts)));
+                }
+                // What a combination costs beside its closure: its set,
+                // its code, and their place in the tables.
+                let code = found.last().map_or(0, |f| f.1.len());
+                ex.work
+                    .set(ex.work.get() + COMBO_WORK + (2 * a + code) as u64);
+                within_work(ex, limits)?;
+                match combos.next(&mut sym, &raw[..a], pass)? {
+                    Some(m) => matched = m,
+                    None => break,
+                }
+            }
+            let mut all = Vec::with_capacity(found.len());
+            for (key, code) in found.drain(..) {
+                let target = match key {
+                    None => u32::from(MATCH),
+                    Some(key) => rows.row(&mut sym, &mut out, &key, limits)?,
+                };
+                all.push((target, code));
+            }
+            let letter = out.letter(&combos.shifts, all, limits)?;
+            out.letters.push(letter);
+        }
+        out.letters.extend(rows.probes[done]);
+        done += 1;
+    }
+    let mut classes = [0u8; 256];
+    for (narrow, &wide) in classes.iter_mut().zip(&ex.class_of) {
+        *narrow = u8::try_from(wide).expect("at most 256 byte classes");
+    }
+    Ok(Raw {
+        classes,
+        k,
+        letters: out.letters,
+        targets: out.targets,
+        ops: out.ops,
+        start,
+        explored: rows.row_of.len(),
+        work: ex.work.get(),
+        register_words,
+        #[cfg(test)]
+        set_of: rows.set_of,
+        #[cfg(test)]
+        sets: rows.sets,
+        #[cfg(test)]
+        reg_of: sym.reg_of,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Dead states and merging
+// ---------------------------------------------------------------------------
+
+/// Send to `DEAD` every transition into a row from which no match can
+/// follow: no path of letters, the probes among them, leads to `MATCH`.
+fn kill_dead(raw: &mut Raw) {
+    let n = raw.rows();
+    let l = raw.k + 2;
+    // Rows with a transition into each row.
+    let mut pred_at = vec![0u32; n + 1];
+    let count = |at: &mut Vec<u32>| {
+        for row in 0..n {
+            for letter in 0..l {
+                for &t in raw.targets(row, letter) {
+                    at[t as usize + 1] += 1;
+                }
+            }
+        }
+    };
+    count(&mut pred_at);
+    for r in 0..n {
+        pred_at[r + 1] += pred_at[r];
+    }
+    let mut preds = vec![0u32; pred_at[n] as usize];
+    let mut fill = pred_at.clone();
+    for row in 0..n {
+        for letter in 0..l {
+            for &t in raw.targets(row, letter) {
+                preds[fill[t as usize] as usize] = row as u32;
+                fill[t as usize] += 1;
+            }
+        }
+    }
+    let mut alive = vec![false; n];
+    alive[MATCH as usize] = true;
+    let mut stack = vec![u32::from(MATCH)];
+    while let Some(r) = stack.pop() {
+        for &p in &preds[pred_at[r as usize] as usize..pred_at[r as usize + 1] as usize] {
+            if !alive[p as usize] {
+                alive[p as usize] = true;
+                stack.push(p);
+            }
+        }
+    }
+    for t in &mut raw.targets {
+        if !alive[*t as usize] {
+            *t = u32::from(DEAD);
+        }
+    }
+}
+
+/// The block of every row, and the number of blocks: rows share a block
+/// only if they have the same operations on every letter and lead to the
+/// same blocks.
+fn merge_rows(raw: &Raw, limits: &CompiledLimits) -> Result<(Vec<u32>, usize), CompiledRejection> {
+    let n = raw.rows();
+    let l = raw.k + 2;
+    // A column per letter and combination: as many as the letter has
+    // anywhere.  Rows of one block have the same, by their operations.
+    let mut slots = vec![1usize; l];
+    for row in 0..n {
+        for (letter, slots) in slots.iter_mut().enumerate() {
+            *slots = (*slots).max(raw.targets(row, letter).len());
+        }
+    }
+    let stride: usize = slots.iter().sum();
+    let entries = n.saturating_mul(stride);
+    if entries > limits.max_raw_entries {
+        return Err(CompiledRejection::RawTableTooLarge {
+            entries,
+            limit: limits.max_raw_entries,
+        });
+    }
+    let mut next = vec![u32::from(DEAD); entries];
+    let mut initial = Vec::with_capacity(n);
+    let mut kinds: HashMap<(&[Span], bool), u32> = HashMap::new();
+    // The operations of a row, without the places of its targets.
+    let ops: Vec<(u32, u32)> = raw.letters.iter().map(|&(op, _)| (op, 0)).collect();
+    for row in 0..n {
+        let mut at = row * stride;
+        for (letter, &slots) in slots.iter().enumerate() {
+            let targets = raw.targets(row, letter);
+            next[at..at + targets.len()].copy_from_slice(targets);
+            at += slots;
+        }
+        // Final whatever the registers hold: the one thing that tells
+        // rows apart from the start.
+        let fin =
+            raw.letters[row * l + raw.k].0 == 0 && raw.targets(row, raw.k)[0] == u32::from(MATCH);
+        let kind = kinds.len() as u32;
+        initial.push(
+            *kinds
+                .entry((&ops[row * l..(row + 1) * l], fin))
+                .or_insert(kind),
+        );
+    }
+    Ok(minimise_from(&next, stride, &initial, kinds.len()))
+}
+
+// ---------------------------------------------------------------------------
+// The table
+// ---------------------------------------------------------------------------
+
+/// Build the table of the plan of `ex` by the construction for counted
+/// scopes (which a plan without counters goes through as well, plainly).
+pub(super) fn build(
+    ex: &Explorer,
+    limits: &CompiledLimits,
+) -> Result<CompiledPlan, CompiledRejection> {
+    let mut raw = explore(ex, limits)?;
+    kill_dead(&mut raw);
+    let (block, blocks) = if limits.merge {
+        merge_rows(&raw, limits)?
+    } else {
+        ((0..raw.rows() as u32).collect(), raw.rows())
+    };
+    table(&raw, &block, blocks, limits)
+}
+
+fn table(
+    raw: &Raw,
+    block: &[u32],
+    blocks: usize,
+    limits: &CompiledLimits,
+) -> Result<CompiledPlan, CompiledRejection> {
+    let k = raw.k;
+    assert!(
+        limits.max_states <= usize::from(u16::MAX),
+        "state ids are u16, and the largest is kept for the walk below"
+    );
+    // A first numbering: `MATCH`, `DEAD`, then the blocks in the order a
+    // breadth-first walk from the start meets them.  Blocks that only
+    // dead rows led to are not met.
+    const UNSEEN: u32 = u32::MAX;
+    let mut walk_of = vec![UNSEEN; blocks];
+    walk_of[block[MATCH as usize] as usize] = u32::from(MATCH);
+    walk_of[block[DEAD as usize] as usize] = u32::from(DEAD);
+    let mut row_of: Vec<u32> = vec![u32::from(MATCH), u32::from(DEAD)];
+    let visit = |row: u32, walk_of: &mut Vec<u32>, row_of: &mut Vec<u32>| -> u32 {
+        let b = block[row as usize] as usize;
+        if walk_of[b] == UNSEEN {
+            walk_of[b] = row_of.len() as u32;
+            row_of.push(row);
+        }
+        walk_of[b]
+    };
+    visit(raw.start, &mut walk_of, &mut row_of);
+    let mut at = 0;
+    while at < row_of.len() {
+        let row = row_of[at] as usize;
+        for c in 0..k {
+            for &t in raw.targets(row, c) {
+                visit(t, &mut walk_of, &mut row_of);
+            }
+        }
+        at += 1;
+        if row_of.len() > limits.max_states {
+            return Err(CompiledRejection::TooManyStates {
+                states: row_of.len(),
+                limit: limits.max_states,
+            });
+        }
+    }
+    let states = row_of.len();
+    let shift = k.next_power_of_two().trailing_zeros();
+    let letter =
+        |state: usize, letter: usize| raw.letters[row_of[state] as usize * (k + 2) + letter];
+    let plain = |state: usize, c: usize| {
+        walk_of[block[raw.targets(row_of[state] as usize, c)[0] as usize] as usize] as usize
+    };
+
+    // Register states: those with an action or a certain probe.  Of the
+    // others, scan states: those that all bytes but a few keep.
+    let mut is_reg = vec![false; states];
+    let mut needles_of: Vec<Option<Needles>> = vec![None; states];
+    for state in 2..states {
+        is_reg[state] = (0..k).any(|c| letter(state, c).0 != 0) || letter(state, k + 1).0 != 0;
+        if !is_reg[state] {
+            let mut leaves = [false; 256];
+            for b in 0..=255u8 {
+                leaves[b as usize] = plain(state, raw.classes[b as usize] as usize) != state;
+            }
+            needles_of[state] = Needles::new(&leaves);
+        }
+    }
+    let mut order: Vec<usize> = vec![MATCH as usize, DEAD as usize];
+    order.extend((2..states).filter(|&s| needles_of[s].is_some()));
+    let scan_end = order.len();
+    order.extend((2..states).filter(|&s| is_reg[s]));
+    let reg_end = order.len();
+    order.extend((2..states).filter(|&s| !is_reg[s] && needles_of[s].is_none()));
+    let mut id_of = vec![0u32; states];
+    for (id, &state) in order.iter().enumerate() {
+        id_of[state] = id as u32;
+    }
+    let target = |row: u32| id_of[walk_of[block[row as usize] as usize] as usize] << shift;
+
+    // The shifts and assignments of each operation, once; an action per
+    // operation and targets.
+    let mut code: Vec<u32> = Vec::new();
+    let mut shifts: Vec<Shift> = Vec::new();
+    let mut outs: Vec<Out> = Vec::new();
+    let mut actions: Vec<Action> = Vec::new();
+    // Of each operation: its shifts, and the code of its combinations.
+    let mut op_code: Vec<Option<(Span, Vec<Span>)>> = vec![None; raw.ops.len()];
+    let mut action_ids: HashMap<(u32, Vec<u32>), u32> = HashMap::new();
+    let mut action = |op: u32, targets: &[u32]| -> u32 {
+        let targets: Vec<u32> = targets.iter().map(|&t| target(t)).collect();
+        let next = actions.len() as u32;
+        let id = *action_ids.entry((op, targets.clone())).or_insert(next);
+        if id != next {
+            return id;
+        }
+        let spec = &raw.ops[op as usize - 1];
+        let (shift_range, combos) = op_code[op as usize - 1].get_or_insert_with(|| {
+            let first = shifts.len() as u32;
+            let mut cont = 0u32;
+            for s in &spec.shifts {
+                let allowed = outcomes(s.inc);
+                let mut local = [u8::MAX; 4];
+                for (i, &(c, b)) in allowed.iter().enumerate() {
+                    local[usize::from(c) | usize::from(b) << 1] = i as u8;
+                }
+                let srcs = (code.len() as u32, s.srcs.len() as u32);
+                code.extend(&s.srcs);
+                shifts.push(Shift {
+                    inc: s.inc,
+                    words: s.words as u16,
+                    cont: cont as u16,
+                    srcs,
+                    local,
+                    radix: allowed.len() as u8,
+                });
+                cont += s.words;
+            }
+            let combos = spec
+                .combos
+                .iter()
+                .map(|c| {
+                    let range = (code.len() as u32, c.len() as u32);
+                    code.extend(c);
+                    range
+                })
+                .collect();
+            ((first, spec.shifts.len() as u32), combos)
+        });
+        actions.push(Action {
+            shifts: *shift_range,
+            outs: outs.len() as u32,
+        });
+        outs.extend(
+            combos
+                .iter()
+                .zip(&targets)
+                .map(|(&code, &next)| Out { next, code }),
+        );
+        id
+    };
+
+    // Before the tables are allocated: what they alone take.
+    let bytes = ((states + reg_end - scan_end) << shift) * size_of::<u32>();
+    if bytes > limits.max_table_bytes {
+        return Err(CompiledRejection::TableTooLarge {
+            bytes,
+            limit: limits.max_table_bytes,
+        });
+    }
+    let mut next = vec![u32::from(DEAD) << shift; states << shift];
+    let mut acts = vec![u32::from(DEAD) << shift; (reg_end - scan_end) << shift];
+    let mut certain = vec![NONE; reg_end - scan_end];
+    let mut finals = vec![0u64; states.div_ceil(64)];
+    let mut final_probes: Vec<(u16, u32)> = Vec::new();
+    for (id, &state) in order.iter().enumerate() {
+        let row = row_of[state] as usize;
+        for c in 0..k {
+            let (op, _) = letter(state, c);
+            let targets = raw.targets(row, c);
+            if !is_reg[state] {
+                next[(id << shift) + c] = target(targets[0]);
+            } else {
+                acts[((id - scan_end) << shift) + c] = match op {
+                    0 => target(targets[0]),
+                    op => ACTION | action(op, targets),
+                };
+            }
+        }
+        match letter(state, k) {
+            (0, _) => {
+                if raw.targets(row, k)[0] == u32::from(MATCH) {
+                    set(&mut finals, id as u32);
+                }
+            }
+            (op, _) => final_probes.push((id as u16, action(op, raw.targets(row, k)))),
+        }
+        if let (op @ 1.., _) = letter(state, k + 1) {
+            certain[id - scan_end] = action(op, raw.targets(row, k + 1));
+        }
+    }
+    drop(action);
+    let needles: Vec<Needles> = order[2..scan_end]
+        .iter()
+        .map(|&s| needles_of[s].expect("a scan state"))
+        .collect();
+    #[cfg(test)]
+    let layout = (!limits.merge).then(|| {
+        let a = raw.sets.key - 1;
+        let mut sets = vec![0u64; states * a];
+        for (id, &state) in order.iter().enumerate().skip(2) {
+            let set = raw
+                .sets
+                .get(raw.set_of[row_of[state] as usize - 2] as usize);
+            sets[id * a..(id + 1) * a].copy_from_slice(&set[..a]);
+        }
+        Layout {
+            a,
+            sets,
+            reg_of: raw.reg_of.clone(),
+        }
+    });
+    let counted = Counted {
+        register_words: raw.register_words,
+        acts: acts.into_boxed_slice(),
+        certain: certain.into_boxed_slice(),
+        final_probes: final_probes.into_boxed_slice(),
+        actions: actions.into_boxed_slice(),
+        outs: outs.into_boxed_slice(),
+        shifts: shifts.into_boxed_slice(),
+        code: code.into_boxed_slice(),
+        #[cfg(test)]
+        layout,
+    };
+    let plan = CompiledPlan {
+        classes: raw.classes,
+        stride: k,
+        shift,
+        next: next.into_boxed_slice(),
+        finals: finals.into_boxed_slice(),
+        scan_end: scan_end as u16,
+        reg_end: reg_end as u16,
+        needles: needles.into_boxed_slice(),
+        start: (target(raw.start) >> shift) as u16,
+        raw_states: raw.explored,
+        work: raw.work,
+        counted: (reg_end > scan_end || !counted.final_probes.is_empty())
+            .then(|| Box::new(counted)),
+    };
+    let bytes = plan.table_bytes();
+    if bytes > limits.max_table_bytes {
+        return Err(CompiledRejection::TableTooLarge {
+            bytes,
+            limit: limits.max_table_bytes,
+        });
+    }
+    Ok(plan)
+}
+
+#[cfg(test)]
+impl Layout {
+    /// Whether `node` is live in `state`.
+    pub(crate) fn has(&self, state: usize, node: u32) -> bool {
+        has(&self.sets[state * self.a..(state + 1) * self.a], node)
+    }
+}

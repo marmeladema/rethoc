@@ -86,9 +86,13 @@ everything it admits; the checking commands do with `--sparse-counting`.
 `plans/compiled-control.md`): another experimental variant of the grouped
 NFA, **never selected automatically**.  The stepping of the grouped plan
 is done at compile time, into a minimised table; a stream is one state id
-(no scratch, no cache).  So far it admits plans without counted scopes
-whose construction stays within its limits (16,384 raw states, after
-dropping from each set the nodes another one covers).
+(no scratch, no cache), plus, for a plan with counted scopes, registers
+of a size fixed by the pattern: the rows of the nodes inside the scopes
+(`compiled/counted.rs`; the table then names the increments and register
+moves of a step).  It admits the plans whose construction stays within
+its limits (16,384 raw states, after dropping from each set the nodes
+another one covers; 81 combinations of increment reports a step; 128
+register words).
 `RegexConfig::compiled_control` requests it;
 `MatcherMemory::matcher_compiled()` and `CompiledStream` force it, and
 never fall back.  `match_tests!`, the proptests and the cargo-fuzz targets

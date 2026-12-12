@@ -10,10 +10,14 @@
 //!
 //! # Status
 //!
-//! Milestones C1 to C3 and C1b: plans without counted scopes.  For those the table is the
-//! deterministic automaton of the pattern with the fewest states (its
-//! columns, the byte classes, are those of the plan and are not merged).  The variant is only
-//! ever forced ([`CompiledStream`],
+//! Milestones C1 to C4.  For a plan without counted scopes the table is
+//! the deterministic automaton of the pattern with the fewest states (its
+//! columns, the byte classes, are those of the plan and are not merged),
+//! and a stream is one state id.  For a plan with counted scopes the
+//! stream also holds *registers*, the rows of the nodes inside the scopes,
+//! of a size fixed by the pattern; the table then says which increments
+//! and which moves between registers a step makes (`compiled/counted.rs`).
+//! The variant is only ever forced ([`CompiledStream`],
 //! [`MatcherMemory::matcher_compiled`](crate::MatcherMemory::matcher_compiled));
 //! it takes no part in automatic selection.
 //!
@@ -43,6 +47,13 @@
 //! one that every byte but a few keeps (up to three, a range, or up to
 //! eight), it looks for these bytes instead of stepping: the idle stretches of a pattern
 //! that starts with a literal cost what a prefilter does.
+//!
+//! With counted scopes the states are the sets of active raw rows all the
+//! same, but the rows of the nodes inside a scope are not part of the
+//! state: the `counted` module explores what each step does to them, for
+//! every combination of what its increments can report.
+
+mod counted;
 
 use std::cell::Cell;
 use std::fmt;
@@ -102,8 +113,21 @@ pub(crate) struct CompiledLimits {
     /// States of the final table; ids are `u16` (a table entry is an id
     /// shifted to its row's index, in a `u32`).
     pub(crate) max_states: usize,
-    /// Bytes of the final table.
+    /// Bytes of the final table, the actions of its register states
+    /// included.
     pub(crate) max_table_bytes: usize,
+    /// Combinations of what the increments of one step can report: each
+    /// has a next state and assignments of its own.
+    pub(crate) max_outcomes: usize,
+    /// Words of the registers of a stream, at most
+    /// [`counted::MAX_REGISTER_WORDS`].
+    pub(crate) max_register_words: usize,
+    /// Whether equivalent states are merged (tests compare the unmerged
+    /// states of a plan with counters with the grouped stream).
+    pub(crate) merge: bool,
+    /// Whether a plan without counters goes through the construction for
+    /// plans with them (tests: the table must be the same).
+    pub(crate) general: bool,
 }
 
 impl CompiledLimits {
@@ -114,6 +138,10 @@ impl CompiledLimits {
         max_sim_work: 1 << 24,
         max_states: 65_535,
         max_table_bytes: 4 << 20,
+        max_outcomes: 81,
+        max_register_words: counted::MAX_REGISTER_WORDS,
+        merge: true,
+        general: false,
     };
 }
 
@@ -123,8 +151,13 @@ pub enum CompiledRejection {
     /// The grouped analysis, which the construction starts from, rejected
     /// the graph.
     Grouped(Rejection),
-    /// The plan has counted scopes (not supported yet).
-    Counters,
+    /// A step has more combinations of increment reports than the limit.
+    TooManyOutcomes { limit: usize },
+    /// The registers of a stream would exceed the limit.
+    TooManyRegisters { words: usize, limit: usize },
+    /// An increment takes counts that the same step produces: outside
+    /// what the construction handles.
+    DependentIncrement,
     /// More raw states than the limit.
     TooManyRawStates { limit: usize },
     /// More raw table entries than the limit.
@@ -141,7 +174,16 @@ impl fmt::Display for CompiledRejection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Self::Grouped(r) => write!(f, "{r}"),
-            Self::Counters => write!(f, "counted scopes are not supported yet"),
+            Self::TooManyOutcomes { limit } => write!(
+                f,
+                "a step has more than {limit} combinations of increment results"
+            ),
+            Self::TooManyRegisters { words, limit } => {
+                write!(f, "{words} register words exceed the limit of {limit}")
+            }
+            Self::DependentIncrement => {
+                write!(f, "an increment depends on another one of the same step")
+            }
             Self::TooManyRawStates { limit } => {
                 write!(f, "more than {limit} raw states before minimisation")
             }
@@ -208,6 +250,10 @@ pub(crate) struct CompiledPlan {
     /// a few keeps the stream in them, so the stream looks for those
     /// bytes instead of stepping.
     scan_end: u16,
+    /// The states from `scan_end` to `reg_end` are *register states*:
+    /// some transition of theirs reads or writes the registers, and their
+    /// steps are in `counted`, not in `next`.
+    reg_end: u16,
     /// For each scan state, the bytes that leave it.
     needles: Box<[Needles]>,
     /// State of a fresh stream.
@@ -216,6 +262,9 @@ pub(crate) struct CompiledPlan {
     raw_states: usize,
     /// Work of the exploration ([`CompiledLimits::max_work`]), likewise.
     work: u64,
+    /// The register states' side, for a plan whose control depends on
+    /// counts.
+    counted: Option<Box<counted::Counted>>,
 }
 
 impl CompiledPlan {
@@ -239,9 +288,30 @@ impl CompiledPlan {
         self.raw_states
     }
 
-    /// Bytes of the table: `next`.
+    /// States whose steps read or write registers.
+    pub(crate) fn register_states(&self) -> usize {
+        usize::from(self.reg_end - self.scan_end)
+    }
+
+    /// Words of the registers of a stream.
+    pub(crate) fn register_words(&self) -> usize {
+        self.counted.as_ref().map_or(0, |c| c.register_words())
+    }
+
+    /// Transitions and probes that read or write registers.
+    pub(crate) fn actions(&self) -> usize {
+        self.counted.as_ref().map_or(0, |c| c.actions())
+    }
+
+    /// Bytes of the table: `next`, and the register states' side.
     pub(crate) fn table_bytes(&self) -> usize {
-        self.next.len() * size_of::<u32>()
+        self.next.len() * size_of::<u32>() + self.counted.as_ref().map_or(0, |c| c.heap_bytes())
+    }
+
+    /// What the states stand for, when they were not merged.
+    #[cfg(test)]
+    pub(crate) fn layout(&self) -> Option<&counted::Layout> {
+        self.counted.as_ref().and_then(|c| c.layout.as_ref())
     }
 
     /// Work the exploration did, in the unit of its limit.
@@ -257,9 +327,9 @@ impl CompiledPlan {
             + self.needles.len() * size_of::<Needles>()
     }
 
-    /// Bytes of one stream.
+    /// Bytes of one stream: the struct and its registers.
     pub(crate) fn stream_bytes(&self) -> usize {
-        size_of::<CompiledStream>()
+        size_of::<CompiledStream>() + self.register_words() * size_of::<u64>()
     }
 
     /// Whether `other` is the same table: all but the figures of the
@@ -269,6 +339,12 @@ impl CompiledPlan {
         self.classes == other.classes
             && (self.stride, self.shift, self.start, self.scan_end)
                 == (other.stride, other.shift, other.start, other.scan_end)
+            && self.reg_end == other.reg_end
+            && match (&self.counted, &other.counted) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.same(b),
+                _ => false,
+            }
             && self.next == other.next
             && self.finals == other.finals
             && self.needles.len() == other.needles.len()
@@ -277,6 +353,47 @@ impl CompiledPlan {
                 .iter()
                 .zip(&other.needles)
                 .all(|(a, b)| a.to_string() == b.to_string())
+    }
+
+    /// Step from the register state `at` (shifted, as the table holds
+    /// states) through `input` from `*i`, until the input ends or a state
+    /// of another kind is entered.
+    #[inline(never)]
+    fn register_steps(
+        &self,
+        mut at: u32,
+        registers: &mut [u64],
+        input: &[u8],
+        i: &mut usize,
+    ) -> u32 {
+        let counted = self
+            .counted
+            .as_deref()
+            .expect("register states have a side");
+        let scan_end = u32::from(self.scan_end) << self.shift;
+        let special_end = u32::from(self.reg_end) << self.shift;
+        while *i < input.len() {
+            let class = self.classes[input[*i] as usize] as usize;
+            let entry = counted.entry((at - scan_end) as usize, class);
+            at = counted.step(entry, registers);
+            *i += 1;
+            if at < scan_end || at >= special_end {
+                break;
+            }
+        }
+        at
+    }
+
+    /// Whether the register state `at` (shifted) has matched whatever
+    /// follows, by its registers.
+    #[inline(never)]
+    fn certain(&self, at: u32, registers: &mut [u64]) -> bool {
+        let counted = self
+            .counted
+            .as_deref()
+            .expect("register states have a side");
+        let index = (at >> self.shift) as usize - usize::from(self.scan_end);
+        counted.certain(index, registers)
     }
 
     #[inline]
@@ -291,6 +408,9 @@ impl fmt::Debug for CompiledPlan {
             .field("states", &self.states())
             .field("byte_classes", &self.stride)
             .field("scan_states", &self.scan_states())
+            .field("register_states", &self.register_states())
+            .field("register_words", &self.register_words())
+            .field("actions", &self.actions())
             .field("start", &self.start)
             .field("raw_states", &self.raw_states)
             .field("work", &self.work)
@@ -325,24 +445,45 @@ impl fmt::Display for CompiledPlan {
                 DEAD => " dead",
                 _ => "",
             };
-            let flag = if self.is_final(s as u16) {
-                " final"
-            } else {
-                ""
+            let probe = self.counted.as_ref().and_then(|c| c.show_final(s as u16));
+            let flag = match probe {
+                Some(probe) => format!(" {probe}"),
+                None if self.is_final(s as u16) => " final".to_string(),
+                None => String::new(),
             };
             let row = s << self.shift;
-            write!(
-                f,
-                "    {s}{name}{flag}: {:?}",
-                self.next[row..row + self.stride]
-                    .iter()
-                    .map(|t| t >> self.shift)
-                    .collect::<Vec<u32>>()
-            )?;
+            let reg = (usize::from(self.scan_end)..usize::from(self.reg_end)).contains(&s);
+            match &self.counted {
+                Some(counted) if reg => write!(
+                    f,
+                    "    {s}{name}{flag} registers: {}",
+                    counted.show_row(s - usize::from(self.scan_end), self.shift, self.stride)
+                )?,
+                _ => write!(
+                    f,
+                    "    {s}{name}{flag}: {:?}",
+                    self.next[row..row + self.stride]
+                        .iter()
+                        .map(|t| t >> self.shift)
+                        .collect::<Vec<u32>>()
+                )?,
+            }
             if let Some(needles) = s.checked_sub(2).and_then(|i| self.needles.get(i)) {
                 write!(f, " scan for {needles}")?;
             }
             writeln!(f)?;
+        }
+        if let Some(counted) = &self.counted {
+            writeln!(
+                f,
+                "  registers: {} words a stream, {} register states, {} actions",
+                counted.register_words(),
+                self.register_states(),
+                counted.actions()
+            )?;
+            for line in counted.show_actions(self.shift) {
+                writeln!(f, "    {line}")?;
+            }
         }
         Ok(())
     }
@@ -1261,8 +1402,19 @@ impl RawRows {
     }
 }
 
-/// Explore the raw states of `plan` (steps 1 to 3 of the module
-/// documentation).
+/// Whether `plan` has a counted scope.
+fn has_counters(plan: &GroupedNfaPlan) -> bool {
+    plan.nodes.iter().any(|n| {
+        n.scope != Scope::Outside
+            || matches!(
+                n.op,
+                Op::CounterInstance { .. } | Op::CounterIncrement { .. }
+            )
+    })
+}
+
+/// Explore the raw states of `plan`, which has no counter (steps 1 to 3
+/// of the module documentation).
 pub(crate) fn explore(
     states: &[State],
     classes: &[ByteClassBits],
@@ -1270,16 +1422,10 @@ pub(crate) fn explore(
     plan: &GroupedNfaPlan,
     limits: &CompiledLimits,
 ) -> Result<Raw, CompiledRejection> {
-    let counted = plan.nodes.iter().any(|n| {
-        n.scope != Scope::Outside
-            || matches!(
-                n.op,
-                Op::CounterInstance { .. } | Op::CounterIncrement { .. }
-            )
-    });
-    if counted {
-        return Err(CompiledRejection::Counters);
-    }
+    assert!(
+        !has_counters(plan),
+        "plans with counters have a construction of their own"
+    );
     let ex = Explorer::new(states, classes, byte_tables, plan);
     let (a, k) = (ex.a, ex.reps.len());
     let sim = Sim::new(&ex, limits.max_sim_work);
@@ -1371,7 +1517,19 @@ pub(crate) fn explore(
 /// other states and is stable under every class: Hopcroft's algorithm.
 /// Returns the block of every state and the number of blocks.
 pub(crate) fn minimise(next: &[u32], stride: usize, finals: &[bool]) -> (Vec<u32>, usize) {
-    let n = finals.len();
+    let initial: Vec<u32> = finals.iter().map(|&f| u32::from(!f)).collect();
+    minimise_from(next, stride, &initial, 2)
+}
+
+/// [`minimise`] from any first partition: `initial[state]`, below `kinds`,
+/// is what tells states apart before any step.
+pub(crate) fn minimise_from(
+    next: &[u32],
+    stride: usize,
+    initial: &[u32],
+    kinds: usize,
+) -> (Vec<u32>, usize) {
+    let n = initial.len();
     debug_assert_eq!(next.len(), n * stride);
     // Predecessors of each state on each class, `[state * stride + class]`.
     let mut pred_off = vec![0u32; n * stride + 1];
@@ -1391,22 +1549,40 @@ pub(crate) fn minimise(next: &[u32], stride: usize, finals: &[bool]) -> (Vec<u32
     drop(fill);
 
     // The partition: the states of block `b` are `elems[first[b]..end[b]]`,
-    // those marked in the current round first.
-    let mut elems: Vec<u32> = (0..n as u32).filter(|&s| finals[s as usize]).collect();
-    let n_final = elems.len();
-    elems.extend((0..n as u32).filter(|&s| !finals[s as usize]));
-    let mut loc = vec![0u32; n];
-    for (i, &s) in elems.iter().enumerate() {
-        loc[s as usize] = i as u32;
+    // those marked in the current round first.  At first a block per kind
+    // that some state has.
+    let mut sizes = vec![0u32; kinds];
+    for &kind in initial {
+        sizes[kind as usize] += 1;
     }
-    let mut block: Vec<u32> = finals.iter().map(|&f| u32::from(!f)).collect();
-    let (mut first, mut end) = (vec![0u32, n_final as u32], vec![n_final as u32, n as u32]);
-    if n_final == 0 || n_final == n {
+    let mut block_of_kind = vec![0u32; kinds];
+    let (mut first, mut end): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
+    let mut at = 0;
+    for (kind, &size) in sizes.iter().enumerate() {
+        if size != 0 {
+            block_of_kind[kind] = first.len() as u32;
+            first.push(at);
+            end.push(at);
+            at += size;
+        }
+    }
+    let mut block: Vec<u32> = initial
+        .iter()
+        .map(|&kind| block_of_kind[kind as usize])
+        .collect();
+    let mut elems = vec![0u32; n];
+    let mut loc = vec![0u32; n];
+    for (s, &b) in block.iter().enumerate() {
+        loc[s] = end[b as usize];
+        elems[end[b as usize] as usize] = s as u32;
+        end[b as usize] += 1;
+    }
+    if first.len() <= 1 {
         // One block: nothing tells any two states apart.
         return (vec![0; n], usize::from(n > 0));
     }
-    let mut marked = vec![0u32; 2];
-    let mut waiting: Vec<u32> = vec![0, 1];
+    let mut marked = vec![0u32; first.len()];
+    let mut waiting: Vec<u32> = (0..first.len() as u32).collect();
     let mut incoming: Vec<u32> = Vec::new();
     let mut touched: Vec<u32> = Vec::new();
 
@@ -1476,9 +1652,28 @@ pub(crate) fn build(
     limits: &CompiledLimits,
 ) -> Result<Box<CompiledPlan>, CompiledRejection> {
     let plan = plan.map_err(CompiledRejection::Grouped)?;
+    if limits.general || has_counters(plan) {
+        let ex = Explorer::new(states, classes, byte_tables, plan);
+        return counted::build(&ex, limits).map(Box::new);
+    }
     let raw = explore(states, classes, byte_tables, plan, limits)?;
     let (block, blocks) = minimise(&raw.next, raw.stride, &raw.finals);
     table(&raw, &block, blocks, limits).map(Box::new)
+}
+
+/// The counted construction of `plan`, with the work it did: also when it
+/// is rejected.
+#[cfg(test)]
+pub(crate) fn build_counting_work(
+    states: &[State],
+    classes: &[ByteClassBits],
+    byte_tables: &[ByteMap],
+    plan: &GroupedNfaPlan,
+    limits: &CompiledLimits,
+) -> (Result<CompiledPlan, CompiledRejection>, u64) {
+    let ex = Explorer::new(states, classes, byte_tables, plan);
+    let result = counted::build(&ex, limits);
+    (result, ex.work.get())
 }
 
 /// The final table of the raw automaton under the partition `block`.
@@ -1584,10 +1779,12 @@ fn table(
         next: next.into_boxed_slice(),
         finals: finals.into_boxed_slice(),
         scan_end,
+        reg_end: scan_end,
         needles: needles.into_boxed_slice(),
         start: id_of[start as usize],
         raw_states: raw.explored,
         work: raw.work,
+        counted: None,
     })
 }
 
@@ -1633,7 +1830,8 @@ impl Regex {
     }
 }
 
-/// One stream on the compiled control variant: a state id, and nothing
+/// One stream on the compiled control variant: a state id, with a block
+/// of a size fixed by the pattern when it counts repetitions, and nothing
 /// that grows or needs a worker's scratch.
 ///
 /// Lifecycle: [`new`](Self::new), any number of [`chunk`](Self::chunk)
@@ -1645,6 +1843,9 @@ pub struct CompiledStream {
     regex_id: u64,
     state: u16,
     finished: bool,
+    /// The rows of the raw nodes inside counted scopes: as many words as
+    /// the plan says, none for a pattern whose control needs no count.
+    registers: Box<[u64]>,
 }
 
 impl CompiledStream {
@@ -1657,6 +1858,7 @@ impl CompiledStream {
             regex_id: regex.id,
             state: plan.start,
             finished: false,
+            registers: vec![0; plan.register_words()].into_boxed_slice(),
         })
     }
 
@@ -1664,16 +1866,35 @@ impl CompiledStream {
     pub fn reset(&mut self, regex: &Regex) {
         self.state = self.plan(regex).start;
         self.finished = false;
+        self.registers.fill(0);
     }
 
     /// Feed the next bytes of the input.
     pub fn chunk(&mut self, regex: &Regex, input: &[u8]) {
         let plan = self.plan(regex);
+        self.chunk_on(plan, input);
+    }
+
+    /// A fresh stream on `plan`, whatever regex it is of (tests).
+    #[cfg(test)]
+    pub(crate) fn on(plan: &CompiledPlan) -> Self {
+        Self {
+            regex_id: 0,
+            state: plan.start,
+            finished: false,
+            registers: vec![0; plan.register_words()].into_boxed_slice(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn chunk_on(&mut self, plan: &CompiledPlan, input: &[u8]) {
         assert!(!self.finished, "chunk on a finished stream: reset it first");
         let (next, classes, shift) = (&*plan.next, &plan.classes, plan.shift);
         // States as the table holds them: shifted to their row's index.
         let dead_end = (u32::from(DEAD) + 1) << shift;
         let scan_end = u32::from(plan.scan_end) << shift;
+        // Below this a state needs more than a table step.
+        let special_end = u32::from(plan.reg_end) << shift;
         let mut at = u32::from(self.state) << shift;
         let n = input.len();
         let mut i = 0;
@@ -1683,9 +1904,13 @@ impl CompiledStream {
         let mut scanned = u32::MAX;
         let mut needles = &Needles::Bytes([1, 0, 0, 0]);
         while i < n {
-            if at < scan_end {
+            if at < special_end {
                 if at < dead_end {
                     break;
+                }
+                if at >= scan_end {
+                    at = plan.register_steps(at, &mut self.registers, input, &mut i);
+                    continue;
                 }
                 if n - i >= SCAN_MIN && near < SCAN_NEAR {
                     // A scan state: nothing changes before one of its
@@ -1707,7 +1932,7 @@ impl CompiledStream {
                     while i < end {
                         at = next[at as usize + classes[input[i] as usize] as usize];
                         i += 1;
-                        if at < dead_end {
+                        if at < special_end && (at < dead_end || at >= scan_end) {
                             break;
                         }
                     }
@@ -1718,10 +1943,15 @@ impl CompiledStream {
             while i < n {
                 at = next[at as usize + classes[input[i] as usize] as usize];
                 i += 1;
-                if at < scan_end {
+                if at < special_end {
                     break;
                 }
             }
+        }
+        if at >= scan_end && at < special_end && plan.certain(at, &mut self.registers) {
+            // Matched whatever follows: known between chunks as the
+            // grouped stream knows it.
+            at = u32::from(MATCH) << shift;
         }
         self.state = (at >> shift) as u16;
     }
@@ -1729,12 +1959,21 @@ impl CompiledStream {
     /// Signal end of input and return the final result.
     pub fn finish(&mut self, regex: &Regex) -> bool {
         let plan = self.plan(regex);
+        self.finish_on(plan)
+    }
+
+    pub(crate) fn finish_on(&mut self, plan: &CompiledPlan) -> bool {
         assert!(
             !self.finished,
             "finish on a finished stream: reset it first"
         );
         self.finished = true;
-        if plan.is_final(self.state) {
+        if plan.is_final(self.state)
+            || plan
+                .counted
+                .as_ref()
+                .is_some_and(|c| c.is_final(self.state, &mut self.registers))
+        {
             self.state = MATCH;
         }
         self.state == MATCH
@@ -1750,7 +1989,13 @@ impl CompiledStream {
 
     /// Bytes owned by this stream.
     pub fn memory_bytes(&self) -> usize {
-        size_of::<Self>()
+        size_of::<Self>() + self.registers.len() * size_of::<u64>()
+    }
+
+    /// The state and the registers (tests).
+    #[cfg(test)]
+    pub(crate) fn parts(&self) -> (u16, &[u64]) {
+        (self.state, &self.registers)
     }
 
     /// The plan, checking that `regex` is the one this stream was made for.
@@ -1772,6 +2017,9 @@ impl fmt::Display for CompiledStream {
             MATCH => write!(f, " (match)")?,
             DEAD => write!(f, " (dead)")?,
             _ => {}
+        }
+        if !self.registers.is_empty() {
+            write!(f, " registers={:x?}", self.registers)?;
         }
         if self.finished {
             write!(f, " finished")?;

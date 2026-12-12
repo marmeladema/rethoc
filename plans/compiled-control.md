@@ -1,6 +1,6 @@
 # Compiled control for the grouped NFA
 
-Status: plan, nothing implemented. Written 2026-12-12 against `5567cf6`,
+Status: C1 to C4 implemented (section 10), C5 and C6 open. Written 2026-12-12 against `5567cf6`,
 revised the same day after reading the literature (section 14) and after
 checking the soundness claims (section 15). An
 experiment plan, not an automatic-selection change. It follows
@@ -227,6 +227,19 @@ rejects the variant and nothing else.
    limit. This follows the counting-set construction, which builds guards
    only from the transitions actually taken and drops unsatisfiable ones.
 
+   As built (C4, `compiled/counted.rs`): the step is run on symbols. A
+   register's next value is a union of *terms*: a register of the state
+   before, a seed, or what an increment lets continue. An increment takes
+   the union of the registers that reach it and reports whether a count
+   continues and whether one breaks; the allowed reports follow from its
+   bounds alone (one to three), and the combinations of a step are
+   enumerated as a mixed-radix number. Combinations that lead to the same
+   set with the same assignments are one entry. The construction requires
+   that no increment of a step takes a seed or another increment's result
+   (the increments of a step are then independent, and run in any order);
+   a plan that breaks this is rejected (`DependentIncrement`). None of
+   the 86 counted CRS plans does.
+
 4. **Dead states.** One backward pass from `MATCH` and from the *final*
    states marks every state from which no match can follow; they become
    the single state `DEAD`. For an unanchored pattern none exist, since the
@@ -273,6 +286,13 @@ rejects the variant and nothing else.
    are identical and their outcome combinations lead to the same blocks.
    That merge is safe and is not a minimal form.
 
+   As built (C4): the same Hopcroft pass as without registers, over
+   padded letters: the byte classes, then two *probes*, which ask with
+   the registers at hand whether the state is final and whether its match
+   is certain. The initial partition is by operation list per letter.
+   Before it, the states from which `MATCH` cannot be reached under any
+   combination become `DEAD`.
+
 7. **Table.** Counter-free: `next[state][byte class]`, a `u16`. With
    registers: the entry names an action (operation list, and next state
    indexed by the outcome bits). States are numbered so that a comparison
@@ -290,12 +310,12 @@ Deterministic limits, not time:
 |---|---|---|
 | Raw control states explored | 16,384 | CRS curve below; Hyperscan's DFA threshold is the same value |
 | Raw table entries (raw states × byte classes) | 2^21 | Bounds the construction's transient memory, about 16 bytes an entry at the peak of minimisation (raw table, its inverse and offsets), beside the explored sets; never the binding limit on CRS |
-| Exploration work (nodes closed, consumers fired, words scanned) | 2^25 | Bounds build time; 12 times the largest admitted CRS build |
+| Exploration work (nodes closed, consumers fired, words scanned; with counted scopes also 48 a combination, plus its set and code) | 2^25 | Bounds build time: 0.2 to 0.4 s when reached. Counter-free, 12 times the largest admitted CRS build; with counters it is the binding limit for 3 to 6 CRS patterns |
 | Final control states | 65,535 (`u16` id) | |
 | Table bytes | 4 MiB | states × classes × entry size, plus actions |
-| Outcome combinations per transition | 81 (four live increments) | To be confirmed in C4; rule 932300 has 17 counters |
+| Outcome combinations per transition | 81 (four live increments) | Reached by two CRS patterns, passed by none; at most five increments in a step |
 | Work of the simulation relation | 2^24 | Above it the relation is given up (no pruning, and nothing taken from the exploration work); within it, it counts in the exploration work. No CRS pattern needs 2^19; `foo.{0,1000}bar` unrolled needs 16.1 M, nearly all of it |
-| Register words per stream | 128 (1 KiB) | Also the size of the step's temporary; CRS needs at most 88 |
+| Register words per stream | 128 (1 KiB) | Also the size of the step's temporary; CRS needs at most 69 |
 
 Admission on CRS by raw cap, default unrolling (303 patterns):
 
@@ -359,6 +379,15 @@ finish  final[id], or final[id][outcome bits] with live increment rows
 
 The previous byte is in the control state, so the stream stores no `prev`,
 `at_start` or `matched`.
+
+As built (C4): the stream is 32 bytes (the id and a boxed slice of
+register words, empty without counters) plus 8 bytes a register word.
+States with registers have the highest ids; the loop of the counter-free
+states is unchanged and leaves to a separate one when it meets such an
+id. Whether a match is certain depends on the registers in those states:
+it is asked at the end of each chunk, not at each byte, so `ismatch()`
+is exact between chunks and the stream may read a little further than
+the first certain byte within one. `finish` asks the final probe.
 
 ### Register representations
 
@@ -427,7 +456,7 @@ Names describe new work, not existing APIs:
 | C1b | Step 5 (subsumption) (done after C3: `Sim` in `compiled.rs`, results below section 12's criteria) | Pruned and unpruned builds give the same minimal table on every test pattern both can build |
 | C2 | Tooling: CLI flag, checkers, proptests, fuzz targets, `info`/`dump` (done: `--compiled-control`, backend `compiled`, a CI fuzz step) | Sweeps and a `fuzz --batch` range clean with the backend listed |
 | C3 | Timing of C1 against Tier 1 (cold and warm) and the grouped NFA; `Scan` if it pays (done: `benches/compiled_control.rs`, results below section 12's criteria) | Decision criteria of section 12 |
-| C4 | Counted scopes: bitset registers, actions, outcomes (step 3), safe merge | Agrees with the NFA and with the exact rows at every byte |
+| C4 | Counted scopes: bitset registers, actions, outcomes (step 3), safe merge (done: `compiled/counted.rs`, results below section 12's criteria) | Agrees with the NFA and with the exact rows at every byte |
 | C5 | One-integer registers, `Run`, circular rows, each where measured to pay | Each agrees with the C4 registers; timing against Tier 2 and grouped |
 | C6 | Report: coverage, compile cost, table and stream memory, throughput; adoption decision | Any selection change is a separate patch |
 
@@ -662,8 +691,77 @@ with the same unrolling): over text 3,144 against 3,659 for warm Tier 1
 (the gap is seldom entered; as `aws_key_text`); entered every 150 bytes
 and never left, 599 against 321.
 
+### C4 results
+
+Counted scopes as in section 6 (steps 3, 6, 7 "as built") and section 8.
+Registers are the grouped stream's rows, one bit a count: C5 looks at
+cheaper forms.
+
+Checks: against the NFA and the `regex` crate on every `match_tests!`
+entry admitted, at every chunk split; live set and registers equal to
+the grouped stream's rows after every byte, on unmerged and unpruned
+builds (`counted_states_are_the_grouped_rows`); the counted construction
+against the counter-free one on plans without counters
+(`the_general_construction_agrees_without_counters`); random counted
+patterns; `fuzz --batch` seeds 0 to 9,000 with `--compiled-control`.
+
+CRS, raw cap 16,384 (`crs_report`):
+
+| | Before C4 | C4 |
+|---|---|---|
+| Default unrolling (285 compile): admitted | 260 | 275 (7 raw states, 3 work) |
+| Repetitions kept as counters (285 compile): admitted | 234 | 274 (2 shared analysis, 3 raw states, 6 work) |
+| Build, default unrolling: admitted / rejected | 0.41 / 0.57 s | 0.74 / 1.06 s |
+| Slowest build | | 0.19 s (a rejected one, at the work limit) |
+| Largest table | | 2.0 MiB (5,051 states, 2,516 with registers, 2,597 actions, one register word) |
+
+No pattern is rejected for dependent increments, outcome combinations
+or register words. The work of a counted build was first counted as the
+counter-free one is, and builds that reached the limit took up to
+0.43 s; a combination is now charged for its allocations and lookups.
+
+Patterns of the C1b table at the default unrolling (counters kept):
+
+| Pattern | States (with registers) | Actions | Plan bytes | Stream bytes |
+|---|---|---|---|---|
+| `foo.{0,100}bar` | 14 (7) | 13 | 1,794 | 48 |
+| `foo.{10,100}bar` | 14 (7) | 12 | 1,926 | 48 |
+| `foo.{0,1000}bar` | 14 (7) | 13 | 1,794 | 160 |
+| `foo.{0,100}bar.{0,100}baz` | 38 (27) | 50 | 5,710 | 64 |
+| `\bfoo\b.{0,100}\bbar\b` | 18 (9) | 10 | 1,868 | 48 |
+| `(?:foo\|bar).{0,200}(?:baz\|qux)` | 20 (9) | 17 | 3,118 | 64 |
+| `a.{0,1000}c` | 6 (3) | 9 | 1,106 | 160 |
+| `(ab\|c){5,300}x` | 5 (3) | 6 | 1,232 | 112 |
+
+The two shapes C1b left out are admitted: gaps in sequence and a gap
+with a minimum. The control no longer grows with the bound; the stream
+does, by a bit a count.
+
+Counter-free throughput after C4 (the stream grew from 16 to 32 bytes
+and the loop has one more exit): the synthetic fixtures are where C3
+left them (462 MiB/s); the three text fixtures read 2 to 5 % lower
+(3,072, 651 and 3,056 MiB/s against 3,175, 684 and 3,131), not yet
+told apart from run-to-run noise. Throughput of the register states is
+not measured here: that is C5, against Tier 2 and the grouped NFA.
+
+Review (a second reading, with its own patterns and mutations of the
+construction): no wrong answer on 104 hand-written and 3,200 random
+counter-rich patterns, each under six compilations and six sets of
+limits, nor on 122,000 further fuzz seeds. Fixed after it: the work
+limit was looked at once a row, and a row of many classes and four
+increments could cost twelve times the limit (3 s before the
+rejection; now 0.4 s, the limit being looked at for every combination);
+the table was allocated before its size was checked; the dump did not
+show final probes. Of 43 wrong constructions the tests let nine pass;
+they now catch them (merge and the two probes, registers of several
+words, a byte table in a counted body, dead states that count, the
+limits at their exact values).
+
+Known cost: a state with registers steps through a slower loop, with no
+scan; the certain probe runs once a chunk.
+
 Not decided here: the unroll limit the variant should compile with. At
-the default (32) these gaps stay counted and are rejected until C4; the
+the default (32) these gaps stay counted and are admitted with registers since C4; the
 comparison of an unrolled gap with its register form belongs to C5.
 
 ## 13. Open questions
