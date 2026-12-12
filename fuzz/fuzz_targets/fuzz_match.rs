@@ -94,6 +94,7 @@ fuzz_target!(|data: &[u8]| {
     let mut builder = RegexBuilder::default();
     builder.config_mut().grouped_nfa = GroupedNfaMode::Always;
     builder.config_mut().sparse_counting = true;
+    builder.config_mut().compiled_control = true;
     let re = match builder.build(&hir) {
         Ok(r) => r,
         Err(_) => return,
@@ -203,6 +204,18 @@ fuzz_target!(|data: &[u8]| {
                 expected
             );
         }
+        // Its compiled control variant, when it admits the pattern.
+        if let Some(compiled) = re.compiled_is_match(input) {
+            assert_eq!(
+                compiled,
+                expected,
+                "compiled control mismatch for `{}` on input len={}: compiled={}, expected={}",
+                pattern,
+                input.len(),
+                compiled,
+                expected
+            );
+        }
     }
 
     // Second pass: recompile without unrolling.
@@ -272,6 +285,18 @@ fuzz_target!(|data: &[u8]| {
                 pattern,
                 input.len(),
                 sparse,
+                expected
+            );
+        }
+        // Its compiled control variant, when it admits the pattern.
+        if let Some(compiled) = re_no_unroll.compiled_is_match(input) {
+            assert_eq!(
+                compiled,
+                expected,
+                "compiled control mismatch for `{}` on input len={}: compiled={}, expected={}",
+                pattern,
+                input.len(),
+                compiled,
                 expected
             );
         }

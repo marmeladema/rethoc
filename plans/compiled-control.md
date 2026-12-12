@@ -412,8 +412,8 @@ Names describe new work, not existing APIs:
 |---|---|---|
 | C0 | Probe and CRS numbers (done, section 3) | Limits and staging chosen |
 | C1 | Counter-free plans: steps 1, 2, 4, 6, 7; stream; assertions; end flags; forced only (done: `grouped_nfa/compiled.rs`, section 7) | Agrees with the NFA on everything admitted, whole and byte by byte; CRS report of admission, sizes and build time against each limit |
-| C1b | Step 5 (subsumption); worth it mainly for a cap above 16,384 or for build time (section 15, claim 3) | Pruned and unpruned builds give the same minimal table on every test pattern both can build |
-| C2 | Tooling: CLI flag, checkers, proptests, fuzz targets, `info`/`dump` | Sweeps and a `fuzz --batch` range clean with the backend listed |
+| C1b | Step 5 (subsumption); worth it mainly for a cap above 16,384 or for build time (section 15, claim 3). Deferred: after C3, before C4 (below) | Pruned and unpruned builds give the same minimal table on every test pattern both can build |
+| C2 | Tooling: CLI flag, checkers, proptests, fuzz targets, `info`/`dump` (done: `--compiled-control`, backend `compiled`, a CI fuzz step) | Sweeps and a `fuzz --batch` range clean with the backend listed |
 | C3 | Timing of C1 against Tier 1 (cold and warm) and the grouped NFA; `Scan` if it pays | Decision criteria of section 12 |
 | C4 | Counted scopes: bitset registers, actions, outcomes (step 3), safe merge | Agrees with the NFA and with the exact rows at every byte |
 | C5 | One-integer registers, `Run`, circular rows, each where measured to pay | Each agrees with the C4 registers; timing against Tier 2 and grouped |
@@ -421,6 +421,33 @@ Names describe new work, not existing APIs:
 
 C1 to C3 stand on their own: a counter-free result is useful even if the
 counted part is dropped.
+
+**Order.** C1b is deferred: C2 and C3 come first, and C1b is done before
+C4. Why it can wait, and why not past C4:
+
+- It changes which raw sets exist, never the final table. In the code it
+  is one filter on a candidate set before `RawRows::row` interns it, with
+  the relation computed once per pattern; minimisation, the table, the
+  stream and the wiring do not see it.
+- The relation and the pruning are written and checked in the model
+  (`Sim`, `prune` in `compiled_control_tests.rs`). C1b ports them onto
+  `Explorer` and replaces the model's check by "the pruned and the
+  unpruned build give the same table". The model's pruning is written for
+  checking; the port stores the relation as a bitmap per node, so that
+  pruning a set is a few word operations per live node.
+- Measured need at the default cap is small. Of the 8 CRS patterns C1
+  rejects for raw states, the probe (section 7) bounds what pruning could
+  recover at about 2; raising the cap to 65,536 admits none of them.
+  Build time is 0.76 s for the corpus. Neither figure has been measured
+  with pruning on the real construction.
+- The work limit (2^25) was sized on unpruned builds. Pruning adds work
+  per set and removes sets: C1b re-runs `crs_report` and confirms or
+  moves it.
+- With counted scopes a raw state carries registers, and the operations
+  of a transition name nodes. Eligibility (outside every scope, no
+  increment or assertion in the closure) keeps pruned nodes away from
+  them, but the filter then lives beside that bookkeeping. Before C4 it
+  lives beside a bitmap only, hence the order.
 
 ## 11. Verification requirements
 

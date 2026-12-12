@@ -42,6 +42,10 @@ pub(crate) struct FuzzArgs {
     /// of the grouped NFA; patterns it does not admit are rejected
     #[bpaf(long)]
     pub(crate) sparse_counting: bool,
+    /// Check only the NFA and the experimental compiled control variant
+    /// of the grouped NFA; patterns it does not admit are rejected
+    #[bpaf(long)]
+    pub(crate) compiled_control: bool,
     /// Use one MatcherMemory for every pattern of the run
     #[bpaf(long)]
     pub(crate) shared_memory: bool,
@@ -76,6 +80,17 @@ pub(crate) struct FuzzArgs {
     /// Number of seeds
     #[bpaf(positional("COUNT"))]
     pub(crate) count: u64,
+}
+
+impl FuzzArgs {
+    /// The flags that select a backend that is not a tier.
+    pub(crate) fn variant(&self) -> super::Variant {
+        super::Variant::new(
+            self.grouped_nfa,
+            self.sparse_counting,
+            self.compiled_control,
+        )
+    }
 }
 
 /// Run `rethoc fuzz`; returns the exit code.
@@ -180,6 +195,8 @@ fn run_in_process(args: &FuzzArgs) -> i32 {
     let (mut grouped_checks, mut grouped_rejected) = (0u64, 0u64);
     // The same for its sparse counting variant.
     let (mut sparse_checks, mut sparse_rejected) = (0u64, 0u64);
+    // And for its compiled control variant.
+    let (mut compiled_checks, mut compiled_rejected) = (0u64, 0u64);
     for seed in args.first..end {
         if skip.contains(&seed) {
             continue;
@@ -217,7 +234,7 @@ fn run_in_process(args: &FuzzArgs) -> i32 {
             match Subject::compile(
                 &pattern,
                 config,
-                super::TierChoice::new(args.tier, None, args.grouped_nfa, args.sparse_counting),
+                super::TierChoice::new(args.tier, None, args.variant()),
                 memory,
             ) {
                 Ok(subject) => {
@@ -231,10 +248,12 @@ fn run_in_process(args: &FuzzArgs) -> i32 {
                     }
                     grouped_rejected += u64::from(subject.grouped_rejection.is_some());
                     sparse_rejected += u64::from(subject.sparse_rejection.is_some());
+                    compiled_rejected += u64::from(subject.compiled_rejection.is_some());
                     subjects.push((subject, own));
                 }
                 Err(super::Rejection::NotAdmitted(_)) => grouped_rejected += 1,
                 Err(super::Rejection::SparseNotAdmitted(_)) => sparse_rejected += 1,
+                Err(super::Rejection::CompiledNotAdmitted(_)) => compiled_rejected += 1,
                 Err(_) => {}
             }
         }
@@ -253,6 +272,7 @@ fn run_in_process(args: &FuzzArgs) -> i32 {
                         Backend::Tier(t) => per_tier[t as usize] += 2,
                         Backend::Grouped => grouped_checks += 2,
                         Backend::Sparse => sparse_checks += 2,
+                        Backend::Compiled => compiled_checks += 2,
                     }
                 }
                 if failures.is_empty() {
@@ -289,7 +309,7 @@ fn run_in_process(args: &FuzzArgs) -> i32 {
         }
     }
     println!(
-        "seeds {}..{end}{} cases={cases} reference-rejected={skipped} compiled={compiled} checks={checks} per-tier={per_tier:?} grouped={grouped_checks} grouped-rejected={grouped_rejected} sparse={sparse_checks} sparse-rejected={sparse_rejected} mismatches={mismatches}",
+        "seeds {}..{end}{} cases={cases} reference-rejected={skipped} compiled={compiled} checks={checks} per-tier={per_tier:?} grouped={grouped_checks} grouped-rejected={grouped_rejected} sparse={sparse_checks} sparse-rejected={sparse_rejected} compiled-control={compiled_checks} compiled-control-rejected={compiled_rejected} mismatches={mismatches}",
         args.first,
         regime_note()
     );
@@ -386,11 +406,8 @@ fn supervise(args: &FuzzArgs) -> i32 {
     if let Some(t) = args.tier {
         common.extend(["--tier".into(), t.to_string()]);
     }
-    if args.grouped_nfa {
-        common.push("--grouped-nfa".into());
-    }
-    if args.sparse_counting {
-        common.push("--sparse-counting".into());
+    if let Some(flag) = args.variant().flag() {
+        common.push(flag.into());
     }
     if args.shared_memory {
         common.push("--shared-memory".into());
