@@ -52,6 +52,23 @@ fn build_with(
     )
 }
 
+/// The counted construction of `re` under `limits`, and the work it did.
+fn build_counting_work(
+    re: &Regex,
+    limits: &CompiledLimits,
+) -> (
+    Result<super::compiled::CompiledPlan, CompiledRejection>,
+    u64,
+) {
+    super::compiled::build_counting_work(
+        &re.states,
+        &re.classes,
+        &re.byte_tables,
+        re.grouped_plan().expect("admitted"),
+        limits,
+    )
+}
+
 /// The limits without subsumption.
 fn unpruned() -> CompiledLimits {
     CompiledLimits {
@@ -69,6 +86,11 @@ fn check_pruning(re: &Regex, label: &str) {
         // Admitted thanks to the pruning only.
         return;
     };
+    if pruned.actions() != 0 || plain.actions() != 0 {
+        // States with registers are merged, not minimised: the tables
+        // need not be the same, only the answers (checked elsewhere).
+        return;
+    }
     assert!(
         pruned.same_table(&plain),
         "{label}: subsumption changed the table\n{pruned}\n{plain}"
@@ -706,8 +728,8 @@ fn a_long_unrolled_run_minimises_to_a_small_table() {
     // overlapping prefixes, and `DEAD`.
     assert_eq!(plan.states(), 24, "{plan:?}");
     assert!(plan.work() < 1 << 20, "{plan:?}");
-    assert_eq!(size_of::<CompiledStream>(), 16);
-    assert_eq!(plan.stream_bytes(), 16);
+    assert_eq!(size_of::<CompiledStream>(), 32);
+    assert_eq!(plan.stream_bytes(), 32);
     let oracle = oracle(pattern);
     for input in [
         &b"AKIAABCDEFGHIJKLMNOP"[..],
@@ -742,25 +764,409 @@ fn dead_and_match_stop_the_stream() {
     assert!(CompiledStream::new(&re).unwrap().ismatch());
 }
 
+/// Patterns with counted scopes, and an alphabet that reaches their
+/// branches.
+const COUNTED: &[(&str, &[u8])] = &[
+    ("a{3}b", b"ab"),
+    ("a{0,2}b", b"ab"),
+    ("^a{2,}$", b"ab"),
+    ("x[xa]{3}y", b"xay"),
+    ("x[xa]{3}$", b"xa"),
+    ("(?:xa|xb)[xab]{4}", b"xab"),
+    ("x(?:a|aa){2,3}y", b"xay"),
+    ("#[0a]{3};", b"#0a;"),
+    ("(a|aa){5}", b"ab"),
+    ("a{1,3}a{3}", b"ab"),
+    (".*(aa){6}", b"ab"),
+    ("xa{2,5}yb{2,5}z", b"xaybz"),
+    (r"\bx{2,3}\b", b"x a"),
+    ("a.{0,3}c", b"abc"),
+    ("a.{2,4}c.{1,2}d", b"acd"),
+    ("[ab]{3}c", b"abc"),
+    ("(?:ab){2,}c", b"abc"),
+    ("(?:a{2}|b{3})c", b"abc"),
+    ("a{2}$|b{3}", b"ab\n"),
+    ("(?m:^a{2,3}$)", b"a\nb"),
+    ("a{2}b{2}|a{3}c", b"abc"),
+    ("x(?:ab|cd){2,3}y", b"xabcdy"),
+    ("a[ab]{2,}b[ab]{3}", b"ab"),
+    ("(?:a|b){2}c{0,2}a{2,}", b"abc"),
+    // A consumer with a byte table inside a counted body.
+    ("^(ab|cd|ef){1,3}x$", b"abcdefx"),
+    // States that differ only in what their final probe answers, and in
+    // what their certain probe answers.
+    (r"x[a ]{2}\b$|x[a ]{4}\B$", b"xa "),
+    (r"x[a\n\t]{2}(?:(?m:^)|\b|\B)|x[a\n\t]{4}", b"xa\n\t"),
+];
+
+/// Every counter kept as a counter.
+fn counters() -> RegexConfig {
+    RegexConfig {
+        max_unroll_states: 0,
+        ..Default::default()
+    }
+}
+
+/// All strings over `alphabet`, as long as about `budget` of them allow.
+fn strings_within(alphabet: &[u8], budget: usize) -> Vec<Vec<u8>> {
+    let mut len = 1;
+    while alphabet.len().pow(len + 1) <= budget {
+        len += 1;
+    }
+    all_strings(alphabet, len as usize)
+}
+
 #[test]
-fn counted_scopes_are_rejected() {
-    let re = compile_with(
-        "a{3}b",
-        RegexConfig {
-            max_unroll_states: 0,
-            ..Default::default()
-        },
+fn counted_patterns_match_the_oracle_and_the_grouped_stream() {
+    let budget = if cfg!(debug_assertions) { 1500 } else { 20_000 };
+    for &(pattern, alphabet) in COUNTED {
+        let oracle = oracle(pattern);
+        for config in [counters(), RegexConfig::default()] {
+            let re = compile_with(pattern, config);
+            re.compiled_plan()
+                .unwrap_or_else(|e| panic!("`{pattern}`: {e}"));
+            for (k, input) in strings_within(alphabet, budget).iter().enumerate() {
+                check_input(&re, &oracle, input, k as u64, pattern);
+            }
+        }
+    }
+}
+
+/// The states before they are merged, without subsumption, are the
+/// grouped stream's: after every byte the same raw nodes are live and the
+/// registers are its rows, word for word.
+#[test]
+fn counted_states_are_the_grouped_rows() {
+    let budget = if cfg!(debug_assertions) { 1500 } else { 20_000 };
+    let limits = CompiledLimits {
+        merge: false,
+        max_sim_work: 0,
+        ..CompiledLimits::DEFAULT
+    };
+    for &(pattern, alphabet) in COUNTED {
+        let re = compile_with(pattern, counters());
+        let grouped_plan = re.grouped_plan().expect("admitted");
+        let plan = build_with(&re, &limits).unwrap_or_else(|e| panic!("`{pattern}`: {e}"));
+        let Some(layout) = plan.layout() else {
+            panic!("`{pattern}`: no register state")
+        };
+        let mut scratch = GroupedScratch::new();
+        for input in strings_within(alphabet, budget) {
+            let mut grouped = GroupedStream::new(&re, &mut scratch).expect("admitted");
+            let mut stream = CompiledStream::on(&plan);
+            for (at, &b) in input.iter().enumerate() {
+                grouped.chunk(&re, &mut scratch, &[b]);
+                stream.chunk_on(&plan, &[b]);
+                let label = format!("`{pattern}` after {:?}", &input[..=at]);
+                let (state, registers) = stream.parts();
+                assert_eq!(stream.ismatch(), grouped.ismatch(), "{label}");
+                if stream.ismatch() || state == 1 {
+                    // Matched, or no match can follow: nothing is kept.
+                    break;
+                }
+                for (n, (_, scope, row)) in grouped_plan.rows_iter().enumerate() {
+                    let live = grouped.raw_active()[n / 64] >> (n % 64) & 1 != 0;
+                    assert_eq!(
+                        layout.has(state as usize, n as u32),
+                        live,
+                        "{label}: node {n}"
+                    );
+                    if live && scope != super::Scope::Outside {
+                        let reg = layout.reg_of[n] as usize;
+                        assert_eq!(
+                            registers[reg..reg + row.range().len()],
+                            grouped.raw()[row.range()],
+                            "{label}: node {n}"
+                        );
+                    }
+                }
+            }
+            let expected = grouped.finish(&re, &mut scratch);
+            assert_eq!(
+                stream.finish_on(&plan),
+                expected,
+                "`{pattern}` on {input:?}"
+            );
+        }
+    }
+}
+
+/// A plan without counters gives the same table through the construction
+/// for plans with them.
+#[test]
+fn the_general_construction_agrees_without_counters() {
+    let general = CompiledLimits {
+        general: true,
+        ..CompiledLimits::DEFAULT
+    };
+    for &(pattern, _) in PATTERNS {
+        let re = compile(pattern);
+        let plan = re.compiled_plan().expect("admitted");
+        let other = build_with(&re, &general).unwrap_or_else(|e| panic!("`{pattern}`: {e}"));
+        assert!(plan.same_table(&other), "`{pattern}`\n{plan}\n{other}");
+    }
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    let count = if cfg!(debug_assertions) { 200 } else { 2000 };
+    for n in 0..count {
+        let pattern = random_pattern(&mut rng, 3);
+        let Ok(re) = Regex::with_config(
+            &pattern,
+            RegexConfig {
+                grouped_nfa: GroupedNfaMode::Always,
+                compiled_control: true,
+                max_unroll_states: 4096,
+                ..Default::default()
+            },
+        ) else {
+            continue;
+        };
+        let Ok(plan) = re.compiled_plan() else {
+            continue;
+        };
+        if plan.register_words() != 0 {
+            continue;
+        }
+        match build_with(&re, &general) {
+            Ok(other) => assert!(plan.same_table(&other), "#{n} `{pattern}`\n{plan}\n{other}"),
+            Err(e) => panic!("#{n} `{pattern}`: {e}"),
+        }
+    }
+}
+
+/// Random patterns with their counters kept: answers as the oracle.
+#[test]
+fn random_counted_patterns_match_the_oracle() {
+    let mut rng = Rng(0x6a09_e667_f3bc_c908);
+    let strings = all_strings(b"abc \n", 5);
+    let count = if cfg!(debug_assertions) { 150 } else { 3000 };
+    let (mut admitted, mut registers) = (0, 0);
+    for n in 0..count {
+        let pattern = random_pattern(&mut rng, 3);
+        let Ok(oracle) = regex::bytes::RegexBuilder::new(&pattern)
+            .unicode(false)
+            .dot_matches_new_line(true)
+            .build()
+        else {
+            continue;
+        };
+        let Ok(re) = Regex::with_config(
+            &pattern,
+            RegexConfig {
+                grouped_nfa: GroupedNfaMode::Always,
+                compiled_control: true,
+                ..counters()
+            },
+        ) else {
+            continue;
+        };
+        let Ok(plan) = re.compiled_plan() else {
+            continue;
+        };
+        admitted += 1;
+        registers += usize::from(plan.register_words() != 0);
+        let label = format!("#{n} `{pattern}`");
+        for (k, input) in strings.iter().enumerate() {
+            if k % 7 == n % 7 {
+                check_input(&re, &oracle, input, k as u64, &label);
+            } else {
+                check_compiled_only(&re, oracle.is_match(input), input, &label);
+            }
+        }
+    }
+    assert!(
+        admitted > count / 2 && registers > count / 10,
+        "{admitted} admitted, {registers} with registers"
+    );
+}
+
+#[test]
+fn counted_limits_reject() {
+    let re = compile_with("a{2,5}b{2,5}c{2,5}|a[ab]{3,9}b[bc]{3,9}", counters());
+    let full = build_with(&re, &CompiledLimits::DEFAULT).expect("admitted");
+    assert!(full.register_words() >= 2 && full.actions() > 0, "{full:?}");
+    assert_eq!(full.stream_bytes(), 32 + 8 * full.register_words());
+    let with = |f: fn(&mut CompiledLimits)| {
+        let mut l = CompiledLimits::DEFAULT;
+        f(&mut l);
+        build_with(&re, &l).map(|p| p.states())
+    };
+    assert_eq!(
+        with(|l| l.max_register_words = 1),
+        Err(CompiledRejection::TooManyRegisters {
+            words: full.register_words(),
+            limit: 1
+        })
     );
     assert_eq!(
-        re.compiled_plan().err(),
-        Some(CompiledControlError::Rejected(CompiledRejection::Counters))
+        with(|l| l.max_outcomes = 2),
+        Err(CompiledRejection::TooManyOutcomes { limit: 2 })
     );
-    assert!(CompiledStream::new(&re).is_err());
-    // Compilation, selection and the other engines are as without it.
-    let mut memory = MatcherMemory::default();
-    let mut m = memory.matcher(&re);
-    m.chunk(b"xaaab");
-    assert!(m.finish());
+    assert!(matches!(
+        with(|l| l.max_table_bytes = 64),
+        Err(CompiledRejection::TableTooLarge { limit: 64, .. })
+    ));
+    assert!(matches!(
+        with(|l| l.max_raw_entries = 8),
+        Err(CompiledRejection::RawTableTooLarge { limit: 8, .. })
+    ));
+    assert_eq!(
+        with(|l| l.max_raw_states = 3),
+        Err(CompiledRejection::TooManyRawStates { limit: 3 })
+    );
+    assert_eq!(
+        with(|l| l.max_work = 50),
+        Err(CompiledRejection::TooMuchWork { limit: 50 })
+    );
+    assert!(matches!(
+        with(|l| l.max_states = 4),
+        Err(CompiledRejection::TooManyStates { limit: 4, .. })
+    ));
+}
+
+/// A merged plan reports a match as soon as the grouped stream does, when
+/// fed byte by byte: the merge keeps apart the states whose certain probes
+/// differ.
+#[test]
+fn merged_counted_states_report_a_certain_match() {
+    let budget = if cfg!(debug_assertions) { 1500 } else { 20_000 };
+    for &(pattern, alphabet) in COUNTED {
+        let re = compile_with(pattern, counters());
+        let plan = re.compiled_plan().expect("admitted");
+        let mut scratch = GroupedScratch::new();
+        for input in strings_within(alphabet, budget) {
+            let mut grouped = GroupedStream::new(&re, &mut scratch).expect("admitted");
+            let mut stream = CompiledStream::on(plan);
+            for (at, &b) in input.iter().enumerate() {
+                grouped.chunk(&re, &mut scratch, &[b]);
+                stream.chunk_on(plan, &[b]);
+                assert_eq!(
+                    stream.ismatch(),
+                    grouped.ismatch(),
+                    "`{pattern}` after {:?}",
+                    &input[..=at]
+                );
+            }
+        }
+    }
+}
+
+/// Registers of more than one word, up to the limit: on both sides of the
+/// sizes of the step's temporaries (4, 16 and 128 words).
+#[test]
+fn wide_registers_match_the_oracle() {
+    // (pattern, alternatives of the body, counts around which to test)
+    let cases: &[(&str, &[&[u8]], &[usize])] = &[
+        ("y(?:ab|cd|ef){2,70}x", &[b"ab", b"cd", b"ef"], &[2, 64, 70]),
+        ("y(?:abc|de){2,64}x", &[b"abc", b"de"], &[2, 64]),
+        ("y(?:ab|cd){2,300}x", &[b"ab", b"cd"], &[2, 128, 300]),
+        ("y(?:abcde|f){70,}x", &[b"abcde", b"f"], &[64, 70, 130]),
+        ("y(?:ab){700,800}x", &[b"ab"], &[700, 800]),
+        (
+            "y(?:ab|cd){2,60}x|y(?:ab|ce){3,130}z",
+            &[b"ab", b"cd", b"ce"],
+            &[2, 60, 130],
+        ),
+    ];
+    let mut rng = Rng(0x5eed_0f_c4);
+    let mut widest = 0;
+    for &(pattern, alts, counts) in cases {
+        let oracle = oracle(pattern);
+        let re = compile_with(pattern, counters());
+        let plan = re
+            .compiled_plan()
+            .unwrap_or_else(|e| panic!("`{pattern}`: {e}"));
+        assert!(plan.register_words() > 1, "`{pattern}`: {plan:?}");
+        widest = widest.max(plan.register_words());
+        let mut seed = 0;
+        for &count in counts {
+            for n in count.saturating_sub(2)..=count + 2 {
+                for (head, tail) in [(&b"y"[..], &b"x"[..]), (b"yaby", b"z"), (b"yy", b"xabx")] {
+                    let mut input = head.to_vec();
+                    for _ in 0..n {
+                        input.extend_from_slice(alts[rng.below(alts.len())]);
+                    }
+                    input.extend_from_slice(tail);
+                    // A second run right behind the first.
+                    input.extend_from_slice(b"y");
+                    for _ in 0..rng.below(80) {
+                        input.extend_from_slice(alts[rng.below(alts.len())]);
+                    }
+                    input.extend_from_slice(b"x");
+                    seed += 1;
+                    check_input(&re, &oracle, &input, seed, pattern);
+                }
+            }
+        }
+    }
+    assert!(
+        widest > 16,
+        "no register past the second temporary: {widest}"
+    );
+}
+
+/// A state that holds counts and from which no match can follow is the
+/// dead state: the stream stops reading there.
+#[test]
+fn counted_states_without_a_match_ahead_are_dead() {
+    // No boundary between `a` and `b`.
+    let re = compile_with(r"^a{2,3}\bb", counters());
+    let mut s = CompiledStream::new(&re).unwrap();
+    s.chunk(&re, b"a");
+    assert_eq!(s.parts().0, 1, "{s}");
+    assert!(!s.finish(&re));
+}
+
+/// The limits of a counted build at their exact values.
+#[test]
+fn counted_limits_are_exact() {
+    let re = compile_with("a{2,5}b{2,5}c{2,5}|a[ab]{3,9}b[bc]{3,9}", counters());
+    let full = build_with(&re, &CompiledLimits::DEFAULT).expect("admitted");
+    let with = |f: &dyn Fn(&mut CompiledLimits)| {
+        let mut l = CompiledLimits::DEFAULT;
+        f(&mut l);
+        build_with(&re, &l).map(|p| p.states())
+    };
+    let (bytes, work) = (full.table_bytes(), full.work());
+    assert_eq!(with(&|l| l.max_table_bytes = bytes), Ok(full.states()));
+    assert!(matches!(
+        with(&|l| l.max_table_bytes = bytes - 1),
+        Err(CompiledRejection::TableTooLarge { .. })
+    ));
+    assert_eq!(with(&|l| l.max_work = work), Ok(full.states()));
+    assert_eq!(
+        with(&|l| l.max_work = work - 1),
+        Err(CompiledRejection::TooMuchWork { limit: work - 1 })
+    );
+    // A combination is charged beside its closure: 53,122 with the
+    // charge, 24,514 without.
+    assert!(work > 40_000, "{work}");
+}
+
+/// A step with many classes and many combinations stops at the work
+/// limit within the step, not after it: the build is rejected soon after
+/// the limit is passed.
+#[test]
+fn a_costly_row_stops_at_the_work_limit() {
+    let alternatives: Vec<String> = (1..=250).map(|i| format!("[\\x00-\\x{i:02x}]Q")).collect();
+    let pattern = format!(
+        "{}|.{{2,100}}.A|.{{2,101}}.B|.{{2,102}}.C|.{{2,103}}.D",
+        alternatives.join("|")
+    );
+    let re = compile_with(&pattern, counters());
+    let ex_limit: u64 = 1 << 20;
+    let limits = CompiledLimits {
+        max_work: ex_limit,
+        ..CompiledLimits::DEFAULT
+    };
+    let (result, work) = build_counting_work(&re, &limits);
+    assert_eq!(
+        result.err(),
+        Some(CompiledRejection::TooMuchWork { limit: ex_limit })
+    );
+    assert!(
+        work < ex_limit + ex_limit / 8,
+        "{work} for a limit of {ex_limit}"
+    );
 }
 
 #[test]
@@ -1065,7 +1471,9 @@ fn crs_report() {
                         *reasons
                             .entry(match r {
                                 CompiledRejection::Grouped(_) => "grouped analysis",
-                                CompiledRejection::Counters => "counted scopes",
+                                CompiledRejection::TooManyOutcomes { .. } => "outcomes",
+                                CompiledRejection::TooManyRegisters { .. } => "registers",
+                                CompiledRejection::DependentIncrement => "dependent increment",
                                 CompiledRejection::TooManyRawStates { .. } => "raw states",
                                 CompiledRejection::RawTableTooLarge { .. } => "raw entries",
                                 CompiledRejection::TooMuchWork { .. } => "work",

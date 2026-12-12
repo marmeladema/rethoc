@@ -33,8 +33,9 @@
 //! is only ever forced ([`SparseStream`]).
 //!
 //! [`compiled`] is another experimental variant: it does the stepping of
-//! the plan at compile time, into a table, and its stream is one state id.
-//! It is only ever forced too ([`CompiledStream`]).
+//! the plan at compile time, into a table, and its stream is one state id
+//! (with the rows of the counted scopes, when the plan has some).  It is
+//! only ever forced too ([`CompiledStream`]).
 //!
 //! Admitted graphs ([`analysis`]): every reachable state has one incoming
 //! scope (outside, or inside exactly one counter), the zero-width graph is

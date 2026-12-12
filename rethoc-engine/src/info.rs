@@ -194,6 +194,13 @@ pub enum CompiledControlInfo {
         states: usize,
         /// States the stream scans for instead of stepping through.
         scan_states: usize,
+        /// States with a transition that reads or writes registers.
+        register_states: usize,
+        /// Transitions and probes that read or write registers.
+        actions: usize,
+        /// Words of the registers of a stream: the rows of counted
+        /// scopes it keeps.
+        register_words: usize,
         /// States explored before minimisation.
         raw_states: usize,
         /// Work of the exploration, in the unit of its limit.
@@ -322,14 +329,18 @@ impl fmt::Display for CompiledControlInfo {
                 plan_bytes,
                 states,
                 scan_states,
+                register_states,
+                actions,
+                register_words,
                 raw_states,
                 work,
                 byte_classes,
                 stream_bytes,
             } => write!(
                 f,
-                "admitted, {states} states ({scan_states} scanned; from {raw_states} raw, {work} steps), {byte_classes} byte \
-                 classes; plan {plan_bytes} bytes, stream {stream_bytes} bytes"
+                "admitted, {states} states ({scan_states} scanned, {register_states} with registers; from {raw_states} raw, \
+                 {work} steps), {byte_classes} byte classes, {actions} actions; plan {plan_bytes} bytes, stream \
+                 {stream_bytes} bytes ({register_words} register words)"
             ),
             Self::Rejected { reason } => write!(f, "rejected: {reason}"),
         }
