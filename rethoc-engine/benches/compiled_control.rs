@@ -43,6 +43,9 @@ const CHUNKED: &[&str] = &["literal_sparse", "no_prefilter", "word", "aws_key_te
 /// The key pattern the plan starts from: a long unrolled run.
 const AWS_KEY: &str = "((?:ASIA|AKIA|AROA|AIDA)([A-Z0-7]{16}))";
 
+/// A bounded gap, compiled with its count unrolled.
+const GAP: &str = "foo.{0,100}bar";
+
 struct Fixture {
     name: String,
     regex: Regex,
@@ -131,9 +134,15 @@ fn fixtures() -> Vec<Fixture> {
     }
     let text = (reengage::Case::named("control_tier1_literal_text").haystack)(TEXT_SIZE);
     add("aws_key_text", AWS_KEY, 32, text);
-    // No counted gap unrolled (`foo.{0,100}bar`): every set of offsets at
-    // which `foo` was seen is a state of its own, and the construction
-    // stops at its raw state limit.  Those wait for counted scopes.
+    // A counted gap unrolled: over text, where it is seldom entered, and
+    // over an input that enters it every 150 bytes and never leaves it by
+    // `bar`.
+    let text = (reengage::Case::named("control_tier1_literal_text").haystack)(TEXT_SIZE);
+    add("gap_text", GAP, 4096, text);
+    let mut entered = b"foo".to_vec();
+    entered.resize(150, b'x');
+    let input: Vec<u8> = entered.iter().copied().cycle().take(TEXT_SIZE).collect();
+    add("gap_entered", GAP, 4096, input);
     all
 }
 
@@ -235,7 +244,11 @@ fn benchmarks(c: &mut Criterion) {
     group.sample_size(10);
     group.warm_up_time(Duration::from_millis(300));
     group.measurement_time(Duration::from_secs(1));
-    for (name, pattern, unroll) in [("word", r"\bfoo\b", 32), ("aws_key", AWS_KEY, 32)] {
+    for (name, pattern, unroll) in [
+        ("word", r"\bfoo\b", 32),
+        ("aws_key", AWS_KEY, 32),
+        ("gap", GAP, 4096),
+    ] {
         for (label, compiled_control) in [("without", false), ("with", true)] {
             let config = RegexConfig {
                 compiled_control,

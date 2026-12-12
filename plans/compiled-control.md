@@ -253,10 +253,18 @@ rejects the variant and nothing else.
    prefix node: 5,471 raw states become 27, against 23 minimal. On CRS it
    halves the raw states and recovers the four patterns that a 65,536 cap
    rejects although their minimal table fits, but only one of them under a
-   16,384 cap. The relation costs up to nodes² × byte classes per round and
-   has its own node limit, above which pruning is skipped, not the build.
-   No paper read does this on NFA states; the derivative engines do the
-   equivalent on regex terms.
+   16,384 cap. No paper read does this on NFA states; the derivative
+   engines do the equivalent on regex terms.
+
+   As built (C1b, `Sim` in `compiled.rs`): the start node counts as a
+   member of every set, since every closure starts from it. The relation
+   is refined from a worklist, a node being looked at again when a
+   successor of it lost a cover, successors first; its work has a budget
+   of its own, above which the sets are explored unpruned (the build is
+   not rejected, and the work of a relation given up is not counted
+   against the exploration). Pruned sets depend on the path that leads to
+   them, so a pattern can now and then explore a few more sets with
+   pruning than without. Results in section 12.
 
 6. **Minimisation.** Without registers: Hopcroft's algorithm on the
    explored automaton, initial partition by the end flags; the result is
@@ -286,7 +294,7 @@ Deterministic limits, not time:
 | Final control states | 65,535 (`u16` id) | |
 | Table bytes | 4 MiB | states × classes × entry size, plus actions |
 | Outcome combinations per transition | 81 (four live increments) | To be confirmed in C4; rule 932300 has 17 counters |
-| Nodes for the simulation relation | 512 | Above it, no pruning |
+| Work of the simulation relation | 2^24 | Above it the relation is given up (no pruning, and nothing taken from the exploration work); within it, it counts in the exploration work. No CRS pattern needs 2^19; `foo.{0,1000}bar` unrolled needs 16.1 M, nearly all of it |
 | Register words per stream | 128 (1 KiB) | Also the size of the step's temporary; CRS needs at most 88 |
 
 Admission on CRS by raw cap, default unrolling (303 patterns):
@@ -416,7 +424,7 @@ Names describe new work, not existing APIs:
 |---|---|---|
 | C0 | Probe and CRS numbers (done, section 3) | Limits and staging chosen |
 | C1 | Counter-free plans: steps 1, 2, 4, 6, 7; stream; assertions; end flags; forced only (done: `grouped_nfa/compiled.rs`, section 7) | Agrees with the NFA on everything admitted, whole and byte by byte; CRS report of admission, sizes and build time against each limit |
-| C1b | Step 5 (subsumption); worth it mainly for a cap above 16,384 or for build time (section 15, claim 3). Deferred: after C3, before C4 (below) | Pruned and unpruned builds give the same minimal table on every test pattern both can build |
+| C1b | Step 5 (subsumption) (done after C3: `Sim` in `compiled.rs`, results below section 12's criteria) | Pruned and unpruned builds give the same minimal table on every test pattern both can build |
 | C2 | Tooling: CLI flag, checkers, proptests, fuzz targets, `info`/`dump` (done: `--compiled-control`, backend `compiled`, a CI fuzz step) | Sweeps and a `fuzz --batch` range clean with the backend listed |
 | C3 | Timing of C1 against Tier 1 (cold and warm) and the grouped NFA; `Scan` if it pays (done: `benches/compiled_control.rs`, results below section 12's criteria) | Decision criteria of section 12 |
 | C4 | Counted scopes: bitset registers, actions, outcomes (step 3), safe merge | Agrees with the NFA and with the exact rows at every byte |
@@ -426,8 +434,8 @@ Names describe new work, not existing APIs:
 C1 to C3 stand on their own: a counter-free result is useful even if the
 counted part is dropped.
 
-**Order.** C1b is deferred: C2 and C3 come first, and C1b is done before
-C4. Why it can wait, and why not past C4:
+**Order.** C1b was deferred: C2 and C3 came first, and C1b before C4.
+Why it could wait, and why not past C4:
 
 - It changes which raw sets exist, never the final table. In the code it
   is one filter on a candidate set before `RawRows::row` interns it, with
@@ -567,7 +575,7 @@ Other shapes:
 - **Grouped NFA.** The variant is 4 to 25 times faster wherever the
   grouped NFA steps, and equal where both skip.
 - **Build.** `\bfoo\b`: 17 µs against 3.5 µs without the table. The key
-  pattern: 3.4 ms against 31 µs (5,471 raw states; C1b).
+  pattern: 3.4 ms against 31 µs (5,471 raw states; 0.15 ms since C1b).
 - **Memory.** A stream is 16 bytes. The CRS tables grew from 2.52 MB to
   7.49 MB with the `u32` padded rows (median 3.2 KiB, largest 1.3 MiB).
   `u16` entries where the largest index fits would halve most of them;
@@ -592,12 +600,71 @@ on four kinds of fixture, by less than 0.3 except per byte:
 - one byte per chunk (about 0.6).
 
 A counted gap unrolled into a counter-free plan (`foo.{0,100}bar` at
-`max_unroll_states` 4096) is not admitted: every set of offsets at which
-`foo` was seen is a raw state, and exploration stops at the limit. The
-youngest offset subsumes the older ones, so step 5 should admit it with
-about one state per offset. That is argued, not measured: C1b measures
-it, and with it which bounded gaps need registers at all (C4) and what
-unroll limit the variant should compile with.
+`max_unroll_states` 4096) was not admitted by C3's construction: every
+set of offsets at which `foo` was seen is a raw state. C1b admits it.
+
+### C1b results
+
+Subsumption as in section 6, step 5. Every test pattern admitted both
+ways has the same table with and without it (`check_pruning`, run on
+every `match_tests!` entry the variant admits).
+
+CRS, default unrolling, raw cap 16,384 (`crs_report`):
+
+| | Without | With |
+|---|---|---|
+| Admitted | 259 | 260 |
+| Raw states explored, admitted patterns | 93,888 | 63,940 |
+| Build, admitted | 0.34 s | 0.41 s, of which 0.09 s the pattern newly admitted |
+| Build, rejected | 0.45 s | 0.57 s |
+| Most work of an admitted build | 2.7 M | 11.2 M (the same pattern) |
+
+The patterns admitted both ways build in 0.32 s against 0.34 s. Single
+patterns move both ways: up to 8 ms faster where sets are pruned (rule
+with 9,854 raw states: 12.4 to 4.6 ms), up to 6 ms slower where the
+relation finds little. The rejected ones cost more because pruned sets
+repeat more often before the cap is reached. The work limit stays at
+2^25.
+
+Unrolled shapes (`max_unroll_states` 4096 unless said):
+
+| Pattern | Without | With |
+|---|---|---|
+| Key pattern (default unrolling) | 5,471 raw, 3.4 ms | 27 raw, 0.15 ms |
+| `\bfoo\b` (default unrolling) | 17 µs | 23 µs |
+| `foo.{0,100}bar` | rejected (raw states) | 505 raw, 506 states, 16 KiB, 1.6 ms |
+| `\bfoo\b.{0,100}\bbar\b` | rejected | 796 raw, 788 states, 25 KiB, 2.4 ms |
+| `(?:foo\|bar).{0,200}(?:baz\|qux)` | rejected | 1,408 raw, 1,409 states, 88 KiB, 7 ms |
+| `foo.{0,1000}bar` | rejected | 5,005 raw, 5,006 states, 156 KiB, 82 ms |
+| `a.{0,1000}c` | rejected | 1,003 raw, 1,004 states, 16 KiB, 48 ms |
+| `(ab\|c){5,300}x` | 602 raw, 3.2 ms | 12 raw, 13 states, 6.7 ms |
+| `foo.{10,100}bar` | rejected | 12,504 raw, 989 states, 31 KiB, 12 ms |
+| `foo.{0,100}bar.{0,100}baz` | rejected | rejected (raw states) |
+
+So one bounded gap with a minimum of zero costs about one state per
+offset times the progress in the literal before it, and is admitted up
+to a gap of a few thousand. Two things are not covered and wait for
+registers (C4): two gaps in sequence, whose offsets multiply, and a gap
+with a minimum, whose mandatory part keeps a set of offsets (12,504 raw
+states for a minimum of 10). The relation is quadratic in the nodes of a
+chain: a gap of 1,000 takes 10 to 16 M work, most of the build, and
+`foo.{0,1000}bar` is about the longest that fits the budget.
+
+Review (a second reading, with random patterns and mutations of the
+relation): no difference between pruned and unpruned tables on about
+500,000 random patterns. Two defects fixed: a relation over its budget
+could exhaust the exploration's work and reject a build admitted without
+pruning; and the tests let four of nine wrong relations pass, which
+`subsumption_corner_patterns` and a random comparison now catch.
+
+Throughput of `foo.{0,100}bar` (MiB/s, 16 KiB chunks, Tier 1 compiled
+with the same unrolling): over text 3,144 against 3,659 for warm Tier 1
+(the gap is seldom entered; as `aws_key_text`); entered every 150 bytes
+and never left, 599 against 321.
+
+Not decided here: the unroll limit the variant should compile with. At
+the default (32) these gaps stay counted and are rejected until C4; the
+comparison of an unrolled gap with its register form belongs to C5.
 
 ## 13. Open questions
 

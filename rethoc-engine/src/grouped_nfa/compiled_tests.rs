@@ -52,6 +52,29 @@ fn build_with(
     )
 }
 
+/// The limits without subsumption.
+fn unpruned() -> CompiledLimits {
+    CompiledLimits {
+        max_sim_work: 0,
+        ..CompiledLimits::DEFAULT
+    }
+}
+
+/// Subsumption changes which raw sets are explored and nothing else: the
+/// table of `re` is the one built without it (minimal, and numbered in the
+/// order of a walk from the start, so equal and not merely alike).
+fn check_pruning(re: &Regex, label: &str) {
+    let pruned = re.compiled_plan().expect("admitted");
+    let Ok(plain) = build_with(re, &unpruned()) else {
+        // Admitted thanks to the pruning only.
+        return;
+    };
+    assert!(
+        pruned.same_table(&plain),
+        "{label}: subsumption changed the table\n{pruned}\n{plain}"
+    );
+}
+
 /// Every string over `alphabet` of at most `max_len` bytes.
 fn all_strings(alphabet: &[u8], max_len: usize) -> Vec<Vec<u8>> {
     let mut all = vec![Vec::new()];
@@ -191,6 +214,7 @@ pub(crate) fn check_match_test_build(
         "`{pattern}` ({label}): the compiled control option changed the NFA"
     );
     let label = format!("`{pattern}` ({label}) compiled control");
+    check_pruning(&compiled, &label);
     for (k, &(input, _)) in inputs.iter().enumerate() {
         check_input(&compiled, oracle, input.as_bytes(), k as u64, &label);
     }
@@ -483,6 +507,189 @@ fn minimise_agrees_with_refinement_on_patterns() {
     }
 }
 
+/// Subsumption leaves the table of every pattern as it is.
+#[test]
+fn subsumption_keeps_the_table() {
+    let mut fewer = 0;
+    for &(pattern, _) in PATTERNS {
+        let re = compile(pattern);
+        check_pruning(&re, pattern);
+        let plain = build_with(&re, &unpruned()).expect("admitted");
+        fewer +=
+            usize::from(re.compiled_plan().expect("admitted").raw_states() < plain.raw_states());
+    }
+    assert!(fewer > 0, "no pattern of the list has a set to prune");
+}
+
+/// Patterns that tell a wrong relation from the right one: nodes that
+/// cover each other (both must not go), a cover lost late (the nodes
+/// before must be looked at again), and classes past the first.
+#[test]
+fn subsumption_corner_patterns() {
+    for pattern in [
+        "bb?[^a]*a",
+        "(?:b{4})+b",
+        ".a?b",
+        "(?:(?:\\w.\\r*\\r|x[ac ]){1,}){2,5}[a-c]{4}x{1}",
+        "[ab]x(?:b+a*(?:|x|[ab]?\\w+[bd]{2,4}\\w*){2,7}\\n{2,})b",
+    ] {
+        for unroll in [32, 4096] {
+            let re = compile_with(
+                pattern,
+                RegexConfig {
+                    max_unroll_states: unroll,
+                    ..Default::default()
+                },
+            );
+            if re.compiled_plan().is_err() {
+                // Counted at this unrolling.
+                assert_eq!(unroll, 32, "`{pattern}`");
+                continue;
+            }
+            check_pruning(&re, pattern);
+            let oracle = oracle(pattern);
+            for input in all_strings(b"abx\n", 6) {
+                check_compiled_only(&re, oracle.is_match(&input), &input, pattern);
+            }
+        }
+    }
+}
+
+/// A random expression over a few bytes, with assertions.
+fn random_pattern(rng: &mut Rng, depth: usize) -> String {
+    const ATOMS: &[&str] = &[
+        "a", "b", "c", " ", "\\n", "[ab]", "[^a]", "[a-c]", "\\w", "\\W", ".", "[ac ]",
+    ];
+    const ASSERTS: &[&str] = &["\\b", "\\B", "^", "$", "(?m:^)", "(?m:$)"];
+    let mut out = String::new();
+    for _ in 0..1 + rng.below(4) {
+        let r = rng.below(100);
+        if r < 12 {
+            out.push_str(ASSERTS[rng.below(ASSERTS.len())]);
+        } else if depth > 0 && r < 47 {
+            out.push_str("(?:");
+            for i in 0..1 + rng.below(3) {
+                if i > 0 {
+                    out.push('|');
+                }
+                if rng.below(12) != 0 {
+                    out.push_str(&random_pattern(rng, depth - 1));
+                }
+            }
+            out.push(')');
+        } else {
+            out.push_str(ATOMS[rng.below(ATOMS.len())]);
+        }
+        match rng.below(14) {
+            0 => out.push('*'),
+            1 => out.push('+'),
+            2 => out.push('?'),
+            3 => out.push_str(&format!("{{{}}}", 1 + rng.below(4))),
+            4 => {
+                let lo = rng.below(3);
+                out.push_str(&format!("{{{},{}}}", lo, lo + 1 + rng.below(4)));
+            }
+            5 => out.push_str(&format!("{{{},}}", 1 + rng.below(3))),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Random patterns: the table with subsumption is the one without, and
+/// answers as the oracle does.
+#[test]
+fn subsumption_keeps_the_table_of_random_patterns() {
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let strings = all_strings(b"abc \n", 4);
+    let (mut admitted, mut fewer) = (0, 0);
+    // Fewer where the build is slow.
+    let count = if cfg!(debug_assertions) { 300 } else { 3000 };
+    for n in 0..count {
+        let pattern = random_pattern(&mut rng, 3);
+        let Ok(oracle) = regex::bytes::RegexBuilder::new(&pattern)
+            .unicode(false)
+            .dot_matches_new_line(true)
+            .build()
+        else {
+            continue;
+        };
+        for unroll in [32, 4096] {
+            let Ok(re) = Regex::with_config(
+                &pattern,
+                RegexConfig {
+                    grouped_nfa: GroupedNfaMode::Always,
+                    compiled_control: true,
+                    max_unroll_states: unroll,
+                    ..Default::default()
+                },
+            ) else {
+                continue;
+            };
+            let Ok(pruned) = re.compiled_plan() else {
+                continue;
+            };
+            let label = format!("#{n} `{pattern}` unroll {unroll}");
+            check_pruning(&re, &label);
+            admitted += 1;
+            if let Ok(plain) = build_with(&re, &unpruned()) {
+                fewer += usize::from(pruned.raw_states() < plain.raw_states());
+            }
+            for input in &strings {
+                check_compiled_only(&re, oracle.is_match(input), input, &label);
+            }
+        }
+    }
+    assert!(
+        admitted > count / 2 && fewer > count / 20,
+        "{admitted} admitted, {fewer} pruned"
+    );
+}
+
+/// A relation that costs more than its budget is given up, and takes
+/// nothing from the work the exploration may do.
+#[test]
+fn subsumption_over_budget_does_not_reject() {
+    // Many branches whose successors are many: the pairs are costly.
+    let mut pattern = String::from("(?:");
+    for i in 0..40u8 {
+        let (l, u) = ((b'a' + i % 26) as char, (b'A' + i % 26) as char);
+        pattern.push_str(&format!("{l}(?:{u}A)?|"));
+    }
+    pattern.pop();
+    pattern.push_str(")(?:");
+    for i in 0..170u32 {
+        pattern.push_str(&format!("[a-z{}A!]A{}|", i % 10, i % 10));
+    }
+    pattern.pop();
+    pattern.push_str(")z");
+    let re = compile(&pattern);
+    let plain = build_with(&re, &unpruned()).expect("admitted");
+    let tight = CompiledLimits {
+        max_sim_work: 1 << 12,
+        max_work: plain.work() + (1 << 16),
+        ..CompiledLimits::DEFAULT
+    };
+    let skipped = build_with(&re, &tight).expect("admitted");
+    assert_eq!(skipped.work(), plain.work());
+    assert!(skipped.same_table(&plain));
+    re.compiled_plan().expect("admitted at the default limits");
+}
+
+/// A relation that costs more than its budget is given up, not the build.
+#[test]
+fn subsumption_over_budget_is_skipped() {
+    let re = compile("((?:ASIA|AKIA|AROA|AIDA)([A-Z0-7]{16}))");
+    let plain = build_with(&re, &unpruned()).expect("admitted");
+    let tight = CompiledLimits {
+        max_sim_work: 64,
+        ..CompiledLimits::DEFAULT
+    };
+    let skipped = build_with(&re, &tight).expect("admitted");
+    assert_eq!(skipped.raw_states(), plain.raw_states());
+    assert!(skipped.same_table(&plain));
+}
+
 /// The key pattern the plan starts from: thousands of raw states, a few
 /// dozen after minimisation, and a stream of one id.
 #[test]
@@ -490,7 +697,11 @@ fn a_long_unrolled_run_minimises_to_a_small_table() {
     let pattern = "((?:ASIA|AKIA|AROA|AIDA)([A-Z0-7]{16}))";
     let re = compile(pattern);
     let plan = re.compiled_plan().expect("admitted");
-    assert!(plan.raw_states() > 1000, "{plan:?}");
+    let plain = build_with(&re, &unpruned()).expect("admitted");
+    assert!(plain.raw_states() > 1000, "{plain:?}");
+    // A position of the run covers the earlier ones and the prefixes.
+    assert!(plan.raw_states() < 40, "{plan:?}");
+    assert!(plan.same_table(&plain), "{plan}\n{plain}");
     // The 4 + 16 positions (the last is `MATCH`), a few states for the
     // overlapping prefixes, and `DEAD`.
     assert_eq!(plan.states(), 24, "{plan:?}");
@@ -643,7 +854,9 @@ fn each_limit_rejects() {
     let re = compile("(?s:.)*a(?s:.){6}");
     let full = build_with(&re, &CompiledLimits::DEFAULT).expect("admitted");
     let (raw, states) = (full.raw_states(), full.states());
-    assert!(raw > states || states > 64, "{full:?}");
+    // Only the oldest `a` matters: subsumption explores no other set.
+    let plain = build_with(&re, &unpruned()).expect("admitted");
+    assert!(plain.raw_states() > raw && raw > 2, "{full:?} {plain:?}");
     let limits = |f: fn(&mut CompiledLimits, usize), v: usize| {
         let mut l = CompiledLimits::DEFAULT;
         f(&mut l, v);
@@ -815,12 +1028,17 @@ fn crs_report() {
             .collect();
         let failed = regexes.iter().filter(|r| r.is_none()).count();
         println!("\n== {name} compilation ({failed} do not compile) ==");
-        for cap in [1024usize, 4096, 16_384, 65_536] {
+        for (cap, sim) in [1024usize, 4096, 16_384, 65_536]
+            .into_iter()
+            .flat_map(|cap| [(cap, CompiledLimits::DEFAULT.max_sim_work), (cap, 0)])
+        {
             let limits = CompiledLimits {
                 max_raw_states: cap,
                 max_raw_entries: cap << 7,
+                max_sim_work: sim,
                 ..CompiledLimits::DEFAULT
             };
+            let mut raw_states = 0usize;
             let mut reasons: std::collections::BTreeMap<&str, usize> = Default::default();
             let (mut admitted, mut states, mut bytes) = (0usize, Vec::new(), Vec::new());
             let mut work = 0u64;
@@ -840,6 +1058,7 @@ fn crs_report() {
                         states.push(plan.states());
                         bytes.push(plan.table_bytes());
                         work = work.max(plan.work());
+                        raw_states += plan.raw_states();
                     }
                     Err(r) => {
                         time_rejected += dt;
@@ -865,11 +1084,13 @@ fn crs_report() {
                     .unwrap_or(0)
             };
             println!(
-                "raw cap {cap:>6}: admitted {admitted:>3}; rejected by {reasons:?}\n\
+                "raw cap {cap:>6}, pruning {}: admitted {admitted:>3}, {raw_states} raw states; \
+                 rejected by {reasons:?}\n\
                  \x20   states p50 {} p90 {} max {}; u8 ids would fit {}\n\
                  \x20   table bytes p50 {} p90 {} max {} total {}\n\
                  \x20   build {:.3}s admitted, {:.3}s rejected, slowest {:.3}s (pattern {}); \
                  most work admitted {work}",
+                if sim == 0 { "off" } else { "on" },
                 pct(&states, 50),
                 pct(&states, 90),
                 states.last().copied().unwrap_or(0),
@@ -883,6 +1104,57 @@ fn crs_report() {
                 slowest.0,
                 slowest.1,
             );
+        }
+    }
+}
+
+/// A counted gap unrolled into a counter-free plan: of the offsets at
+/// which the gap was entered, the youngest covers the others, so the sets
+/// grow with the gap and not with its subsets.
+#[test]
+fn subsumption_admits_unrolled_gaps() {
+    for (pattern, states) in [
+        ("foo.{0,100}bar", 506),
+        ("\\bfoo\\b.{0,100}\\bbar\\b", 788),
+        ("(ab|c){5,300}x", 13),
+    ] {
+        let re = compile_with(
+            pattern,
+            RegexConfig {
+                max_unroll_states: 4096,
+                ..Default::default()
+            },
+        );
+        let plan = re
+            .compiled_plan()
+            .unwrap_or_else(|e| panic!("`{pattern}`: {e}"));
+        assert_eq!(plan.states(), states, "`{pattern}`: {plan:?}");
+        assert!(
+            matches!(
+                build_with(&re, &unpruned()),
+                Err(CompiledRejection::TooManyRawStates { .. })
+            ) || pattern.starts_with("(ab"),
+            "`{pattern}`: admitted without subsumption"
+        );
+        let oracle = oracle(pattern);
+        let mut input = Vec::new();
+        for (k, piece) in [
+            &b"foo"[..],
+            b"fofoo",
+            &[b'x'; 97],
+            b"ba",
+            b"foo bar",
+            &[b'c'; 4],
+            b"ababcab",
+            &[b'x'; 101],
+            b"bar",
+            b"ccccccx",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            input.extend_from_slice(piece);
+            check_input(&re, &oracle, &input, k as u64, pattern);
         }
     }
 }

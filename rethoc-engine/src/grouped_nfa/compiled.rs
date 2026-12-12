@@ -10,7 +10,7 @@
 //!
 //! # Status
 //!
-//! Milestone C1: plans without counted scopes.  For those the table is the
+//! Milestones C1 to C3 and C1b: plans without counted scopes.  For those the table is the
 //! deterministic automaton of the pattern with the fewest states (its
 //! columns, the byte classes, are those of the plan and are not merged).  The variant is only
 //! ever forced ([`CompiledStream`],
@@ -29,7 +29,9 @@
 //! 2. Raw states are explored from the start.  The step of a raw state on
 //!    a class is the grouped step on a byte of that class: the closure
 //!    before the byte, then its consumption.  Exploration stops as soon as
-//!    a limit is passed.
+//!    a limit is passed.  A set loses the nodes that another of its nodes
+//!    makes redundant ([`Sim`]): fewer sets are explored, and the table is
+//!    the same.
 //! 3. A raw state whose closure matches with the next byte unknown has
 //!    matched whatever follows, as in the grouped NFA: it is replaced by
 //!    the one `MATCH` state.  A raw state is *final* when its closure
@@ -63,6 +65,8 @@ const SCAN_CLOSE: usize = 4;
 /// bytes a scan state waits for are frequent, the table is faster than
 /// looking for them.
 const SCAN_NEAR: u32 = 8;
+/// Work of the relation of [`Sim`] between two looks at its budget.
+const SIM_STEP: u64 = 4096;
 /// The widest range of bytes worth looking for: a state that a wider one
 /// leaves is seldom kept for long.
 const SCAN_RANGE: usize = 64;
@@ -90,6 +94,11 @@ pub(crate) struct CompiledLimits {
     /// Work of the exploration, which bounds its time: nodes visited by
     /// the closures, consumers fired, and bitmap words scanned.
     pub(crate) max_work: u64,
+    /// Work of computing which nodes make which redundant in a raw set
+    /// ([`Sim`]). Above it the relation is given up and the sets are
+    /// explored as they are; within it, it counts in `max_work` too. 0
+    /// for never pruning them.
+    pub(crate) max_sim_work: u64,
     /// States of the final table; ids are `u16` (a table entry is an id
     /// shifted to its row's index, in a `u32`).
     pub(crate) max_states: usize,
@@ -102,6 +111,7 @@ impl CompiledLimits {
         max_raw_states: 16_384,
         max_raw_entries: 1 << 21,
         max_work: 1 << 25,
+        max_sim_work: 1 << 24,
         max_states: 65_535,
         max_table_bytes: 4 << 20,
     };
@@ -252,6 +262,23 @@ impl CompiledPlan {
         size_of::<CompiledStream>()
     }
 
+    /// Whether `other` is the same table: all but the figures of the
+    /// construction.
+    #[cfg(test)]
+    pub(crate) fn same_table(&self, other: &CompiledPlan) -> bool {
+        self.classes == other.classes
+            && (self.stride, self.shift, self.start, self.scan_end)
+                == (other.stride, other.shift, other.start, other.scan_end)
+            && self.next == other.next
+            && self.finals == other.finals
+            && self.needles.len() == other.needles.len()
+            && self
+                .needles
+                .iter()
+                .zip(&other.needles)
+                .all(|(a, b)| a.to_string() == b.to_string())
+    }
+
     #[inline]
     fn is_final(&self, state: u16) -> bool {
         self.finals[state as usize / 64] >> (state % 64) & 1 != 0
@@ -395,6 +422,24 @@ impl fmt::Display for Needles {
 
 fn set(bits: &mut [u64], n: u32) {
     bits[n as usize / 64] |= 1 << (n % 64);
+}
+
+fn has(bits: &[u64], n: u32) -> bool {
+    bits[n as usize / 64] >> (n % 64) & 1 != 0
+}
+
+/// The numbers set in `bits`, in order.
+fn ones(bits: &[u64]) -> impl Iterator<Item = u32> + '_ {
+    bits.iter().enumerate().flat_map(|(w, &word)| {
+        let mut word = word;
+        std::iter::from_fn(move || {
+            (word != 0).then(|| {
+                let bit = word.trailing_zeros();
+                word &= word - 1;
+                w as u32 * 64 + bit
+            })
+        })
+    })
 }
 
 /// Split the classes of `class_of` by `value`: two bytes stay together
@@ -663,6 +708,45 @@ impl<'a> Explorer<'a> {
         false
     }
 
+    /// The zero-width closure of `node` alone into `out`, and whether it
+    /// reaches `Match`; `None` when what it reaches depends on the
+    /// boundary or on a count.
+    fn closure_of(&self, node: u32, out: &mut [u64]) -> Option<bool> {
+        let nodes = &self.plan.nodes;
+        out.fill(0);
+        set(out, node);
+        let mut work = out.len() as u64;
+        let mut matches = false;
+        let mut fixed = true;
+        for w in 0..out.len() {
+            let mut done = 0u64;
+            loop {
+                let word = out[w] & !done;
+                if word == 0 {
+                    break;
+                }
+                let bit = word.trailing_zeros();
+                done |= 1 << bit;
+                work += 1;
+                let node = &nodes[w * 64 + bit as usize];
+                fixed &= node.scope == Scope::Outside;
+                match node.op {
+                    Op::Split { out: o, out1 } => {
+                        set(out, o.node);
+                        set(out, out1.node);
+                    }
+                    Op::Match => matches = true,
+                    Op::Edge { .. } | Op::Table(_) => {}
+                    Op::Assert { .. }
+                    | Op::CounterInstance { .. }
+                    | Op::CounterIncrement { .. } => fixed = false,
+                }
+            }
+        }
+        self.work.set(self.work.get() + work);
+        fixed.then_some(matches)
+    }
+
     /// The raw successors of the consumers of `closure` on class `c`.
     fn consume(&self, closure: &[u64], c: usize, next: &mut [u64]) {
         let nodes = &self.plan.nodes;
@@ -691,6 +775,373 @@ impl<'a> Explorer<'a> {
             }
         }
         self.work.set(self.work.get() + work);
+    }
+}
+
+/// Which nodes make which redundant in a raw set (subsumption).
+///
+/// A node `p` *covers* a node `q` when a thread at `p` matches on every
+/// continuation on which one at `q` does, and no later: then a set that
+/// holds both answers as it does without `q`. The relation computed is the
+/// greatest one such that, for `p` covering a different `q`:
+///
+/// - the closure of neither depends on the boundary (no assertion);
+/// - if the closure of `q` reaches `Match`, so does that of `p`;
+/// - on every byte class, the closure of `p` reaches `Match`, or every raw
+///   successor of `q` is one of `p` or is covered by one.
+///
+/// It is reflexive and transitive. From a set, every node that another
+/// one of the set covers is dropped, the lowest-numbered staying of
+/// several that cover each other; the start node counts as a member, since
+/// every closure starts from it too. Fewer sets are then explored as a
+/// rule (not always: what is dropped depends on the path to a set), and
+/// the minimised table is the same.
+struct Sim {
+    /// The nodes that some node makes redundant.
+    prunable: Vec<u64>,
+    /// For each node, the nodes that make it redundant (`a` words each),
+    /// and the words of them that are not empty.
+    over: Vec<u64>,
+    span: Vec<(u32, u32)>,
+}
+
+impl Sim {
+    /// `None` when no node covers another, or when finding out would take
+    /// more than `budget` work.
+    fn new(ex: &Explorer, budget: u64) -> Option<Sim> {
+        let nodes = &ex.plan.nodes;
+        let (a, k) = (ex.a, ex.reps.len());
+        let from = ex.work.get();
+        let spend = |work: u64| {
+            ex.work.set(ex.work.get() + work);
+            ex.work.get() - from <= budget
+        };
+        if budget == 0 {
+            return None;
+        }
+
+        // The nodes a raw set can hold, and the start node.
+        let mut raw = vec![0u64; a];
+        set(&mut raw, ex.plan.start);
+        for node in nodes.iter() {
+            match node.op {
+                Op::Edge { out, out_exit } => {
+                    set(&mut raw, out.node);
+                    if out_exit != Succ::NONE {
+                        set(&mut raw, out_exit.node);
+                    }
+                }
+                Op::Table(t) => {
+                    for &b in &ex.reps {
+                        let target = ex.byte_tables[t][b];
+                        if target != StateIdx::NONE {
+                            set(&mut raw, ex.plan.node_of[target.idx()]);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !spend((nodes.len() * k) as u64) {
+            return None;
+        }
+
+        // Those whose closure is the same at every boundary: their
+        // closures, and whether each matches.
+        let mut fixed: Vec<u32> = Vec::new();
+        let mut matches: Vec<bool> = Vec::new();
+        let mut closures: Vec<u64> = Vec::new();
+        let mut closure = vec![0u64; a];
+        for q in ones(&raw) {
+            if let Some(m) = ex.closure_of(q, &mut closure) {
+                fixed.push(q);
+                matches.push(m);
+                closures.extend_from_slice(&closure);
+            }
+            if !spend(0) {
+                return None;
+            }
+        }
+        let n = fixed.len();
+        if n < 2 {
+            return None;
+        }
+
+        // Raw successors of each on each class (none are needed of one
+        // that matches), and the classes on which it has any.
+        let kw = k.div_ceil(64);
+        let mut succ_at: Vec<u32> = vec![0];
+        let mut succ: Vec<u32> = Vec::new();
+        let mut moves = vec![0u64; n * kw];
+        let mut consumers: Vec<u32> = Vec::new();
+        for i in 0..n {
+            consumers.clear();
+            if !matches[i] {
+                consumers.extend(
+                    ones(&closures[i * a..(i + 1) * a]).filter(|&m| {
+                        matches!(nodes[m as usize].op, Op::Edge { .. } | Op::Table(_))
+                    }),
+                );
+            }
+            let mut work = (a + k) as u64;
+            for c in 0..k {
+                let before = succ.len();
+                for &m in &consumers {
+                    if !has(&ex.accept[c * a..(c + 1) * a], m) {
+                        continue;
+                    }
+                    match nodes[m as usize].op {
+                        Op::Edge { out, out_exit } => {
+                            succ.push(out.node);
+                            if out_exit != Succ::NONE {
+                                succ.push(out_exit.node);
+                            }
+                        }
+                        Op::Table(t) => {
+                            let target = ex.byte_tables[t][ex.reps[c]];
+                            succ.push(ex.plan.node_of[target.idx()]);
+                        }
+                        _ => unreachable!("only consumers were kept"),
+                    }
+                }
+                succ[before..].sort_unstable();
+                work += (consumers.len() + succ.len() - before) as u64;
+                if succ.len() > before {
+                    set(&mut moves[i * kw..(i + 1) * kw], c as u32);
+                }
+                succ_at.push(succ.len() as u32);
+            }
+            if !spend(work) {
+                return None;
+            }
+        }
+        let succ_of = |i: usize, c: usize| {
+            &succ[succ_at[i * k + c] as usize..succ_at[i * k + c + 1] as usize]
+        };
+
+        // `above[q]`: the nodes that cover `q`; `up[i]`: the same for the
+        // fixed node `fixed[i]`, by their place in `fixed`. At first every
+        // pair that the matches and the classes with a successor allow,
+        // found by groups of nodes that are alike in both.
+        let nw = n.div_ceil(64);
+        if !spend((nodes.len() * a + n * nw) as u64) {
+            return None;
+        }
+        let mut above = vec![0u64; nodes.len() * a];
+        for q in 0..nodes.len() {
+            set(&mut above[q * a..(q + 1) * a], q as u32);
+        }
+        let mut up = vec![0u64; n * nw];
+        let alike = |i: usize| (matches[i], &moves[i * kw..(i + 1) * kw]);
+        let mut order: Vec<u32> = (0..n as u32).collect();
+        order.sort_unstable_by(|&x, &y| alike(x as usize).cmp(&alike(y as usize)));
+        let mut groups: Vec<&[u32]> = Vec::new();
+        let mut at = 0;
+        while at < n {
+            let mut end = at + 1;
+            while end < n && alike(order[end] as usize) == alike(order[at] as usize) {
+                end += 1;
+            }
+            groups.push(&order[at..end]);
+            at = end;
+        }
+        let mut any = false;
+        for under in &groups {
+            let (i_matches, i_moves) = alike(under[0] as usize);
+            let mut pairs = 0u64;
+            for over in &groups {
+                let (j_matches, j_moves) = alike(over[0] as usize);
+                let may = j_matches
+                    || !i_matches && i_moves.iter().zip(j_moves).all(|(x, y)| x & !y == 0);
+                if !may {
+                    continue;
+                }
+                for &i in *under {
+                    let row = fixed[i as usize] as usize * a;
+                    for &j in *over {
+                        if i != j {
+                            set(&mut above[row..row + a], fixed[j as usize]);
+                            set(&mut up[i as usize * nw..(i as usize + 1) * nw], j);
+                            pairs += 1;
+                        }
+                    }
+                }
+            }
+            any |= pairs != 0;
+            if !spend(groups.len() as u64 * kw as u64 + pairs) {
+                return None;
+            }
+        }
+        if !any {
+            return None;
+        }
+
+        // Which fixed nodes each node is a successor of, and the fixed
+        // nodes with their successors first, as far as the loops allow.
+        const UNPLACED: u32 = u32::MAX;
+        let mut place = vec![UNPLACED; nodes.len()];
+        for (i, &q) in fixed.iter().enumerate() {
+            place[q as usize] = i as u32;
+        }
+        let all_succ = |i: usize| &succ[succ_at[i * k] as usize..succ_at[(i + 1) * k] as usize];
+        let mut pred_at = vec![0u32; nodes.len() + 1];
+        for &q2 in &succ {
+            pred_at[q2 as usize + 1] += 1;
+        }
+        for q in 0..nodes.len() {
+            pred_at[q + 1] += pred_at[q];
+        }
+        let mut pred = vec![0u32; succ.len()];
+        let mut fill = pred_at.clone();
+        for i in 0..n {
+            for &q2 in all_succ(i) {
+                pred[fill[q2 as usize] as usize] = i as u32;
+                fill[q2 as usize] += 1;
+            }
+        }
+        let mut queue: std::collections::VecDeque<u32> = std::collections::VecDeque::new();
+        let mut visited = vec![false; n];
+        let mut stack: Vec<(u32, u32)> = Vec::new();
+        for root in 0..n {
+            if visited[root] {
+                continue;
+            }
+            visited[root] = true;
+            stack.push((root as u32, 0));
+            while let Some(&mut (i, ref mut at)) = stack.last_mut() {
+                let list = all_succ(i as usize);
+                let mut child = None;
+                while (*at as usize) < list.len() && child.is_none() {
+                    let to = place[list[*at as usize] as usize];
+                    *at += 1;
+                    if to != UNPLACED && !visited[to as usize] {
+                        child = Some(to);
+                    }
+                }
+                match child {
+                    Some(to) => {
+                        visited[to as usize] = true;
+                        stack.push((to, 0));
+                    }
+                    None => {
+                        queue.push_back(i);
+                        stack.pop();
+                    }
+                }
+            }
+        }
+        if !spend((nodes.len() + n + 2 * succ.len()) as u64) {
+            return None;
+        }
+
+        // Refine: `p` stops covering `q` when, on some class, a successor
+        // of `q` is neither one of `p` nor covered by one. A node is
+        // looked at again whenever a successor of it lost a cover.
+        let mut queued = vec![true; n];
+        let mut lost: Vec<u32> = Vec::new();
+        while let Some(i) = queue.pop_front() {
+            let i = i as usize;
+            queued[i] = false;
+            let q = fixed[i] as usize;
+            let mut work = nw as u64;
+            lost.clear();
+            for j in ones(&up[i * nw..(i + 1) * nw]) {
+                if matches[j as usize] {
+                    continue;
+                }
+                let covered = ones(&moves[i * kw..(i + 1) * kw]).all(|c| {
+                    let theirs = succ_of(j as usize, c as usize);
+                    let ours = succ_of(i, c as usize);
+                    work += (ours.len() * theirs.len()) as u64;
+                    ours.iter().all(|&q2| {
+                        let over = &above[q2 as usize * a..(q2 as usize + 1) * a];
+                        theirs.iter().any(|&p2| has(over, p2))
+                    })
+                });
+                work += 1;
+                if !covered {
+                    lost.push(j);
+                }
+                if work >= SIM_STEP {
+                    if !spend(work) {
+                        return None;
+                    }
+                    work = 0;
+                }
+            }
+            for &j in &lost {
+                let p = fixed[j as usize];
+                above[q * a + p as usize / 64] &= !(1 << (p % 64));
+                up[i * nw + j as usize / 64] &= !(1 << (j % 64));
+            }
+            if !lost.is_empty() {
+                let before = &pred[pred_at[q] as usize..pred_at[q + 1] as usize];
+                work += before.len() as u64;
+                for &i2 in before {
+                    if !queued[i2 as usize] {
+                        queued[i2 as usize] = true;
+                        queue.push_back(i2);
+                    }
+                }
+            }
+            if !spend(work) {
+                return None;
+            }
+        }
+
+        // Of several that cover each other, the lowest stays.
+        let mut prunable = vec![0u64; a];
+        let mut over = vec![0u64; nodes.len() * a];
+        for &q in &fixed {
+            let row = q as usize * a;
+            for p in ones(&above[row..row + a]) {
+                let back = has(&above[p as usize * a..(p as usize + 1) * a], q);
+                if p != q && (!back || p < q) {
+                    set(&mut over[row..row + a], p);
+                    set(&mut prunable, q);
+                }
+            }
+        }
+        if !spend((n * a) as u64) || prunable.iter().all(|w| *w == 0) {
+            return None;
+        }
+        let span = over
+            .chunks_exact(a)
+            .map(|row| {
+                let from = row.iter().position(|w| *w != 0).unwrap_or(0);
+                let to = row.iter().rposition(|w| *w != 0).map_or(0, |w| w + 1);
+                (from as u32, to as u32)
+            })
+            .collect();
+        Some(Sim {
+            prunable,
+            over,
+            span,
+        })
+    }
+
+    /// Drop from `set` the nodes that another node of it, or the start
+    /// node, makes redundant. `seen` is scratch of the same size.
+    fn prune(&self, ex: &Explorer, set_: &mut [u64], seen: &mut [u64]) {
+        let a = set_.len();
+        seen.copy_from_slice(set_);
+        set(seen, ex.plan.start);
+        let mut work = a as u64;
+        for w in 0..a {
+            let mut word = set_[w] & self.prunable[w];
+            while word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                word &= word - 1;
+                let q = w * 64 + bit;
+                let (from, to) = (self.span[q].0 as usize, self.span[q].1 as usize);
+                work += (to - from) as u64;
+                let over = &self.over[q * a + from..q * a + to];
+                if over.iter().zip(&seen[from..to]).any(|(x, y)| x & y != 0) {
+                    set_[w] &= !(1 << bit);
+                }
+            }
+        }
+        ex.work.set(ex.work.get() + work);
     }
 }
 
@@ -831,6 +1282,13 @@ pub(crate) fn explore(
     }
     let ex = Explorer::new(states, classes, byte_tables, plan);
     let (a, k) = (ex.a, ex.reps.len());
+    let sim = Sim::new(&ex, limits.max_sim_work);
+    if sim.is_none() {
+        // A relation given up is bounded by its own budget, and takes
+        // nothing from the exploration's.
+        ex.work.set(0);
+    }
+    let mut seen = vec![0u64; a];
     let mut rows = RawRows {
         sets: Interner::new(a + 1),
         row_of: Vec::new(),
@@ -875,6 +1333,9 @@ pub(crate) fn explore(
             } else {
                 key.fill(0);
                 ex.consume(&closures[m * a..(m + 1) * a], c, &mut key[..a]);
+                if let Some(sim) = &sim {
+                    sim.prune(&ex, &mut key[..a], &mut seen);
+                }
                 key[a] = u64::from(ex.prev_class[ex.reps[c] as usize]);
                 rows.row(&ex, &key, limits)?
             };
