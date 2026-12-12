@@ -591,6 +591,8 @@ impl Regex {
 #[cfg(test)]
 pub(crate) mod assertion_tests;
 #[cfg(test)]
+mod compiled_control_tests;
+#[cfg(test)]
 mod selection_tests;
 #[cfg(test)]
 pub(crate) mod tests;

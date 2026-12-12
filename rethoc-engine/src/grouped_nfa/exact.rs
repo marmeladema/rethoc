@@ -1090,6 +1090,13 @@ impl GroupedStream {
         &self.raw
     }
 
+    /// The raw rows, mutable (for tests that replace them by a claimed
+    /// equivalent).
+    #[cfg(test)]
+    pub(crate) fn raw_mut(&mut self) -> &mut [u64] {
+        &mut self.raw
+    }
+
     /// Whether every active raw row holds exactly bit 0 (for tests).
     #[cfg(test)]
     pub(crate) fn unit(&self) -> bool {
