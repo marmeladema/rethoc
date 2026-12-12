@@ -570,8 +570,9 @@ is worse than none. Each claim has an argument and, where a mechanical
 check was possible without building the variant, a check against the
 exact grouped engine with a negative control (the same check applied
 where the condition does not hold must find a difference). The checks are
-a test module kept with the probe in `target/compare/control-states/`;
-they become tests of the variant in C1b and C5. A bounded check is
+`rethoc-engine/src/grouped_nfa/compiled_control_tests.rs`, which runs with
+`cargo test` (the CRS comparison with `--ignored`) on a model of the
+construction; they move onto the construction itself in C1b and C5. A bounded check is
 evidence, not a proof: inputs up to length 9 over alphabets of 2 to 6
 bytes, bounds up to 5.
 
