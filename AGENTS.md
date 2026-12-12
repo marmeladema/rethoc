@@ -82,6 +82,17 @@ exactly; its rows are not the NFA's configurations but stand for them
 exact rows.  The tests, the proptests and the cargo-fuzz targets run it on
 everything it admits; the checking commands do with `--sparse-counting`.
 
+**Compiled control** (`rethoc-engine/src/grouped_nfa/compiled.rs`,
+`plans/compiled-control.md`): another experimental variant of the grouped
+NFA, **never selected automatically**.  The stepping of the grouped plan
+is done at compile time, into a minimised table; a stream is one state id
+(no scratch, no cache).  So far it admits plans without counted scopes
+whose construction stays within its limits (16,384 raw states).
+`RegexConfig::compiled_control` requests it;
+`MatcherMemory::matcher_compiled()` and `CompiledStream` force it, and
+never fall back.  `match_tests!` runs it on every build it admits; the
+proptests, fuzz targets and checking commands do not know it yet.
+
 Repetitions are unrolled up to `max_unroll_states` and same-body
 repetitions merged, so a pattern may need counters only with unrolling or
 merging disabled. Many counter-tier bugs only show up that way.

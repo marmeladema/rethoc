@@ -481,6 +481,20 @@ impl fmt::Display for DumpRegex<'_> {
             }
         }
 
+        // -- Compiled control (when requested) ---------------------------------
+        match r.compiled_plan_or_rejection() {
+            None => {}
+            Some(Err(reason)) => {
+                writeln!(f, "Compiled control (experimental): rejected: {reason}")?;
+                writeln!(f)?;
+            }
+            Some(Ok(plan)) => {
+                writeln!(f, "Compiled control (experimental): admitted")?;
+                write!(f, "{plan}")?;
+                writeln!(f)?;
+            }
+        }
+
         // -- Auxiliary Arrays --------------------------------------------------
         writeln!(f, "Auxiliary Arrays:")?;
         if r.state_can_reach_match.is_empty() {

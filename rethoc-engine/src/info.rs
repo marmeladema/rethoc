@@ -64,6 +64,9 @@ pub struct MemoryInfo {
     /// Bytes of the sparse counting plan or rejection; 0 when it was not
     /// requested.
     pub sparse_counting: usize,
+    /// Bytes of the compiled control table or rejection; 0 when it was not
+    /// requested.
+    pub compiled_control: usize,
 }
 
 /// Breakdown of NFA states by kind.
@@ -177,6 +180,34 @@ pub enum SparseCountingInfo {
     },
 }
 
+/// Compiled control diagnostics (experimental), present when the regex was
+/// compiled with `RegexConfig::compiled_control`.  The variant is never
+/// selected automatically.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+pub enum CompiledControlInfo {
+    /// The construction admitted the regex.
+    Admitted {
+        /// Heap bytes of the table.
+        plan_bytes: usize,
+        /// States of the table.
+        states: usize,
+        /// States explored before minimisation.
+        raw_states: usize,
+        /// Work of the exploration, in the unit of its limit.
+        work: u64,
+        /// Byte classes: the columns of the table.
+        byte_classes: usize,
+        /// Bytes of one stream (`CompiledStream::memory_bytes`).
+        stream_bytes: usize,
+    },
+    /// The construction rejected the regex.
+    Rejected {
+        /// Why.
+        reason: String,
+    },
+}
+
 /// A counted scope of a sparse counting plan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct SparseScopeInfo {
@@ -253,6 +284,10 @@ pub struct RegexInfo {
     /// Sparse counting analysis (experimental), when it was requested.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sparse_counting: Option<SparseCountingInfo>,
+    /// Compiled control construction (experimental), when it was
+    /// requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compiled_control: Option<CompiledControlInfo>,
 }
 
 // ---------------------------------------------------------------------------
@@ -272,6 +307,26 @@ impl fmt::Display for GroupedNfaInfo {
                 f,
                 "admitted, {rows} rows, {row_words} words; plan {plan_bytes} bytes, \
                  stream {stream_bytes} bytes, scratch {scratch_bytes} bytes"
+            ),
+            Self::Rejected { reason } => write!(f, "rejected: {reason}"),
+        }
+    }
+}
+
+impl fmt::Display for CompiledControlInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Admitted {
+                plan_bytes,
+                states,
+                raw_states,
+                work,
+                byte_classes,
+                stream_bytes,
+            } => write!(
+                f,
+                "admitted, {states} states (from {raw_states} raw, {work} steps), {byte_classes} byte \
+                 classes; plan {plan_bytes} bytes, stream {stream_bytes} bytes"
             ),
             Self::Rejected { reason } => write!(f, "rejected: {reason}"),
         }
@@ -444,6 +499,11 @@ impl fmt::Display for RegexInfo {
             writeln!(f)?;
             writeln!(f)?;
             write!(f, "Sparse counting (experimental, forced only): {s}")?;
+        }
+        if let Some(c) = &self.compiled_control {
+            writeln!(f)?;
+            writeln!(f)?;
+            write!(f, "Compiled control (experimental, forced only): {c}")?;
         }
         Ok(())
     }

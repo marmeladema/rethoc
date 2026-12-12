@@ -80,13 +80,14 @@ pub use dump::DumpRegex;
 pub use grouped_nfa::stats as grouped_op_stats;
 #[doc(hidden)]
 pub use grouped_nfa::{
-    GroupedMatcher, GroupedNfaError, GroupedScratch, GroupedStream, Rejection as GroupedRejection,
+    CompiledControlError, CompiledMatcher, CompiledRejection, CompiledStream, GroupedMatcher,
+    GroupedNfaError, GroupedScratch, GroupedStream, Rejection as GroupedRejection,
     SparseCountingError, SparseMatcher, SparseRejection, SparseScratch, SparseStream,
     Sweep as GroupedSweep,
 };
 pub use info::{
-    CounterInfo, ExecutionInfo, GroupedNfaInfo, MemoryInfo, NfaStateBreakdown, RegexInfo,
-    SparseCountingInfo, SparseScopeInfo, StartClosureInfo,
+    CompiledControlInfo, CounterInfo, ExecutionInfo, GroupedNfaInfo, MemoryInfo, NfaStateBreakdown,
+    RegexInfo, SparseCountingInfo, SparseScopeInfo, StartClosureInfo,
 };
 
 // Exposed for benchmarking SIMD vs scalar memrange throughput.
@@ -1140,8 +1141,9 @@ pub struct Regex {
     pub(crate) counter_body_states: Box<[bool]>,
     /// Grouped NFA plan or rejection; `None` when it was not analysed (see
     /// [`GroupedNfaMode`]).  See [`grouped_nfa`].  With the experimental
-    /// [`RegexConfig::sparse_counting`], it also holds the sparse counting
-    /// plan or rejection ([`grouped_nfa::sparse`]).
+    /// [`RegexConfig::sparse_counting`] and
+    /// [`RegexConfig::compiled_control`], it also holds their plans or
+    /// rejections ([`grouped_nfa::sparse`], [`grouped_nfa::compiled`]).
     pub(crate) grouped_nfa: Option<Box<grouped_nfa::GroupedNfa>>,
     /// The engine automatic selection runs this regex on.
     engine: Engine,
@@ -1226,8 +1228,16 @@ impl Regex {
             .map_or(0, grouped_nfa::GroupedNfa::sparse_bytes)
     }
 
+    /// Of [`grouped_nfa_bytes`](Self::grouped_nfa_bytes), the bytes of
+    /// the compiled control experiment; 0 unless it was requested.
+    fn compiled_control_bytes(&self) -> usize {
+        self.grouped_nfa
+            .as_deref()
+            .map_or(0, grouped_nfa::GroupedNfa::compiled_bytes)
+    }
+
     /// Bytes of the grouped NFA plan (or rejection), boxed enum included,
-    /// and of the sparse counting experiment when it was requested.
+    /// and of the experimental variants that were requested.
     fn grouped_nfa_bytes(&self) -> usize {
         self.grouped_nfa
             .as_deref()
@@ -1344,8 +1354,11 @@ impl Regex {
                 class_size: std::mem::size_of::<ByteClassBits>(),
                 num_byte_tables: self.byte_tables.len(),
                 byte_table_size: std::mem::size_of::<ByteMap>(),
-                grouped_nfa: self.grouped_nfa_bytes() - self.sparse_counting_bytes(),
+                grouped_nfa: self.grouped_nfa_bytes()
+                    - self.sparse_counting_bytes()
+                    - self.compiled_control_bytes(),
                 sparse_counting: self.sparse_counting_bytes(),
+                compiled_control: self.compiled_control_bytes(),
             },
             nfa_states: NfaStateBreakdown {
                 split: n_split,
@@ -1382,6 +1395,19 @@ impl Regex {
                     scratch_bytes: plan.scratch_bytes(),
                 },
                 Err(r) => GroupedNfaInfo::Rejected {
+                    reason: r.to_string(),
+                },
+            }),
+            compiled_control: self.compiled_plan_or_rejection().map(|c| match c {
+                Ok(plan) => CompiledControlInfo::Admitted {
+                    plan_bytes: plan.heap_bytes(),
+                    states: plan.states(),
+                    raw_states: plan.raw_states(),
+                    work: plan.work(),
+                    byte_classes: plan.byte_classes(),
+                    stream_bytes: plan.stream_bytes(),
+                },
+                Err(r) => CompiledControlInfo::Rejected {
                     reason: r.to_string(),
                 },
             }),
@@ -1641,6 +1667,12 @@ pub struct RegexConfig {
     /// it rejects compiles as usual.  Default: `false`.
     #[doc(hidden)]
     pub sparse_counting: bool,
+    /// Experimental (`plans/compiled-control.md`): also build the compiled
+    /// control variant of the grouped NFA, so that it can be forced.  It
+    /// never changes which engine is selected, and a pattern it rejects
+    /// compiles as usual.  Default: `false`.
+    #[doc(hidden)]
+    pub compiled_control: bool,
 }
 
 /// Whether the grouped NFA (`plans/grouped-nfa.md`) takes part in
@@ -1729,6 +1761,7 @@ impl Default for RegexConfig {
             byte_class_min_states: DEFAULT_BYTE_CLASS_MIN_STATES,
             grouped_nfa: GroupedNfaMode::Auto,
             sparse_counting: false,
+            compiled_control: false,
         }
     }
 }
@@ -3327,17 +3360,19 @@ impl RegexBuilder {
                 &sparse_limits,
             )
         });
-        let structure = (analyse_grouped || sparse_budget == Some(Ok(()))).then(|| {
-            grouped_nfa::structure(
-                &self.states,
-                &byte_tables_slice,
-                start,
-                self.counters.len(),
-                &counter_info,
-                &grouped_nfa::Limits::DEFAULT,
-            )
-        });
-        let grouped = analyse_grouped.then(|| {
+        let build_compiled = self.config.compiled_control;
+        let structure =
+            (analyse_grouped || sparse_budget == Some(Ok(())) || build_compiled).then(|| {
+                grouped_nfa::structure(
+                    &self.states,
+                    &byte_tables_slice,
+                    start,
+                    self.counters.len(),
+                    &counter_info,
+                    &grouped_nfa::Limits::DEFAULT,
+                )
+            });
+        let layout = || {
             structure
                 .as_ref()
                 .expect("proven for the grouped NFA")
@@ -3353,6 +3388,28 @@ impl RegexBuilder {
                         &grouped_nfa::Limits::DEFAULT,
                     )
                 })
+        };
+        let grouped = analyse_grouped.then(layout);
+        // Compiled control: experimental and only on request, and no part
+        // of the selection below either.  It is built from the grouped
+        // plan, which is laid out for it alone when the grouped NFA is not
+        // analysed for this regex.
+        let compiled = build_compiled.then(|| {
+            let own;
+            let plan = match &grouped {
+                Some(plan) => plan,
+                None => {
+                    own = layout();
+                    &own
+                }
+            };
+            grouped_nfa::compiled::build(
+                &self.states,
+                &classes_slice,
+                &byte_tables_slice,
+                plan.as_ref().map_err(|rejection| *rejection),
+                &grouped_nfa::compiled::CompiledLimits::DEFAULT,
+            )
         });
         // Sparse counting: experimental and only on request.  It takes no
         // part in the selection below.
@@ -3378,9 +3435,9 @@ impl RegexBuilder {
         // The one place automatic selection is decided.  `Disabled` never
         // analyses the grouped NFA, so it is never admitted then.
         let grouped_admitted = matches!(grouped, Some(Ok(_)));
-        // Both outcomes live in one box; without the sparse experiment it
-        // is what it would be without this option.
-        let grouped_nfa = grouped_nfa::GroupedNfa::new(grouped, sparse);
+        // Every outcome lives in one box; without the experiments it is
+        // what it would be without these options.
+        let grouped_nfa = grouped_nfa::GroupedNfa::new(grouped, sparse, compiled);
         let engine = if dfa_eligible {
             Engine::Tier1
         } else if tier2_eligible {
@@ -4083,6 +4140,24 @@ impl MatcherMemory {
         }))
     }
 
+    /// Create a matcher forced to the experimental compiled control
+    /// variant of the grouped NFA.  Fails (it never falls back to another
+    /// engine) when the regex was compiled without
+    /// [`RegexConfig::compiled_control`] or was rejected.
+    ///
+    /// The stream is a state id held by the matcher: nothing of this
+    /// memory is used.
+    #[doc(hidden)]
+    pub fn matcher_compiled<'a>(
+        &'a mut self,
+        regex: &'a Regex,
+    ) -> Result<AnyMatcher<'a>, CompiledControlError> {
+        Ok(AnyMatcher::Compiled(CompiledMatcher {
+            regex,
+            stream: CompiledStream::new(regex)?,
+        }))
+    }
+
     /// Create a matcher forced to a specific execution tier.
     ///
     /// Tier 0 = NFA simulator (always available), tiers 1–4 = DFA tiers.
@@ -4236,6 +4311,8 @@ pub enum AnyMatcher<'a> {
     Grouped(GroupedMatcher<'a>),
     /// The experimental sparse counting variant of the grouped NFA.
     Sparse(SparseMatcher<'a>),
+    /// The experimental compiled control variant of the grouped NFA.
+    Compiled(CompiledMatcher<'a>),
 }
 
 impl<'a> AnyMatcher<'a> {
@@ -4265,6 +4342,7 @@ impl<'a> AnyMatcher<'a> {
             Self::Nfa(n) => n.chunk(input),
             Self::Grouped(g) => g.chunk(input),
             Self::Sparse(s) => s.chunk(input),
+            Self::Compiled(c) => c.chunk(input),
         }
     }
 
@@ -4281,6 +4359,7 @@ impl<'a> AnyMatcher<'a> {
             Self::Nfa(n) => n.finish(),
             Self::Grouped(g) => g.finish(),
             Self::Sparse(s) => s.finish(),
+            Self::Compiled(c) => c.finish(),
         }
     }
 
@@ -4295,6 +4374,7 @@ impl<'a> AnyMatcher<'a> {
             Self::Nfa(n) => n.ismatch(),
             Self::Grouped(g) => g.ismatch(),
             Self::Sparse(s) => s.ismatch(),
+            Self::Compiled(c) => c.ismatch(),
         }
     }
 }
@@ -4309,6 +4389,7 @@ impl<'a> fmt::Debug for AnyMatcher<'a> {
             Self::Nfa(n) => f.debug_tuple("AnyMatcher::Nfa").field(n).finish(),
             Self::Grouped(g) => f.debug_tuple("AnyMatcher::Grouped").field(g).finish(),
             Self::Sparse(s) => f.debug_tuple("AnyMatcher::Sparse").field(s).finish(),
+            Self::Compiled(c) => f.debug_tuple("AnyMatcher::Compiled").field(c).finish(),
         }
     }
 }
@@ -4323,6 +4404,7 @@ impl<'a> fmt::Display for AnyMatcher<'a> {
             Self::Nfa(n) => fmt::Display::fmt(n, f),
             Self::Grouped(g) => fmt::Display::fmt(g, f),
             Self::Sparse(s) => fmt::Display::fmt(s, f),
+            Self::Compiled(c) => fmt::Display::fmt(c, f),
         }
     }
 }
@@ -5975,6 +6057,17 @@ mod tests {
 
             // The sparse counting variant, when it admits this build.
             crate::grouped_nfa::sparse::tests::check_match_test_build(
+                pattern,
+                &config(*unroll, *merge),
+                re,
+                &oracle,
+                inputs,
+                &generated,
+                &label,
+            );
+
+            // The compiled control variant, when it admits this build.
+            crate::grouped_nfa::compiled_tests::check_match_test_build(
                 pattern,
                 &config(*unroll, *merge),
                 re,
@@ -17042,6 +17135,9 @@ mod tests {
                 crate::grouped_nfa::sparse::tests::check_match_test_build(
                     pattern, &config, &re, &oracle, &inputs, &generated, &label,
                 );
+                crate::grouped_nfa::compiled_tests::check_match_test_build(
+                    pattern, &config, &re, &oracle, &inputs, &generated, &label,
+                );
                 tier3.finish(pattern);
             }
         }
@@ -17082,6 +17178,15 @@ mod tests {
                     &label,
                 );
                 crate::grouped_nfa::sparse::tests::check_match_test_build(
+                    &pattern,
+                    &config,
+                    &re,
+                    &oracle,
+                    &[],
+                    &haystacks,
+                    &label,
+                );
+                crate::grouped_nfa::compiled_tests::check_match_test_build(
                     &pattern,
                     &config,
                     &re,

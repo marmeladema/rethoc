@@ -640,7 +640,7 @@ fn subsumption_keeps_the_minimal_automaton() {
 }
 
 /// The unique patterns of the CRS corpus (`corpus/owasp-crs`).
-fn crs_patterns() -> Vec<String> {
+pub(super) fn crs_patterns() -> Vec<String> {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../corpus/owasp-crs/patterns.jsonl"

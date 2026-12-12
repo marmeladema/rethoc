@@ -197,6 +197,14 @@ like a next state, and `finish` evaluates the `Shift` tests without
 changing the registers. They stand for the exact stream's provisional
 closures.
 
+Without registers (C1) *certain* is not a flag: a raw state that is
+certain is replaced by the one absorbing `MATCH` state when it is first
+reached. A pass with the next byte unknown holds before every byte and at
+the end of the input (checked for every assertion kind), so nothing that
+follows could change the answer. Minimisation may merge further states
+into `MATCH` (final, and every byte leads to `MATCH`); the stream then
+reports a match earlier than the exact stream, never a different one.
+
 ## 6. Construction
 
 Seven steps. Every loop is bounded by a limit of section 7; exceeding one
@@ -273,6 +281,8 @@ Deterministic limits, not time:
 | Limit | Default to start with | Basis |
 |---|---|---|
 | Raw control states explored | 16,384 | CRS curve below; Hyperscan's DFA threshold is the same value |
+| Raw table entries (raw states × byte classes) | 2^21 | Bounds the construction's transient memory, about 16 bytes an entry at the peak of minimisation (raw table, its inverse and offsets), beside the explored sets; never the binding limit on CRS |
+| Exploration work (nodes closed, consumers fired, words scanned) | 2^25 | Bounds build time; 12 times the largest admitted CRS build |
 | Final control states | 65,535 (`u16` id) | |
 | Table bytes | 4 MiB | states × classes × entry size, plus actions |
 | Outcome combinations per transition | 81 (four live increments) | To be confirmed in C4; rule 932300 has 17 counters |
@@ -293,6 +303,34 @@ Admission on CRS by raw cap, default unrolling (303 patterns):
 worst-case work. The third column is what step 5 could recover. C1 reports
 admission and build time as functions of each limit and confirms or moves
 the defaults.
+
+**C1 measurement** (`crs_report`, release, counter-free plans only, 285 of
+the 303 patterns compile). Default unrolling:
+
+| Raw cap | Admitted | Rejected: counted scopes | Rejected: raw states or work | States p50 / p90 / max | Table bytes p50 / p90 / max / all | Build, admitted | Build, rejected |
+|---|---|---|---|---|---|---|---|
+| 1,024 | 239 | 18 | 28 | 25 / 165 / 695 | 840 / 9,900 / 48,650 / 0.85 MB | 0.08 s | 0.07 s |
+| 4,096 | 252 | 18 | 15 | 28 / 249 / 2,764 | 918 / 13,720 / 221,120 / 1.56 MB | 0.18 s | 0.15 s |
+| 16,384 | 259 | 18 | 8 | 30 / 322 / 5,201 | 972 / 23,088 / 416,080 / 2.52 MB | 0.31 s | 0.45 s |
+| 65,536 | 259 | 18 | 8 | same | same | 0.31 s | 1.59 s |
+
+The times are totals over the corpus; the slowest single build at the
+default cap is 74 ms, a rejection. 227 admitted tables have at most 256
+states. Raising the cap to 65,536 admits nothing more and more than
+triples the cost of the rejections: 16,384 stays. No pattern is rejected
+by the entry, final state or table limits. With unrolling off, 233 are
+admitted at 16,384 (46 wait for counted scopes, C4). The 18 counted
+patterns of the default compilation are the difference from the probe's
+279.
+
+The raw state and entry limits do not bound time by themselves: a step
+costs up to the plan's node count. A pattern of 360 branches that stay
+live on every byte, under states that depend on the last two bytes, was
+admitted after 6.4 s (review of C1). The work limit counts the nodes a
+closure visits, the consumers that fire and the bitmap words scanned; the
+largest admitted CRS build does 2.7 million, the limit is 2^25, and the
+6.4 s pattern is now rejected in about 0.2 s
+(`long_steps_are_rejected_by_the_work_limit`).
 
 ## 8. Runtime
 
@@ -373,7 +411,7 @@ Names describe new work, not existing APIs:
 | Stage | Deliverable | Exit gate |
 |---|---|---|
 | C0 | Probe and CRS numbers (done, section 3) | Limits and staging chosen |
-| C1 | Counter-free plans: steps 1, 2, 4, 6, 7; stream; assertions; end flags; forced only | Agrees with the NFA on everything admitted, whole and byte by byte; CRS report of admission, sizes and build time against each limit |
+| C1 | Counter-free plans: steps 1, 2, 4, 6, 7; stream; assertions; end flags; forced only (done: `grouped_nfa/compiled.rs`, section 7) | Agrees with the NFA on everything admitted, whole and byte by byte; CRS report of admission, sizes and build time against each limit |
 | C1b | Step 5 (subsumption); worth it mainly for a cap above 16,384 or for build time (section 15, claim 3) | Pruned and unpruned builds give the same minimal table on every test pattern both can build |
 | C2 | Tooling: CLI flag, checkers, proptests, fuzz targets, `info`/`dump` | Sweeps and a `fuzz --batch` range clean with the backend listed |
 | C3 | Timing of C1 against Tier 1 (cold and warm) and the grouped NFA; `Scan` if it pays | Decision criteria of section 12 |
