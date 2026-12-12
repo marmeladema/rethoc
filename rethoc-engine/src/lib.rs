@@ -1402,6 +1402,7 @@ impl Regex {
                 Ok(plan) => CompiledControlInfo::Admitted {
                     plan_bytes: plan.heap_bytes(),
                     states: plan.states(),
+                    scan_states: plan.scan_states(),
                     raw_states: plan.raw_states(),
                     work: plan.work(),
                     byte_classes: plan.byte_classes(),

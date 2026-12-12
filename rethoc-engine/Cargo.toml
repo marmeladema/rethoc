@@ -70,6 +70,10 @@ name = "tier1_assertions_compile_limits"
 harness = false
 
 [[bench]]
+name = "compiled_control"
+harness = false
+
+[[bench]]
 name = "tier2"
 harness = false
 
