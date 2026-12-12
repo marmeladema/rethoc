@@ -35,6 +35,10 @@ pub(crate) struct BruteArgs {
     /// of the grouped NFA; patterns it does not admit are rejected
     #[bpaf(long)]
     pub(crate) sparse_counting: bool,
+    /// Check only the NFA and the experimental compiled control variant
+    /// of the grouped NFA; patterns it does not admit are rejected
+    #[bpaf(long)]
+    pub(crate) compiled_control: bool,
     /// Mismatching inputs to print per configuration; stops after the
     /// length where this many were found
     #[bpaf(long, argument("N"), fallback(3), display_fallback)]
@@ -45,6 +49,17 @@ pub(crate) struct BruteArgs {
     /// Pattern to check
     #[bpaf(positional("PATTERN"))]
     pub(crate) pattern: String,
+}
+
+impl BruteArgs {
+    /// The flags that select a backend that is not a tier.
+    pub(crate) fn variant(&self) -> super::Variant {
+        super::Variant::new(
+            self.grouped_nfa,
+            self.sparse_counting,
+            self.compiled_control,
+        )
+    }
 }
 
 /// Run `rethoc brute`; returns the exit code.
@@ -73,12 +88,7 @@ pub(crate) fn run(args: &BruteArgs) -> i32 {
     let mut failures: Vec<Failure> = Vec::new();
     let (mut checked, mut mismatched) = (0usize, 0usize);
     for config in args.compile.check_configs() {
-        let choice = super::TierChoice::new(
-            args.tier,
-            args.skip_tier,
-            args.grouped_nfa,
-            args.sparse_counting,
-        );
+        let choice = super::TierChoice::new(args.tier, args.skip_tier, args.variant());
         let subject = match Subject::compile(pattern, &config, choice, &mut memory) {
             Ok(s) => s,
             Err(e) => {

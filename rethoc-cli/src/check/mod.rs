@@ -20,7 +20,8 @@ use std::fmt;
 use std::sync::OnceLock;
 
 use rethoc_engine::{
-    GroupedNfaError, GroupedNfaMode, MatcherMemory, Regex, RegexConfig, SparseCountingError,
+    CompiledControlError, GroupedNfaError, GroupedNfaMode, MatcherMemory, Regex, RegexConfig,
+    SparseCountingError,
 };
 
 use crate::CompileArgs;
@@ -86,6 +87,48 @@ pub(crate) enum Backend {
     /// (`plans/sparse-counting-sets.md`): never selected automatically,
     /// forced here on what it admits.
     Sparse,
+    /// The experimental compiled control variant of the grouped NFA
+    /// (`plans/compiled-control.md`): never selected automatically, forced
+    /// here on what it admits.
+    Compiled,
+}
+
+/// The flags that select one backend that is not a tier: `--grouped-nfa`,
+/// `--sparse-counting`, `--compiled-control`.  At most one is set once the
+/// command line is checked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Variant {
+    pub(crate) grouped: bool,
+    pub(crate) sparse: bool,
+    pub(crate) compiled: bool,
+}
+
+impl Variant {
+    pub(crate) fn new(grouped: bool, sparse: bool, compiled: bool) -> Self {
+        Self {
+            grouped,
+            sparse,
+            compiled,
+        }
+    }
+
+    /// Whether any of the flags is set.
+    pub(crate) fn any(self) -> bool {
+        self.grouped || self.sparse || self.compiled
+    }
+
+    /// The flag to pass on to a child command, if one is set.
+    pub(crate) fn flag(self) -> Option<&'static str> {
+        if self.grouped {
+            Some("--grouped-nfa")
+        } else if self.sparse {
+            Some("--sparse-counting")
+        } else if self.compiled {
+            Some("--compiled-control")
+        } else {
+            None
+        }
+    }
 }
 
 impl Backend {
@@ -99,12 +142,14 @@ impl fmt::Display for Backend {
             Self::Tier(t) => write!(f, "tier{t}"),
             Self::Grouped => f.write_str("grouped"),
             Self::Sparse => f.write_str("sparse"),
+            Self::Compiled => f.write_str("compiled"),
         }
     }
 }
 
-/// `[0, 3, grouped]`: tiers by number, then the grouped NFA (or its
-/// sparse counting variant, `[0, sparse]`, when that is what is checked).
+/// `[0, 3, grouped]`: tiers by number, then the grouped NFA (or one of its
+/// experimental variants, `[0, sparse]` or `[0, compiled]`, when that is
+/// what is checked).
 pub(crate) fn backend_list(backends: &[Backend]) -> String {
     let names: Vec<String> = backends
         .iter()
@@ -112,6 +157,7 @@ pub(crate) fn backend_list(backends: &[Backend]) -> String {
             Backend::Tier(t) => t.to_string(),
             Backend::Grouped => "grouped".into(),
             Backend::Sparse => "sparse".into(),
+            Backend::Compiled => "compiled".into(),
         })
         .collect();
     format!("[{}]", names.join(", "))
@@ -140,6 +186,7 @@ pub(crate) enum Rejection {
     NotEligible { tier: u8, min_tier: u8 },
     NotAdmitted(GroupedNfaError),
     SparseNotAdmitted(SparseCountingError),
+    CompiledNotAdmitted(CompiledControlError),
 }
 
 impl fmt::Display for Rejection {
@@ -151,6 +198,7 @@ impl fmt::Display for Rejection {
             }
             Self::NotAdmitted(e) => write!(f, "{e}"),
             Self::SparseNotAdmitted(e) => write!(f, "{e}"),
+            Self::CompiledNotAdmitted(e) => write!(f, "{e}"),
         }
     }
 }
@@ -171,20 +219,29 @@ pub(crate) enum TierChoice {
     /// Only the sparse counting variant; a pattern it does not admit is
     /// rejected.
     Sparse,
+    /// Only the compiled control variant; a pattern it does not admit is
+    /// rejected.
+    Compiled,
 }
 
 impl TierChoice {
-    /// From `--tier`, `--skip-tier`, `--grouped-nfa` and
-    /// `--sparse-counting` (the command line is checked for combining them
-    /// before this is called).
-    pub(crate) fn new(only: Option<u8>, skip: Option<u8>, grouped: bool, sparse: bool) -> Self {
-        match (only, skip, grouped, sparse) {
-            (_, _, _, true) => Self::Sparse,
-            (_, _, true, _) => Self::Grouped,
-            (Some(t), _, _, _) => Self::Only(t),
-            (None, Some(t), _, _) => Self::Except(t),
-            (None, None, false, false) => Self::All,
+    /// From `--tier`, `--skip-tier` and the variant flags (the command
+    /// line is checked for combining them before this is called).
+    pub(crate) fn new(only: Option<u8>, skip: Option<u8>, variant: Variant) -> Self {
+        match (only, skip) {
+            _ if variant.compiled => Self::Compiled,
+            _ if variant.sparse => Self::Sparse,
+            _ if variant.grouped => Self::Grouped,
+            (Some(t), _) => Self::Only(t),
+            (None, Some(t)) => Self::Except(t),
+            (None, None) => Self::All,
         }
+    }
+
+    /// Whether the compiled control variant is among the backends to
+    /// check: like the sparse one, only when it was asked for.
+    fn wants_compiled(self) -> bool {
+        self == Self::Compiled
     }
 
     /// Whether the sparse counting variant is among the backends to check:
@@ -216,6 +273,8 @@ pub(crate) struct Subject {
     /// Why the sparse counting variant is not among the backends, when it
     /// was wanted.
     pub(crate) sparse_rejection: Option<SparseCountingError>,
+    /// The same for the compiled control variant.
+    pub(crate) compiled_rejection: Option<CompiledControlError>,
 }
 
 impl Subject {
@@ -235,10 +294,14 @@ impl Subject {
             GroupedNfaMode::Auto
         };
         compiled.sparse_counting = choice.wants_sparse();
+        compiled.compiled_control = choice.wants_compiled();
         let regex = Regex::with_config(pattern, compiled).map_err(Rejection::Compile)?;
         let candidates: Vec<u8> = match choice {
             TierChoice::All => (0..=4).collect(),
-            TierChoice::Only(0) | TierChoice::Grouped | TierChoice::Sparse => vec![0],
+            TierChoice::Only(0)
+            | TierChoice::Grouped
+            | TierChoice::Sparse
+            | TierChoice::Compiled => vec![0],
             TierChoice::Only(t) => vec![0, t],
             TierChoice::Except(skip) => (0..=4).filter(|&t| t == 0 || t != skip).collect(),
         };
@@ -275,15 +338,27 @@ impl Subject {
                 Err(e) => sparse_rejection = Some(e),
             }
         }
+        let mut compiled_rejection = None;
+        if choice.wants_compiled() {
+            match regex.compiled_control_admission() {
+                Ok(()) => backends.push(Backend::Compiled),
+                Err(e) if choice == TierChoice::Compiled => {
+                    return Err(Rejection::CompiledNotAdmitted(e));
+                }
+                Err(e) => compiled_rejection = Some(e),
+            }
+        }
         let mut config = config.clone();
         config.grouped_nfa = GroupedNfaMode::Auto;
         config.sparse_counting = false;
+        config.compiled_control = false;
         Ok(Self {
             config,
             regex,
             backends,
             grouped_rejection,
             sparse_rejection,
+            compiled_rejection,
         })
     }
 
@@ -300,6 +375,9 @@ impl Subject {
             s.push_str(&format!(" ({e})"));
         }
         if let Some(e) = &self.sparse_rejection {
+            s.push_str(&format!(" ({e})"));
+        }
+        if let Some(e) = &self.compiled_rejection {
             s.push_str(&format!(" ({e})"));
         }
         s
@@ -343,6 +421,9 @@ impl Subject {
             Backend::Sparse => memory
                 .matcher_sparse(&self.regex)
                 .expect("sparse counting was checked for admission"),
+            Backend::Compiled => memory
+                .matcher_compiled(&self.regex)
+                .expect("compiled control was checked for admission"),
         };
         match feed {
             Feed::Whole => m.chunk(input),
@@ -589,6 +670,11 @@ mod tests {
         assert_eq!(tiers(p, TierChoice::Only(3)).as_deref(), Ok("[0, 3]"));
         assert_eq!(tiers(p, TierChoice::Grouped).as_deref(), Ok("[0, grouped]"));
         assert_eq!(tiers(p, TierChoice::Sparse).as_deref(), Ok("[0, sparse]"));
+        // Counter-free once unrolled: the compiled control variant runs it.
+        assert_eq!(
+            tiers("(?:a|bb)c+", TierChoice::Compiled).as_deref(),
+            Ok("[0, compiled]")
+        );
         assert!(tiers(p, TierChoice::Only(2)).is_err());
         // A nested counter: not admitted by the grouped NFA.
         let nested = "x((a|aa){2,3}){2,3}z";
@@ -597,6 +683,8 @@ mod tests {
         assert!(rejected.contains("nested"), "{rejected}");
         let rejected = tiers(nested, TierChoice::Sparse).unwrap_err();
         assert!(rejected.contains("sparse counting"), "{rejected}");
+        let rejected = tiers(nested, TierChoice::Compiled).unwrap_err();
+        assert!(rejected.contains("compiled control"), "{rejected}");
         // An unbounded counter: the grouped NFA runs it, its sparse
         // variant does not; only a run that asks for the sparse variant
         // analyses it or mentions it.
@@ -619,20 +707,22 @@ mod tests {
                 .unwrap_err()
                 .contains("unbounded")
         );
+        let none = Variant::default();
+        assert_eq!(TierChoice::new(Some(3), None, none), TierChoice::Only(3));
+        assert_eq!(TierChoice::new(None, Some(3), none), TierChoice::Except(3));
+        assert_eq!(TierChoice::new(None, None, none), TierChoice::All);
         assert_eq!(
-            TierChoice::new(Some(3), None, false, false),
-            TierChoice::Only(3)
-        );
-        assert_eq!(
-            TierChoice::new(None, Some(3), false, false),
-            TierChoice::Except(3)
-        );
-        assert_eq!(TierChoice::new(None, None, false, false), TierChoice::All);
-        assert_eq!(
-            TierChoice::new(None, None, true, false),
+            TierChoice::new(None, None, Variant::new(true, false, false)),
             TierChoice::Grouped
         );
-        assert_eq!(TierChoice::new(None, None, false, true), TierChoice::Sparse);
+        assert_eq!(
+            TierChoice::new(None, None, Variant::new(false, true, false)),
+            TierChoice::Sparse
+        );
+        assert_eq!(
+            TierChoice::new(None, None, Variant::new(false, false, true)),
+            TierChoice::Compiled
+        );
     }
 
     #[test]

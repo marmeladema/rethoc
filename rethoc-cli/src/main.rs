@@ -162,6 +162,10 @@ enum Opts {
         /// grouped NFA and report its admission (selection is unchanged)
         #[bpaf(long)]
         sparse_counting: bool,
+        /// Also build the experimental compiled control variant of the
+        /// grouped NFA and report its admission (selection is unchanged)
+        #[bpaf(long)]
+        compiled_control: bool,
         #[bpaf(external(compile_args))]
         compile: CompileArgs,
         #[bpaf(positional("PATTERN"))]
@@ -192,6 +196,10 @@ enum Opts {
         /// NFA; fails if it does not admit the pattern
         #[bpaf(long)]
         sparse_counting: bool,
+        /// Force the experimental compiled control variant of the grouped
+        /// NFA; fails if it does not admit the pattern
+        #[bpaf(long)]
+        compiled_control: bool,
         /// Print matcher state after each step
         #[bpaf(long)]
         debug: bool,
@@ -216,6 +224,10 @@ enum Opts {
         /// NFA; fails if it does not admit the pattern
         #[bpaf(long)]
         sparse_counting: bool,
+        /// Force the experimental compiled control variant of the grouped
+        /// NFA; fails if it does not admit the pattern
+        #[bpaf(long)]
+        compiled_control: bool,
         /// Print nothing; stop at the first matching line
         #[bpaf(short, long)]
         quiet: bool,
@@ -242,6 +254,10 @@ enum Opts {
         /// grouped NFA and report its admission (selection is unchanged)
         #[bpaf(long)]
         sparse_counting: bool,
+        /// Also build the experimental compiled control variant of the
+        /// grouped NFA and report its admission (selection is unchanged)
+        #[bpaf(long)]
+        compiled_control: bool,
         #[bpaf(external(compile_args))]
         compile: CompileArgs,
         #[bpaf(positional("PATTERN"))]
@@ -282,18 +298,24 @@ fn validate_tier(tier: Option<u8>) {
     }
 }
 
-/// Exit with a usage error if `--grouped-nfa` or `--sparse-counting` is
-/// combined with a tier selection, or with each other: each selects one
-/// backend that is not a tier.
-fn validate_grouped(grouped: bool, sparse: bool, tier: Option<u8>, skip_tier: Option<u8>) {
-    for (flag, set) in [("--grouped-nfa", grouped), ("--sparse-counting", sparse)] {
+/// Exit with a usage error if `--grouped-nfa`, `--sparse-counting` or
+/// `--compiled-control` is combined with a tier selection, or with each
+/// other: each selects one backend that is not a tier.
+fn validate_grouped(variant: check::Variant, tier: Option<u8>, skip_tier: Option<u8>) {
+    let flags = [
+        ("--grouped-nfa", variant.grouped),
+        ("--sparse-counting", variant.sparse),
+        ("--compiled-control", variant.compiled),
+    ];
+    for (flag, set) in flags {
         if set && (tier.is_some() || skip_tier.is_some()) {
             eprintln!("error: {flag} cannot be combined with --tier or --skip-tier");
             process::exit(check::EXIT_USAGE);
         }
     }
-    if grouped && sparse {
-        eprintln!("error: --grouped-nfa cannot be combined with --sparse-counting");
+    let set: Vec<&str> = flags.iter().filter(|f| f.1).map(|f| f.0).collect();
+    if set.len() > 1 {
+        eprintln!("error: {} cannot be combined with {}", set[0], set[1]);
         process::exit(check::EXIT_USAGE);
     }
 }
@@ -307,17 +329,20 @@ enum Forced {
     Grouped,
     /// The experimental sparse counting variant of the grouped NFA.
     Sparse,
+    /// The experimental compiled control variant of the grouped NFA.
+    Compiled,
 }
 
 impl Forced {
-    /// From `--tier`, `--grouped-nfa` and `--sparse-counting`, already
-    /// checked for combining them.
-    fn new(tier: Option<u8>, grouped: bool, sparse: bool) -> Self {
-        match (tier, grouped, sparse) {
-            (Some(t), _, _) => Self::Tier(t),
-            (None, true, _) => Self::Grouped,
-            (None, false, true) => Self::Sparse,
-            (None, false, false) => Self::Auto,
+    /// From `--tier` and the variant flags, already checked for combining
+    /// them.
+    fn new(tier: Option<u8>, variant: check::Variant) -> Self {
+        match tier {
+            Some(t) => Self::Tier(t),
+            None if variant.grouped => Self::Grouped,
+            None if variant.sparse => Self::Sparse,
+            None if variant.compiled => Self::Compiled,
+            None => Self::Auto,
         }
     }
 
@@ -326,6 +351,7 @@ impl Forced {
         match self {
             Self::Grouped => config.grouped_nfa = GroupedNfaMode::Always,
             Self::Sparse => config.sparse_counting = true,
+            Self::Compiled => config.compiled_control = true,
             Self::Auto | Self::Tier(_) => {}
         }
     }
@@ -342,6 +368,7 @@ impl Forced {
             Self::Tier(tier) => memory.matcher_for_tier(regex, tier),
             Self::Grouped => memory.matcher_grouped(regex).map_err(|e| e.to_string()),
             Self::Sparse => memory.matcher_sparse(regex).map_err(|e| e.to_string()),
+            Self::Compiled => memory.matcher_compiled(regex).map_err(|e| e.to_string()),
         }
     }
 }
@@ -406,7 +433,7 @@ fn run_dump(pattern: &str, config: RegexConfig, format: Format, dfa: bool) {
 }
 
 /// `match`: automatic selection, or a forced tier, the grouped NFA or
-/// its sparse counting variant.
+/// one of its experimental variants.
 fn run_match(
     pattern: &str,
     inputs: &[String],
@@ -428,6 +455,7 @@ fn run_match(
         Forced::Tier(t) => eprintln!("tier: {t} (forced)"),
         Forced::Grouped => eprintln!("engine: grouped (forced)"),
         Forced::Sparse => eprintln!("engine: sparse (forced, experimental)"),
+        Forced::Compiled => eprintln!("engine: compiled control (forced, experimental)"),
         Forced::Auto => eprintln!("engine: {} (automatic)", regex.engine()),
     }
     // A forced engine that cannot run the pattern is an error, before any
@@ -444,6 +472,9 @@ fn run_match(
     }
     if let Some(s) = &info.sparse_counting {
         eprintln!("sparse counting: {s}");
+    }
+    if let Some(c) = &info.compiled_control {
+        eprintln!("compiled control: {c}");
     }
     eprintln!();
 
@@ -577,6 +608,7 @@ fn main() {
             format,
             grouped_nfa,
             sparse_counting,
+            compiled_control,
             compile,
             pattern,
         } => {
@@ -585,6 +617,7 @@ fn main() {
                 config.grouped_nfa = GroupedNfaMode::Always;
             }
             config.sparse_counting = sparse_counting;
+            config.compiled_control = compiled_control;
             run_info(&pattern, config, format)
         }
         Opts::Dot { compile, pattern } => run_dot(&pattern, compile.config()),
@@ -593,13 +626,15 @@ fn main() {
             tier,
             grouped_nfa,
             sparse_counting,
+            compiled_control,
             debug,
             compile,
             pattern,
             inputs,
         } => {
+            let variant = check::Variant::new(grouped_nfa, sparse_counting, compiled_control);
             validate_tier(tier);
-            validate_grouped(grouped_nfa, sparse_counting, tier, None);
+            validate_grouped(variant, tier, None);
             if chunk_size == Some(0) {
                 eprintln!("error: --chunk-size must be > 0");
                 process::exit(check::EXIT_USAGE);
@@ -608,7 +643,7 @@ fn main() {
                 &pattern,
                 &inputs,
                 chunk_size,
-                Forced::new(tier, grouped_nfa, sparse_counting),
+                Forced::new(tier, variant),
                 compile.config(),
                 debug,
             )
@@ -617,19 +652,21 @@ fn main() {
             tier,
             grouped_nfa,
             sparse_counting,
+            compiled_control,
             quiet,
             compile,
             pattern,
             file,
         } => {
+            let variant = check::Variant::new(grouped_nfa, sparse_counting, compiled_control);
             validate_tier(tier);
-            validate_grouped(grouped_nfa, sparse_counting, tier, None);
+            validate_grouped(variant, tier, None);
             run_grep(
                 &pattern,
                 file.as_deref(),
                 compile.config(),
                 quiet,
-                Forced::new(tier, grouped_nfa, sparse_counting),
+                Forced::new(tier, variant),
             )
         }
         Opts::Dump {
@@ -637,6 +674,7 @@ fn main() {
             dfa,
             grouped_nfa,
             sparse_counting,
+            compiled_control,
             compile,
             pattern,
         } => {
@@ -645,38 +683,29 @@ fn main() {
                 config.grouped_nfa = GroupedNfaMode::Always;
             }
             config.sparse_counting = sparse_counting;
+            config.compiled_control = compiled_control;
             run_dump(&pattern, config, format, dfa)
         }
         Opts::Brute(args) => {
             validate_tier(args.tier);
             validate_skip_tier(args.tier, args.skip_tier);
-            validate_grouped(
-                args.grouped_nfa,
-                args.sparse_counting,
-                args.tier,
-                args.skip_tier,
-            );
+            validate_grouped(args.variant(), args.tier, args.skip_tier);
             process::exit(check::brute::run(&args))
         }
         Opts::Fuzz(args) => {
             validate_tier(args.tier);
-            validate_grouped(args.grouped_nfa, args.sparse_counting, args.tier, None);
+            validate_grouped(args.variant(), args.tier, None);
             process::exit(check::fuzz::run(&args))
         }
         Opts::Shrink(args) => {
             validate_tier(args.tier);
-            validate_grouped(args.grouped_nfa, args.sparse_counting, args.tier, None);
+            validate_grouped(args.variant(), args.tier, None);
             process::exit(check::shrink::run(&args))
         }
         Opts::Sweep(args) => {
             validate_tier(args.tier);
             validate_skip_tier(args.tier, args.skip_tier);
-            validate_grouped(
-                args.grouped_nfa,
-                args.sparse_counting,
-                args.tier,
-                args.skip_tier,
-            );
+            validate_grouped(args.variant(), args.tier, args.skip_tier);
             process::exit(check::sweep::run(&args))
         }
     }

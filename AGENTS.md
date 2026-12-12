@@ -90,8 +90,10 @@ is done at compile time, into a minimised table; a stream is one state id
 whose construction stays within its limits (16,384 raw states).
 `RegexConfig::compiled_control` requests it;
 `MatcherMemory::matcher_compiled()` and `CompiledStream` force it, and
-never fall back.  `match_tests!` runs it on every build it admits; the
-proptests, fuzz targets and checking commands do not know it yet.
+never fall back.  `match_tests!`, the proptests and the cargo-fuzz targets
+run it on everything it admits; the checking commands do with
+`--compiled-control`.  Its `ismatch()` can be true one step before the
+other engines' (the match is already certain); `finish()` always agrees.
 
 Repetitions are unrolled up to `max_unroll_states` and same-body
 repetitions merged, so a pattern may need counters only with unrolling or
@@ -161,6 +163,8 @@ cargo run --release -- match --grouped-nfa --debug --chunk-size 1 '<pattern>' '<
 cargo run --release -- info --grouped-nfa '<pattern>'  # selected engine, grouped admission, plan and stream sizes
 cargo run --release -- match --sparse-counting --debug --chunk-size 1 '<pattern>' '<input>'  # sparse rows per step
 cargo run --release -- info --sparse-counting '<pattern>'  # sparse admission, row capacities, sizes
+cargo run --release -- match --compiled-control --debug --chunk-size 1 '<pattern>' '<input>'  # compiled control state per step
+cargo run --release -- dump --compiled-control '<pattern>'  # compiled control admission and table
 ```
 
 `--debug` prints matcher state after every chunk. Run the same input with
@@ -177,6 +181,8 @@ when it does not), each fed whole and byte by byte. `--grouped-nfa`
 checks only the NFA and the grouped NFA. The experimental sparse counting
 variant is checked only on request: `--sparse-counting` checks the NFA and
 that variant (`sparse`), and nothing else compiles its analysis.
+`--compiled-control` does the same for the compiled control variant
+(`compiled`).
 Unless given `--unroll-limit` or `--no-merge`, they compile each pattern
 three ways: default, unrolling off, unrolling and merging off. Inputs are
 read and printed with byte escapes (`\n`, `\xNN`), and every mismatch

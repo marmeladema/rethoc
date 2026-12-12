@@ -999,6 +999,16 @@ impl Regex {
         }
     }
 
+    /// Experimental: feed `input` whole to a fresh compiled control stream
+    /// and finish it; `None` if this regex cannot run on it.  For the
+    /// differential harnesses.
+    #[doc(hidden)]
+    pub fn compiled_is_match(&self, input: &[u8]) -> Option<bool> {
+        let mut stream = CompiledStream::new(self).ok()?;
+        stream.chunk(self, input);
+        Some(stream.finish(self))
+    }
+
     /// Whether this regex can run on the compiled control variant, and why
     /// not.
     #[doc(hidden)]

@@ -16184,6 +16184,7 @@ mod tests {
         let mut builder = RegexBuilder::default();
         builder.config_mut().grouped_nfa = GroupedNfaMode::Always;
         builder.config_mut().sparse_counting = true;
+        builder.config_mut().compiled_control = true;
         let re = match builder.build(&hir) {
             Ok(r) => r,
             Err(_) => return,
@@ -16273,6 +16274,15 @@ mod tests {
                     &input[..input.len().min(80)]
                 );
             }
+            // Its compiled control variant, when it admits the pattern.
+            if let Some(compiled) = re.compiled_is_match(input) {
+                assert_eq!(
+                    compiled,
+                    expected,
+                    "compiled control mismatch for pattern `{pattern}` on input {:?}",
+                    &input[..input.len().min(80)]
+                );
+            }
         }
 
         // Second pass: recompile with unrolling disabled to exercise
@@ -16333,6 +16343,15 @@ mod tests {
                         sparse,
                         expected,
                         "sparse counting mismatch for pattern `{pattern}` on input {:?}",
+                        &input[..input.len().min(80)]
+                    );
+                }
+                // Its compiled control variant, when it admits the pattern.
+                if let Some(compiled) = re_no_unroll.compiled_is_match(input) {
+                    assert_eq!(
+                        compiled,
+                        expected,
+                        "compiled control mismatch for pattern `{pattern}` on input {:?}",
                         &input[..input.len().min(80)]
                     );
                 }
@@ -16398,6 +16417,7 @@ mod tests {
             let mut builder = RegexBuilder::default();
             builder.config_mut().grouped_nfa = GroupedNfaMode::Always;
             builder.config_mut().sparse_counting = true;
+            builder.config_mut().compiled_control = true;
             let re = match builder.build(&hir) {
                 Ok(r) => r,
                 Err(_) => return Ok(()),
@@ -16438,6 +16458,14 @@ mod tests {
                     assert_eq!(
                         sparse, nfa_result,
                         "sparse counting mismatch for pattern `{pattern}` on input {:?}",
+                        &input[..input.len().min(80)]
+                    );
+                }
+                // Its compiled control variant, when it admits the pattern.
+                if let Some(compiled) = re.compiled_is_match(input) {
+                    assert_eq!(
+                        compiled, nfa_result,
+                        "compiled control mismatch for pattern `{pattern}` on input {:?}",
                         &input[..input.len().min(80)]
                     );
                 }

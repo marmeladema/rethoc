@@ -87,6 +87,10 @@ pub(crate) struct SweepArgs {
     /// of the grouped NFA; patterns it does not admit are rejected
     #[bpaf(long)]
     pub(crate) sparse_counting: bool,
+    /// Check only the NFA and the experimental compiled control variant
+    /// of the grouped NFA; patterns it does not admit are rejected
+    #[bpaf(long)]
+    pub(crate) compiled_control: bool,
     /// Longest input to try, instead of the family's own length (a
     /// shorter one for a quick pass, e.g. with a debug build)
     #[bpaf(long, argument("N"))]
@@ -103,22 +107,27 @@ pub(crate) struct SweepArgs {
 }
 
 impl SweepArgs {
+    /// The flags that select a backend that is not a tier.
+    pub(crate) fn variant(&self) -> super::Variant {
+        super::Variant::new(
+            self.grouped_nfa,
+            self.sparse_counting,
+            self.compiled_control,
+        )
+    }
+}
+
+impl SweepArgs {
     /// Apply the family's default only when no backend selector was supplied.
     fn choice(&self) -> TierChoice {
         if matches!(self.family, Family::Tier1Assert)
             && self.tier.is_none()
             && self.skip_tier.is_none()
-            && !self.grouped_nfa
-            && !self.sparse_counting
+            && !self.variant().any()
         {
             TierChoice::Only(1)
         } else {
-            TierChoice::new(
-                self.tier,
-                self.skip_tier,
-                self.grouped_nfa,
-                self.sparse_counting,
-            )
+            TierChoice::new(self.tier, self.skip_tier, self.variant())
         }
     }
 }
@@ -177,6 +186,7 @@ impl SweepRun {
             }
             TierChoice::Grouped => self.args.insert(1, "--grouped-nfa".into()),
             TierChoice::Sparse => self.args.insert(1, "--sparse-counting".into()),
+            TierChoice::Compiled => self.args.insert(1, "--compiled-control".into()),
         }
     }
 }
@@ -616,6 +626,7 @@ mod tests {
             (&["--skip-tier", "3"], TierChoice::Except(3)),
             (&["--grouped-nfa"], TierChoice::Grouped),
             (&["--sparse-counting"], TierChoice::Sparse),
+            (&["--compiled-control"], TierChoice::Compiled),
         ];
         for &(selectors, expected) in cases {
             let args = parse_sweep(selectors, "tier1-assert");
@@ -623,12 +634,7 @@ mod tests {
             run.configure(args.max_len, args.choice(), args.decompose_unbounded);
             let child = parse_child(&run);
             assert_eq!(
-                TierChoice::new(
-                    child.tier,
-                    child.skip_tier,
-                    child.grouped_nfa,
-                    child.sparse_counting
-                ),
+                TierChoice::new(child.tier, child.skip_tier, child.variant()),
                 expected,
                 "selectors={selectors:?}",
             );

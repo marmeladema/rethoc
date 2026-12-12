@@ -27,6 +27,10 @@ pub(crate) struct ShrinkArgs {
     /// of the grouped NFA; patterns it does not admit are rejected
     #[bpaf(long)]
     pub(crate) sparse_counting: bool,
+    /// Check only the NFA and the experimental compiled control variant
+    /// of the grouped NFA; patterns it does not admit are rejected
+    #[bpaf(long)]
+    pub(crate) compiled_control: bool,
     /// Without --unroll-limit/--no-merge, use the first of the three
     /// standard configurations where the input mismatches
     #[bpaf(external(compile_args))]
@@ -37,6 +41,17 @@ pub(crate) struct ShrinkArgs {
     /// Mismatching input, with byte escapes
     #[bpaf(positional("INPUT"))]
     pub(crate) input: String,
+}
+
+impl ShrinkArgs {
+    /// The flags that select a backend that is not a tier.
+    pub(crate) fn variant(&self) -> super::Variant {
+        super::Variant::new(
+            self.grouped_nfa,
+            self.sparse_counting,
+            self.compiled_control,
+        )
+    }
 }
 
 /// Run `rethoc shrink`; returns the exit code (1 when a smaller
@@ -70,7 +85,7 @@ pub(crate) fn run(args: &ShrinkArgs) -> i32 {
         match Subject::compile(
             pattern,
             &config,
-            super::TierChoice::new(args.tier, None, args.grouped_nfa, args.sparse_counting),
+            super::TierChoice::new(args.tier, None, args.variant()),
             &mut memory,
         ) {
             Ok(s) => {
@@ -166,6 +181,7 @@ pub(crate) fn run(args: &ShrinkArgs) -> i32 {
             Backend::Tier(t) => cmd.extend(["--tier".into(), t.to_string()]),
             Backend::Grouped => cmd.push("--grouped-nfa".into()),
             Backend::Sparse => cmd.push("--sparse-counting".into()),
+            Backend::Compiled => cmd.push("--compiled-control".into()),
         }
         cmd.extend(config_args(&subject.config));
         if pattern.starts_with('-') || input.starts_with(b"-") {
