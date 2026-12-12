@@ -493,7 +493,7 @@ pub(crate) fn fixture_regex(states: Vec<State>, num_counters: usize) -> Regex {
         structure.as_ref().map_err(|r| *r),
         &super::sparse::SparseLimits::DEFAULT,
     );
-    re.grouped_nfa = super::GroupedNfa::new(Some(analysis), Some(sparse));
+    re.grouped_nfa = super::GroupedNfa::new(Some(analysis), Some(sparse), None);
     re
 }
 

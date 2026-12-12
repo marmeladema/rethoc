@@ -32,6 +32,10 @@
 //! its rows hold a few representative counts instead of all of them.  It
 //! is only ever forced ([`SparseStream`]).
 //!
+//! [`compiled`] is another experimental variant: it does the stepping of
+//! the plan at compile time, into a table, and its stream is one state id.
+//! It is only ever forced too ([`CompiledStream`]).
+//!
 //! Admitted graphs ([`analysis`]): every reachable state has one incoming
 //! scope (outside, or inside exactly one counter), the zero-width graph is
 //! acyclic, the frontier fits the word budget, and every assertion is of a
@@ -61,6 +65,7 @@
 
 mod analysis;
 mod bitmap;
+pub(crate) mod compiled;
 mod exact;
 pub(crate) mod sparse;
 pub mod stats;
@@ -73,6 +78,7 @@ pub use analysis::Rejection;
 #[cfg(test)]
 pub(crate) use analysis::analyze;
 pub(crate) use analysis::{Limits, Scope, layout, structure};
+pub use compiled::{CompiledControlError, CompiledMatcher, CompiledRejection, CompiledStream};
 pub use exact::{GroupedMatcher, GroupedScratch, GroupedStream, Sweep};
 pub use sparse::{SparseMatcher, SparseRejection, SparseScratch, SparseStream};
 
@@ -399,34 +405,42 @@ impl fmt::Display for GroupedNfaPlan {
 pub(crate) enum GroupedNfa {
     Admitted(GroupedNfaPlan),
     Rejected(Rejection),
-    /// Compiled with the experimental
-    /// [`RegexConfig::sparse_counting`](crate::RegexConfig::sparse_counting):
-    /// both analyses, behind one more box so that this enum, and with it
-    /// every regex compiled without the experiment, is what it is without
-    /// it.
-    WithSparse(Box<WithSparse>),
+    /// Compiled with an experimental variant
+    /// ([`RegexConfig::sparse_counting`](crate::RegexConfig::sparse_counting),
+    /// [`RegexConfig::compiled_control`](crate::RegexConfig::compiled_control)):
+    /// every outcome, behind one more box so that this enum, and with it
+    /// every regex compiled without an experiment, is what it is without
+    /// them.
+    WithExperiments(Box<Experiments>),
 }
 
-/// The analyses of a regex compiled with the sparse counting experiment.
+/// The analyses of a regex compiled with an experimental variant.
 #[derive(Debug)]
-pub(crate) struct WithSparse {
+pub(crate) struct Experiments {
     /// The exact grouped analysis, when it ran too.
     exact: Option<Result<GroupedNfaPlan, Rejection>>,
-    sparse: Result<sparse::SparsePlan, SparseRejection>,
+    /// The sparse counting analysis, when it was requested.
+    sparse: Option<Result<sparse::SparsePlan, SparseRejection>>,
+    /// The compiled control construction, when it was requested.
+    compiled: Option<Result<Box<compiled::CompiledPlan>, CompiledRejection>>,
 }
 
 impl GroupedNfa {
-    /// Store the outcomes of the analyses that ran: `None` when neither
-    /// did.
+    /// Store the outcomes of the analyses that ran: `None` when none did.
     pub(crate) fn new(
         exact: Option<Result<GroupedNfaPlan, Rejection>>,
         sparse: Option<Result<sparse::SparsePlan, SparseRejection>>,
+        compiled: Option<Result<Box<compiled::CompiledPlan>, CompiledRejection>>,
     ) -> Option<Box<Self>> {
-        Some(Box::new(match (exact, sparse) {
-            (None, None) => return None,
-            (Some(Ok(plan)), None) => GroupedNfa::Admitted(plan),
-            (Some(Err(rejection)), None) => GroupedNfa::Rejected(rejection),
-            (exact, Some(sparse)) => GroupedNfa::WithSparse(Box::new(WithSparse { exact, sparse })),
+        Some(Box::new(match (exact, sparse, compiled) {
+            (None, None, None) => return None,
+            (Some(Ok(plan)), None, None) => GroupedNfa::Admitted(plan),
+            (Some(Err(rejection)), None, None) => GroupedNfa::Rejected(rejection),
+            (exact, sparse, compiled) => GroupedNfa::WithExperiments(Box::new(Experiments {
+                exact,
+                sparse,
+                compiled,
+            })),
         }))
     }
 
@@ -436,14 +450,28 @@ impl GroupedNfa {
         match self {
             GroupedNfa::Admitted(plan) => Some(Ok(plan)),
             GroupedNfa::Rejected(rejection) => Some(Err(*rejection)),
-            GroupedNfa::WithSparse(both) => both.exact.as_ref().map(|e| e.as_ref().map_err(|r| *r)),
+            GroupedNfa::WithExperiments(all) => {
+                all.exact.as_ref().map(|e| e.as_ref().map_err(|r| *r))
+            }
         }
     }
 
     /// The sparse counting analysis, likewise.
     pub(crate) fn sparse(&self) -> Option<Result<&sparse::SparsePlan, SparseRejection>> {
         match self {
-            GroupedNfa::WithSparse(both) => Some(both.sparse.as_ref().map_err(|r| *r)),
+            GroupedNfa::WithExperiments(all) => {
+                all.sparse.as_ref().map(|s| s.as_ref().map_err(|r| *r))
+            }
+            _ => None,
+        }
+    }
+
+    /// The compiled control construction, likewise.
+    pub(crate) fn compiled(&self) -> Option<Result<&compiled::CompiledPlan, CompiledRejection>> {
+        match self {
+            GroupedNfa::WithExperiments(all) => {
+                all.compiled.as_ref().map(|c| c.as_deref().map_err(|r| *r))
+            }
             _ => None,
         }
     }
@@ -454,20 +482,34 @@ impl GroupedNfa {
             .and_then(Result::ok)
             .map_or(0, GroupedNfaPlan::heap_bytes)
             + self.sparse_bytes()
+            + self.compiled_bytes()
     }
 
     /// Of [`heap_bytes`](Self::heap_bytes), what the sparse counting
-    /// experiment holds: its box and its plan.
+    /// experiment holds: the experiments' box and its plan.
     pub(crate) fn sparse_bytes(&self) -> usize {
-        match self {
-            GroupedNfa::WithSparse(both) => {
-                size_of::<WithSparse>()
-                    + both
-                        .sparse
-                        .as_ref()
-                        .map_or(0, sparse::SparsePlan::heap_bytes)
+        match self.sparse() {
+            Some(sparse) => {
+                size_of::<Experiments>() + sparse.map_or(0, sparse::SparsePlan::heap_bytes)
             }
-            _ => 0,
+            None => 0,
+        }
+    }
+
+    /// Of [`heap_bytes`](Self::heap_bytes), what the compiled control
+    /// experiment holds: its plan, and the experiments' box unless sparse
+    /// counting accounts for it.
+    pub(crate) fn compiled_bytes(&self) -> usize {
+        match self.compiled() {
+            Some(compiled) => {
+                let boxed = if self.sparse().is_some() {
+                    0
+                } else {
+                    size_of::<Experiments>()
+                };
+                boxed + compiled.map_or(0, compiled::CompiledPlan::heap_bytes)
+            }
+            None => 0,
         }
     }
 }
@@ -592,6 +634,8 @@ impl Regex {
 pub(crate) mod assertion_tests;
 #[cfg(test)]
 mod compiled_control_tests;
+#[cfg(test)]
+pub(crate) mod compiled_tests;
 #[cfg(test)]
 mod selection_tests;
 #[cfg(test)]
