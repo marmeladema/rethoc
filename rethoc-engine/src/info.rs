@@ -192,6 +192,8 @@ pub enum CompiledControlInfo {
         plan_bytes: usize,
         /// States of the table.
         states: usize,
+        /// States the stream scans for instead of stepping through.
+        scan_states: usize,
         /// States explored before minimisation.
         raw_states: usize,
         /// Work of the exploration, in the unit of its limit.
@@ -319,13 +321,14 @@ impl fmt::Display for CompiledControlInfo {
             Self::Admitted {
                 plan_bytes,
                 states,
+                scan_states,
                 raw_states,
                 work,
                 byte_classes,
                 stream_bytes,
             } => write!(
                 f,
-                "admitted, {states} states (from {raw_states} raw, {work} steps), {byte_classes} byte \
+                "admitted, {states} states ({scan_states} scanned; from {raw_states} raw, {work} steps), {byte_classes} byte \
                  classes; plan {plan_bytes} bytes, stream {stream_bytes} bytes"
             ),
             Self::Rejected { reason } => write!(f, "rejected: {reason}"),

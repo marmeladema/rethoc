@@ -37,7 +37,10 @@
 //! 4. Equivalent raw states are merged (Hopcroft's algorithm).  The states
 //!    from which no match can follow become the one `DEAD` state.
 //!
-//! A stream stops reading at `MATCH` and at `DEAD`.
+//! A stream stops reading at `MATCH` and at `DEAD`.  In a *scan state*,
+//! one that every byte but a few keeps (up to three, a range, or up to
+//! eight), it looks for these bytes instead of stepping: the idle stretches of a pattern
+//! that starts with a literal cost what a prefilter does.
 
 use std::cell::Cell;
 use std::fmt;
@@ -46,7 +49,24 @@ use std::sync::OnceLock;
 use super::analysis::Rejection;
 use super::exact::accepts;
 use super::{GroupedNfaPlan, Op, Scope, Succ};
+use crate::memclass::{MemclassTable, memclass};
+use crate::memrange::memrange;
 use crate::{AssertEval, AssertKind, ByteClassBits, ByteMap, Regex, State, StateIdx};
+
+/// A scan needs at least this many bytes ahead.
+const SCAN_MIN: usize = 16;
+/// A scan that finds its byte nearer than this has not paid for itself:
+/// about the table steps that one search costs.
+const SCAN_CLOSE: usize = 4;
+/// After this many scans in a row that have not paid for themselves,
+/// [`SCAN_PAUSE`] bytes are stepped through without scanning: where the
+/// bytes a scan state waits for are frequent, the table is faster than
+/// looking for them.
+const SCAN_NEAR: u32 = 8;
+/// The widest range of bytes worth looking for: a state that a wider one
+/// leaves is seldom kept for long.
+const SCAN_RANGE: usize = 64;
+const SCAN_PAUSE: usize = 128;
 
 /// The state of a stream that has matched: every byte keeps it.
 const MATCH: u16 = 0;
@@ -70,7 +90,8 @@ pub(crate) struct CompiledLimits {
     /// Work of the exploration, which bounds its time: nodes visited by
     /// the closures, consumers fired, and bitmap words scanned.
     pub(crate) max_work: u64,
-    /// States of the final table; ids are `u16`.
+    /// States of the final table; ids are `u16` (a table entry is an id
+    /// shifted to its row's index, in a `u32`).
     pub(crate) max_states: usize,
     /// Bytes of the final table.
     pub(crate) max_table_bytes: usize,
@@ -163,13 +184,22 @@ impl std::error::Error for CompiledControlError {}
 pub(crate) struct CompiledPlan {
     /// Byte class of every byte.
     classes: [u8; 256],
-    /// Byte classes: the columns of `next`.
+    /// Byte classes: the columns of `next` that are used.
     stride: usize,
-    /// `next[state * stride + class]`.  Rows [`MATCH`] and [`DEAD`] are
-    /// always there, and loop.
-    next: Box<[u16]>,
+    /// A row of `next` has `1 << shift` entries, at least `stride`.
+    shift: u32,
+    /// `next[(state << shift) + class]` is the next state, shifted like
+    /// an index already: a step is one addition and one load.  Rows
+    /// [`MATCH`] and [`DEAD`] are always there, and loop.
+    next: Box<[u32]>,
     /// Bit `state`: finishing in this state is a match.
     finals: Box<[u64]>,
+    /// The states from 2 to `scan_end` are *scan states*: every byte but
+    /// a few keeps the stream in them, so the stream looks for those
+    /// bytes instead of stepping.
+    scan_end: u16,
+    /// For each scan state, the bytes that leave it.
+    needles: Box<[Needles]>,
     /// State of a fresh stream.
     start: u16,
     /// Raw states explored (a statistic of the construction).
@@ -181,7 +211,12 @@ pub(crate) struct CompiledPlan {
 impl CompiledPlan {
     /// States, `MATCH` and `DEAD` included.
     pub(crate) fn states(&self) -> usize {
-        self.next.len() / self.stride
+        self.next.len() >> self.shift
+    }
+
+    /// States that are scanned for instead of stepped through.
+    pub(crate) fn scan_states(&self) -> usize {
+        self.needles.len()
     }
 
     /// Byte classes.
@@ -196,7 +231,7 @@ impl CompiledPlan {
 
     /// Bytes of the table: `next`.
     pub(crate) fn table_bytes(&self) -> usize {
-        self.next.len() * size_of::<u16>()
+        self.next.len() * size_of::<u32>()
     }
 
     /// Work the exploration did, in the unit of its limit.
@@ -206,7 +241,10 @@ impl CompiledPlan {
 
     /// Heap bytes of the plan: the boxed struct and its arrays.
     pub(crate) fn heap_bytes(&self) -> usize {
-        size_of::<Self>() + self.table_bytes() + self.finals.len() * size_of::<u64>()
+        size_of::<Self>()
+            + self.table_bytes()
+            + self.finals.len() * size_of::<u64>()
+            + self.needles.len() * size_of::<Needles>()
     }
 
     /// Bytes of one stream.
@@ -225,6 +263,7 @@ impl fmt::Debug for CompiledPlan {
         f.debug_struct("CompiledPlan")
             .field("states", &self.states())
             .field("byte_classes", &self.stride)
+            .field("scan_states", &self.scan_states())
             .field("start", &self.start)
             .field("raw_states", &self.raw_states)
             .field("work", &self.work)
@@ -237,10 +276,12 @@ impl fmt::Display for CompiledPlan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(
             f,
-            "  states: {} (from {} raw, {} steps), byte classes: {}, start {}, table {} bytes",
+            "  states: {} (from {} raw, {} steps), {} scanned, byte classes: {}, start {}, \
+             table {} bytes",
             self.states(),
             self.raw_states,
             self.work,
+            self.scan_states(),
             self.stride,
             self.start,
             self.table_bytes()
@@ -262,11 +303,19 @@ impl fmt::Display for CompiledPlan {
             } else {
                 ""
             };
-            writeln!(
+            let row = s << self.shift;
+            write!(
                 f,
                 "    {s}{name}{flag}: {:?}",
-                &self.next[s * self.stride..(s + 1) * self.stride]
+                self.next[row..row + self.stride]
+                    .iter()
+                    .map(|t| t >> self.shift)
+                    .collect::<Vec<u32>>()
             )?;
+            if let Some(needles) = s.checked_sub(2).and_then(|i| self.needles.get(i)) {
+                write!(f, " scan for {needles}")?;
+            }
+            writeln!(f)?;
         }
         Ok(())
     }
@@ -275,6 +324,74 @@ impl fmt::Display for CompiledPlan {
 // ---------------------------------------------------------------------------
 // Construction
 // ---------------------------------------------------------------------------
+
+/// The bytes that leave a scan state, by how they are looked for.
+#[derive(Clone, Copy, Debug)]
+enum Needles {
+    /// One, two or three bytes (`memchr`): their number, then the bytes.
+    Bytes([u8; 4]),
+    /// A range of bytes (`memrange`).
+    Range(u8, u8),
+    /// Up to eight bytes (`memclass`).
+    Class(MemclassTable, [u8; 8], u8),
+}
+
+impl Needles {
+    /// For the set `leaves` of bytes, if it is one that can be looked
+    /// for.
+    fn new(leaves: &[bool; 256]) -> Option<Self> {
+        let bytes: Vec<u8> = (0..=255u8).filter(|&b| leaves[b as usize]).collect();
+        let (&lo, &hi) = (bytes.first()?, bytes.last()?);
+        if bytes.len() <= 3 {
+            let mut found = [bytes.len() as u8, 0, 0, 0];
+            found[1..=bytes.len()].copy_from_slice(&bytes);
+            Some(Self::Bytes(found))
+        } else if usize::from(hi - lo) + 1 == bytes.len() && bytes.len() <= SCAN_RANGE {
+            Some(Self::Range(lo, hi))
+        } else if bytes.len() <= 8 {
+            let mut list = [0u8; 8];
+            list[..bytes.len()].copy_from_slice(&bytes);
+            Some(Self::Class(
+                MemclassTable::new(&bytes),
+                list,
+                bytes.len() as u8,
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// The first of the bytes in `haystack`.
+    #[inline]
+    fn find(&self, haystack: &[u8]) -> Option<usize> {
+        match *self {
+            Self::Bytes([1, a, ..]) => memchr::memchr(a, haystack),
+            Self::Bytes([2, a, b, _]) => memchr::memchr2(a, b, haystack),
+            Self::Bytes([_, a, b, c]) => memchr::memchr3(a, b, c, haystack),
+            Self::Range(lo, hi) => memrange(lo, hi, haystack),
+            Self::Class(ref table, ..) => memclass(table, haystack),
+        }
+    }
+}
+
+/// The needles of the scan state `state` of `plan`. Cold, so that the
+/// caller keeps the needles it used last behind a branch: the search then
+/// starts without waiting for the table to say which state it is in.
+#[cold]
+#[inline(never)]
+fn needles_of(plan: &CompiledPlan, state: usize) -> &Needles {
+    &plan.needles[state - 2]
+}
+
+impl fmt::Display for Needles {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bytes(found) => write!(f, "{:02x?}", &found[1..=found[0] as usize]),
+            Self::Range(lo, hi) => write!(f, "[{lo:02x}-{hi:02x}]"),
+            Self::Class(_, list, n) => write!(f, "{:02x?}", &list[..*n as usize]),
+        }
+    }
+}
 
 fn set(bits: &mut [u64], n: u32) {
     bits[n as usize / 64] |= 1 << (n % 64);
@@ -921,55 +1038,93 @@ fn table(
             limit: limits.max_states,
         });
     }
-    let bytes = blocks * k * size_of::<u16>();
+    // A row has a power of two of entries, so that an entry is found by
+    // a shift; those past the byte classes are never read.
+    let shift = k.next_power_of_two().trailing_zeros();
+    let bytes = (blocks << shift) * size_of::<u32>();
     if bytes > limits.max_table_bytes {
         return Err(CompiledRejection::TableTooLarge {
             bytes,
             limit: limits.max_table_bytes,
         });
     }
-    // Ids: `MATCH` and `DEAD` for the blocks of the raw rows of these
-    // names (a final and a non-final one, so two blocks), then the others
-    // in the order a breadth-first walk from the start meets them.
+    // A first numbering: `MATCH` and `DEAD` for the blocks of the raw rows
+    // of these names (a final and a non-final one, so two blocks), then
+    // the others in the order a breadth-first walk from the start meets
+    // them.
     const UNSEEN: u16 = u16::MAX;
-    let mut id_of = vec![UNSEEN; blocks];
-    id_of[block[MATCH as usize] as usize] = MATCH;
-    id_of[block[DEAD as usize] as usize] = DEAD;
-    // A raw row of each id.
+    let mut walk_of = vec![UNSEEN; blocks];
+    walk_of[block[MATCH as usize] as usize] = MATCH;
+    walk_of[block[DEAD as usize] as usize] = DEAD;
+    // A raw row of each number.
     let mut row_of: Vec<u32> = vec![u32::from(MATCH), u32::from(DEAD)];
-    let visit = |row: u32, id_of: &mut Vec<u16>, row_of: &mut Vec<u32>| -> u16 {
+    let visit = |row: u32, walk_of: &mut Vec<u16>, row_of: &mut Vec<u32>| -> u16 {
         let b = block[row as usize] as usize;
-        if id_of[b] == UNSEEN {
-            id_of[b] = row_of.len() as u16;
+        if walk_of[b] == UNSEEN {
+            walk_of[b] = row_of.len() as u16;
             row_of.push(row);
         }
-        id_of[b]
+        walk_of[b]
     };
-    let start = visit(raw.start, &mut id_of, &mut row_of);
-    let mut next: Vec<u16> = Vec::with_capacity(blocks * k);
-    let mut id = 0;
-    while id < row_of.len() {
-        let row = row_of[id] as usize;
+    let start = visit(raw.start, &mut walk_of, &mut row_of);
+    let mut walked: Vec<u16> = Vec::with_capacity(blocks * k);
+    let mut at = 0;
+    while at < row_of.len() {
+        let row = row_of[at] as usize;
         for c in 0..k {
-            let target = visit(raw.next[row * k + c], &mut id_of, &mut row_of);
-            next.push(target);
+            let target = visit(raw.next[row * k + c], &mut walk_of, &mut row_of);
+            walked.push(target);
         }
-        id += 1;
+        at += 1;
     }
     // Every raw state is reached from the start, so every block was met.
     debug_assert_eq!(row_of.len(), blocks);
-    let mut finals = vec![0u64; row_of.len().div_ceil(64)];
-    for (id, &row) in row_of.iter().enumerate() {
-        if raw.finals[row as usize] {
+
+    // Scan states: those that all bytes but a few keep.  They get the
+    // ids after `DEAD`, so that one comparison tells a state that needs
+    // more than a table step.
+    let mut needles_of: Vec<Option<Needles>> = vec![None; blocks];
+    for (state, needles) in needles_of.iter_mut().enumerate().skip(2) {
+        let mut leaves = [false; 256];
+        for b in 0..=255u8 {
+            leaves[b as usize] =
+                walked[state * k + raw.classes[b as usize] as usize] as usize != state;
+        }
+        // A state that every byte keeps is `MATCH` or `DEAD`.
+        debug_assert!(leaves.contains(&true));
+        *needles = Needles::new(&leaves);
+    }
+    let mut id_of = vec![0u16; blocks];
+    let mut order: Vec<usize> = vec![MATCH as usize, DEAD as usize];
+    order.extend((2..blocks).filter(|&s| needles_of[s].is_some()));
+    let scan_end = order.len() as u16;
+    order.extend((2..blocks).filter(|&s| needles_of[s].is_none()));
+    for (id, &state) in order.iter().enumerate() {
+        id_of[state] = id as u16;
+    }
+    let mut next = vec![u32::from(DEAD) << shift; blocks << shift];
+    let mut finals = vec![0u64; blocks.div_ceil(64)];
+    for (id, &state) in order.iter().enumerate() {
+        for c in 0..k {
+            next[(id << shift) + c] = u32::from(id_of[walked[state * k + c] as usize]) << shift;
+        }
+        if raw.finals[row_of[state] as usize] {
             set(&mut finals, id as u32);
         }
     }
+    let needles: Vec<Needles> = order[2..scan_end as usize]
+        .iter()
+        .map(|&s| needles_of[s].expect("a scan state"))
+        .collect();
     Ok(CompiledPlan {
         classes: raw.classes,
         stride: k,
+        shift,
         next: next.into_boxed_slice(),
         finals: finals.into_boxed_slice(),
-        start,
+        scan_end,
+        needles: needles.into_boxed_slice(),
+        start: id_of[start as usize],
         raw_states: raw.explored,
         work: raw.work,
     })
@@ -1054,18 +1209,60 @@ impl CompiledStream {
     pub fn chunk(&mut self, regex: &Regex, input: &[u8]) {
         let plan = self.plan(regex);
         assert!(!self.finished, "chunk on a finished stream: reset it first");
-        let mut state = self.state;
-        if state <= DEAD {
-            return;
-        }
-        let (next, stride) = (&*plan.next, plan.stride);
-        for &b in input {
-            state = next[state as usize * stride + plan.classes[b as usize] as usize];
-            if state <= DEAD {
-                break;
+        let (next, classes, shift) = (&*plan.next, &plan.classes, plan.shift);
+        // States as the table holds them: shifted to their row's index.
+        let dead_end = (u32::from(DEAD) + 1) << shift;
+        let scan_end = u32::from(plan.scan_end) << shift;
+        let mut at = u32::from(self.state) << shift;
+        let n = input.len();
+        let mut i = 0;
+        // Scans in a row that found their byte near.
+        let mut near = 0;
+        // The scan state searched last, and its needles.
+        let mut scanned = u32::MAX;
+        let mut needles = &Needles::Bytes([1, 0, 0, 0]);
+        while i < n {
+            if at < scan_end {
+                if at < dead_end {
+                    break;
+                }
+                if n - i >= SCAN_MIN && near < SCAN_NEAR {
+                    // A scan state: nothing changes before one of its
+                    // bytes.
+                    if at != scanned {
+                        scanned = at;
+                        needles = needles_of(plan, (at >> shift) as usize);
+                    }
+                    let rest = &input[i..];
+                    let found = needles.find(rest).unwrap_or(rest.len());
+                    near = if found < SCAN_CLOSE { near + 1 } else { 0 };
+                    i += found;
+                } else {
+                    // Too little left to scan, or the bytes awaited are
+                    // frequent here: table steps without regard for scan
+                    // states, for a while.
+                    near = 0;
+                    let end = n.min(i + SCAN_PAUSE);
+                    while i < end {
+                        at = next[at as usize + classes[input[i] as usize] as usize];
+                        i += 1;
+                        if at < dead_end {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+            }
+            // Table steps, until a state needs more.
+            while i < n {
+                at = next[at as usize + classes[input[i] as usize] as usize];
+                i += 1;
+                if at < scan_end {
+                    break;
+                }
             }
         }
-        self.state = state;
+        self.state = (at >> shift) as u16;
     }
 
     /// Signal end of input and return the final result.

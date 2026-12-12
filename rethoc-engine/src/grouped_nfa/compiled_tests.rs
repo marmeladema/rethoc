@@ -290,6 +290,69 @@ fn every_byte_is_classified_as_the_others_see_it() {
     }
 }
 
+/// Scan states on inputs long enough to scan: the bytes a state waits for
+/// rare, frequent (so that scanning pauses) and absent, at chunk sizes on
+/// both sides of the shortest scan.
+#[test]
+fn scan_states_agree_on_long_inputs() {
+    let cases: &[(&str, &[&[u8]])] = &[
+        ("foo", &[b"abcdefo", b"fo", b"fxo", b"abcde"]),
+        ("foo$", &[b"abcdefo", b"fo", b"abcde"]),
+        (r"(?m)^foo$", &[b"abcdefo\n", b"fo\n", b"\n"]),
+        ("[ab]+z", &[b"abz", b"cdez", b"cdeab"]),
+        ("x[^y]*y|k", &[b"abcdexyk", b"xa", b"ya", b"abc"]),
+        (r"\bfoo\b|q", &[b"abcdefo q", b"fo ", b"abc"]),
+        // A range of bytes leaves the start state, then a small class.
+        (r"\d+\.\d+:\d+", &[b"abcdef 0.9:", b"01.:", b"abc"]),
+        (r"[aeiou+-]k", &[b"xyzaeiou+-k", b"ak+", b"xyz"]),
+        (
+            "((?:ASIA|AKIA|AROA|AIDA)([A-Z0-7]{16}))",
+            &[b"ASIKROD0123abcxyz", b"AKIASD", b"abcxyz"],
+        ),
+    ];
+    let mut scanned = 0;
+    for &(pattern, alphabets) in cases {
+        let re = compile(pattern);
+        let plan = re
+            .compiled_plan()
+            .unwrap_or_else(|e| panic!("`{pattern}`: {e}"));
+        scanned += usize::from(plan.scan_states() > 0);
+        let oracle = oracle(pattern);
+        let mut rng = Rng(0x5eed ^ pattern.len() as u64);
+        for alphabet in alphabets {
+            for round in 0..40 {
+                // Mostly the first byte, so that the others are rare in
+                // some rounds and frequent in others.
+                let skew = 1 + round % 8 * 6;
+                let len = 200 + rng.below(1800);
+                let input: Vec<u8> = (0..len)
+                    .map(|_| {
+                        if rng.below(skew) == 0 {
+                            alphabet[rng.below(alphabet.len())]
+                        } else {
+                            alphabet[0]
+                        }
+                    })
+                    .collect();
+                let expected = oracle.is_match(&input);
+                for chunk in [input.len(), 1, 7, 15, 16, 17, 100, 333] {
+                    let mut s = CompiledStream::new(&re).unwrap();
+                    for part in input.chunks(chunk) {
+                        s.chunk(&re, part);
+                    }
+                    assert_eq!(
+                        s.finish(&re),
+                        expected,
+                        "`{pattern}` chunk {chunk} on {:?}",
+                        String::from_utf8_lossy(&input)
+                    );
+                }
+            }
+        }
+    }
+    assert!(scanned >= 7, "{scanned} patterns have a scan state");
+}
+
 /// `says_after` keeps one table per kind, indexed by the kind.
 #[test]
 fn every_assertion_kind_has_a_slot() {

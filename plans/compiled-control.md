@@ -323,6 +323,10 @@ admitted at 16,384 (46 wait for counted scopes, C4). The 18 counted
 patterns of the default compilation are the difference from the probe's
 279.
 
+The table bytes above are C1's (`u16` entries, rows of exactly the
+byte classes). Since C3 the entries are `u32` and rows are padded to a
+power of two: 7.49 MB for the corpus at the default cap (section 12).
+
 The raw state and entry limits do not bound time by themselves: a step
 costs up to the plan's node count. A pattern of 360 branches that stay
 live on every byte, under states that depend on the last two bytes, was
@@ -414,7 +418,7 @@ Names describe new work, not existing APIs:
 | C1 | Counter-free plans: steps 1, 2, 4, 6, 7; stream; assertions; end flags; forced only (done: `grouped_nfa/compiled.rs`, section 7) | Agrees with the NFA on everything admitted, whole and byte by byte; CRS report of admission, sizes and build time against each limit |
 | C1b | Step 5 (subsumption); worth it mainly for a cap above 16,384 or for build time (section 15, claim 3). Deferred: after C3, before C4 (below) | Pruned and unpruned builds give the same minimal table on every test pattern both can build |
 | C2 | Tooling: CLI flag, checkers, proptests, fuzz targets, `info`/`dump` (done: `--compiled-control`, backend `compiled`, a CI fuzz step) | Sweeps and a `fuzz --batch` range clean with the backend listed |
-| C3 | Timing of C1 against Tier 1 (cold and warm) and the grouped NFA; `Scan` if it pays | Decision criteria of section 12 |
+| C3 | Timing of C1 against Tier 1 (cold and warm) and the grouped NFA; `Scan` if it pays (done: `benches/compiled_control.rs`, results below section 12's criteria) | Decision criteria of section 12 |
 | C4 | Counted scopes: bitset registers, actions, outcomes (step 3), safe merge | Agrees with the NFA and with the exact rows at every byte |
 | C5 | One-integer registers, `Run`, circular rows, each where measured to pay | Each agrees with the C4 registers; timing against Tier 2 and grouped |
 | C6 | Report: coverage, compile cost, table and stream memory, throughput; adoption decision | Any selection change is a separate patch |
@@ -508,6 +512,92 @@ measured deployment shape (cold start, many streams, dense candidates).
 Proceed to a selection proposal only for a structural class with stated
 limits and measured crossovers. Default dispatch stays Tier 1, Tier 2,
 grouped NFA, Tier 4, NFA until separately reviewed.
+
+### C3 results
+
+`cargo bench --bench compiled_control`, one machine (4 cores), MiB/s,
+16 KiB chunks unless said. The repository keeps the method, not the
+numbers as a reference: rerun on the target hardware.
+
+The stream loop as C1 had it (a multiplication per step, no scan) ran
+every fixture at 323 MiB/s: 0.70 of warm Tier 1 without a prefilter and
+0.01 to 0.09 where Tier 1's prefilter skips. Four changes followed:
+
+- **Entries shifted to their row's index** (`u32`, rows padded to a power
+  of two): a step is one addition and one load. 323 to 462 MiB/s, the
+  speed of warm Tier 1.
+- **Scan states** (section 8, `Scan`): a state that every byte but a few
+  keeps looks for those bytes: up to three (`memchr`), a range of at most
+  64 (`memrange`), or up to eight (`memclass`).
+- **A pause**: after eight scans in a row that find their byte within 4
+  bytes, 128 bytes are stepped through without scanning. Without it the
+  fixtures whose awaited byte is frequent fell to 117 to 260 MiB/s. A
+  looser rule (four scans within 16 bytes) paused on a digit every 7
+  bytes and held `control_tier1_no_prefilter_text` at 443.
+- **The needles of the scan state searched last are kept**, and looked
+  up again only when the state differs. Looked up from the state on
+  every scan, the search could not start before the table loads that
+  give the state had finished: 2,568 to 3,175 MiB/s on
+  `control_tier1_literal_text`, and 400 to 450 where scans and steps
+  alternate (`lf`, `endlf`, `churn`). Moving the search out of the loop
+  to free registers gained nothing.
+
+| Fixture | Tier 1 warm | Tier 1 cold | Grouped | Compiled | Compiled / warm |
+|---|---|---|---|---|---|
+| `literal_sparse` (prefilter never fires) | 45,686 | 43,343 | 48,787 | 44,621 | 0.98 |
+| `literal_dense` (prefilter fires every 2 bytes) | 279 | 279 | 90 | 397 | 1.42 |
+| `no_prefilter`, `word`, `nonword`, `directional`, `mixed` | 462 | 461 | 17 to 112 | 462 | 1.00 |
+| `lf`, `end` | 462 to 467 | | 28 to 56 | 421 to 442 | 0.90 to 0.96 |
+| `endlf` | 636 | 632 | 75 | 445 | 0.70 |
+| `churn` | 556 | 488 | 57 | 456 | 0.82 |
+| `anchored` (dead after one byte) | 462 | 461 | 34 | stops | |
+| `control_tier1_literal_text` | 3,746 | 3,622 | 1,934 | 3,175 | 0.85 |
+| `control_tier1_no_prefilter_text` | 816 | 808 | 282 | 684 | 0.84 |
+| `aws_key_text` | 3,688 | 3,230 | 1,472 | 3,131 | 0.85 |
+
+Other shapes:
+
+- **Short streams, cold.** On the first 64 bytes of each fixture the
+  variant is 3.5 to 41 times faster than Tier 1 on fresh memory, and 0.50
+  to 0.94 of warm Tier 1 (1.11 on `literal_dense`). On 1,500 bytes: 0.9 to
+  8 times cold Tier 1.
+- **One byte per chunk.** 102 to 108 MiB/s against 157 to 202 for Tier 1:
+  the cost of reaching the table from the regex (four pointers) on every
+  call. Not addressed.
+- **Grouped NFA.** The variant is 4 to 25 times faster wherever the
+  grouped NFA steps, and equal where both skip.
+- **Build.** `\bfoo\b`: 17 µs against 3.5 µs without the table. The key
+  pattern: 3.4 ms against 31 µs (5,471 raw states; C1b).
+- **Memory.** A stream is 16 bytes. The CRS tables grew from 2.52 MB to
+  7.49 MB with the `u32` padded rows (median 3.2 KiB, largest 1.3 MiB).
+  `u16` entries where the largest index fits would halve most of them;
+  not done.
+- **Not measured**: many streams of many patterns
+  (`research_multistream`), and the Callgrind gate, which the change does
+  not reach (no grouped or DFA hot path is touched).
+
+Against the criteria: at parity with warm Tier 1 on the plain table loop
+and where the prefilter never fires, clearly faster on cold short streams
+and on dense candidates, and smaller per stream. Still behind warm Tier 1
+on four kinds of fixture, by less than 0.3 except per byte:
+
+- text with a candidate about every 70 bytes (0.85): both look for the
+  same byte, but Tier 1 compiles one loop per kind of prefilter, where
+  the variant picks the search per state and spills around the call;
+- `control_tier1_no_prefilter_text` (0.84): a digit every 7 bytes, so
+  some scans still end in a pause;
+- `endlf` (0.70), `churn` (0.82), `lf`, `end` (0.90 to 0.96): the awaited
+  byte is frequent and the variant mostly steps the table, where Tier 1
+  goes faster on `endlf` and `churn`; why was not looked into;
+- one byte per chunk (about 0.6).
+
+A counted gap unrolled into a counter-free plan (`foo.{0,100}bar` at
+`max_unroll_states` 4096) is not admitted: every set of offsets at which
+`foo` was seen is a raw state, and exploration stops at the limit. The
+youngest offset subsumes the older ones, so step 5 should admit it with
+about one state per offset. That is argued, not measured: C1b measures
+it, and with it which bounded gaps need registers at all (C4) and what
+unroll limit the variant should compile with.
 
 ## 13. Open questions
 
