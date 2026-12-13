@@ -446,7 +446,9 @@ when the bytes of some classes all run one action that has a single
 increment, of one register, and that, while the increment reports the
 same thing, keeps the state and gives the register what continues. The
 stream looks for the next byte outside those classes (the scan states'
-searches; no run when those bytes are not searchable), no further than
+searches, or, when the bytes that count are a range or at most eight
+bytes, the search for the first byte outside them: `memrange_inv`,
+`memclass_inv`; no run when neither applies), no further than
 the count allows, and adds the distance to the count. It does so for a
 count below `min` (the plan's case), for a count from `min` on (the
 inside of a gap), and for a row (shifted by the distance, bounded so
@@ -810,63 +812,112 @@ went; one was measured and left out.
 `cargo bench --bench compiled_control -- compiled_control_counted`,
 MiB/s, 16 KiB chunks, default compilation (counters kept at the default
 unroll limit). "Default" is the engine selected without the variant
-(Tier 2, or the grouped NFA for the two-gap and rule patterns).
+(Tier 2, or the grouped NFA for the two-gap and rule patterns). Measured
+after the branch was moved onto a newer main (see "Revision on a newer
+main" below): Tier 2 is about 2.5 times faster inside a gap there than
+when C5 was first measured, and the default column says so.
 
 | Fixture | Default | Grouped | C4 | C5 |
 |---|---|---|---|---|
-| `tier2_gap_once`, `tier3_gap_once`, `tier3_two_gaps_once` (one candidate, then none) | 27,800 to 37,000 | 27,900 to 30,800 | 30,000 to 33,800 | 34,200 to 37,400 |
-| `tier2_gap_text`, `tier3_gaps_text` | 2,732, 1,824 | 1,830 | 3,060 | 3,080 |
-| `tier3_rule_text` | 485 | 484 | 952 | 908 |
-| `tier2_dense_candidates`, `tier3_dense_candidates` | 151, 99 | 99 | 165 | 267 |
-| `tier3_candidate_run` | 140 | 140 | 461 | 459 |
-| `control_tier2_live_counter` (`a.{0,1000}c`, a count live at every byte) | 39 | 7 | 8 | 53 |
-| `control_tier3_live_instances` (`(ab\|c){5,300}x`, rows of five words) | 15 | 15 | 27 | 25 |
-| `gap_entered` (`foo.{0,100}bar`, entered every 150 bytes, plain bytes inside) | 118 | 23 | 50 | 1,654 |
-| `gap_entered_near` (a `b` or an `f` every six bytes inside) | 115 | 22 | 47 | 108 |
-| `gap_min_entered` (`foo.{10,100}bar`, a row) | 117 | 23 | 34 | 651 |
-| `gap_min_entered_near` | 113 | 22 | | 52 |
-| `tier2_word_boundary_gap_once` (`\bfoo.{0,100}bar`) | 2,028 | 23 | 461 | 459 |
-| `tier3_no_prefilter_gap_once`, `tier3_no_prefilter_start` | 1,817, 1,844 | 1,830 | 461 | 459 |
+| `tier2_gap_once`, `tier3_gap_once`, `tier3_two_gaps_once` (one candidate, then none) | 28,500 to 37,500 | 28,500 to 31,100 | 30,000 to 33,800 | 34,100 to 38,000 |
+| `tier2_gap_text`, `tier3_gaps_text` | 3,018, 1,671 | 1,870 | 3,060 | 3,284 |
+| `tier3_rule_text` | 479 | 478 | 952 | 955 |
+| `tier2_dense_candidates`, `tier3_dense_candidates` | 161, 100 | 100 | 165 | 296 |
+| `tier3_candidate_run` | 139 | 139 | 461 | 462 |
+| `control_tier2_live_counter` (`a.{0,1000}c`, a count live at every byte) | 74 | 7 | 8 | 53 |
+| `control_tier3_live_instances` (`(ab\|c){5,300}x`, rows of five words) | 15 | 16 | 27 | 25 |
+| `gap_entered` (`foo.{0,100}bar`, entered every 150 bytes, plain bytes inside) | 301 | 26 | 50 | 1,713 |
+| `gap_entered_near` (a `b` or an `f` every six bytes inside) | 279 | 24 | 47 | 109 |
+| `gap_min_entered` (`foo.{10,100}bar`, a row) | 300 | 26 | 34 | 672 |
+| `gap_min_entered_near` | 277 | 16 | | 55 |
+| `tier2_word_boundary_gap_once` (`\bfoo.{0,100}bar`) | 2,015 | 25 | 461 | 461 |
+| `tier3_no_prefilter_gap_once`, `tier3_no_prefilter_start` | 1,820, 1,843 | 1,830 | 461 | 460 |
 
-The C4 column of the three `gap_entered` rows was taken with registers
-of one count already in, before the short way and the runs.
+The C4 column is from the older main (the variant's own code, which the
+move did not change). Its three `gap_entered` rows were taken with
+registers of one count already in, before the short way and the runs.
 
 Reading:
 
-- The variant is at or above the default engine on every fixture but
-  the three of the last two rows, `gap_entered_near` (108 against 115)
-  and `gap_min_entered_near`.
-- The three fixtures of the last two rows are not about registers: the
-  stream never leaves
-  the start states, and those are not scan states (two of them because
-  the states differ in the previous-byte class, open question 3; the
-  third because the first byte is a class of 36). The default engines
-  search for an inner literal there.
-- `gap_min_entered_near` is the case left behind: a row, and the bytes
-  to look for every six bytes, so most bytes are stepped. A step of a
-  row costs about twice what Tier 2 spends.
+- The variant is at or above the default engine where a gap is entered
+  seldom, where its bytes are plain (5.7 times on `gap_entered`, 2.2 on
+  `gap_min_entered`), on dense candidates and on the rule pattern.
+- It is below on four kinds of fixture:
+  - `gap_entered_near` and `gap_min_entered_near` (109 and 55 against
+    about 280): the bytes to look for come every six bytes, so most
+    bytes are stepped, and a step that runs an action costs several
+    times what Tier 2 now spends on a live counter. Before the newer
+    main the first of these was level (108 against 115).
+  - `control_tier2_live_counter` (53 against 74), for the same reason.
+  - The three fixtures of the last two rows, which are not about
+    registers: the stream never leaves the start states, and those are
+    not scan states (two of them because the states differ in the
+    previous-byte class, open question 3; the third because the first
+    byte is a class of 36). The default engines search for an inner
+    literal there.
+- So the cost that is left is the step that runs an action. A run avoids
+  it where the bytes are plain; nothing does where they are not.
 - Against the same gap unrolled (C1b: 506 states, 16 KiB, a stream of 32
-  bytes): 14 states, 1.8 KiB and 40 bytes; 3,080 against 3,058 MiB/s
-  over text and 1,654 against 601 inside the gap. With runs the register
+  bytes): 14 states, 1.8 KiB and 40 bytes; about 3,300 MiB/s both ways
+  over text and 1,713 against 602 inside the gap. With runs the register
   form is the better default for a gap; unrolling keeps the advantage
   only where the bytes inside the gap are dense in candidates (about
-  600 against 108).
-- Runs are rare on CRS as it stands: 10 states of 5,086 with registers.
-  Most counted bodies there are classes whose complement is too large to
-  search for (`[^x]{n}`, `\s{0,10}`): a search for the first byte
-  outside a small class would cover them and does not exist yet.
+  600 against 109).
+- Runs on CRS with counters kept: 335 states of 5,086 with registers (71
+  at the default unrolling). They were 10 (and 4) before the searches
+  for the first byte outside a small set: most counted bodies there are
+  classes whose complement is too large to search for (`\s{0,10}`,
+  `[0-9]{n}`). Bodies such as `[^x]{n}` have had runs from the
+  start.
 
-Counter-free plans after C4 and C5 (same fixtures as C3). While looking
-at these, the loop was found to keep its place in memory since C4 (the
-register loop took it by reference); it now goes by value, which also
-took the dense fixtures above from 163 to 267. Measured against a build
-of the commit before C4 on the same day, both built apart: the ratio to
-warm Tier 1 is 0.87 on the two literal text fixtures (0.85 before C4),
-0.79 on `control_tier1_no_prefilter_text` (0.85) and 0.77 on `churn`
-(0.82). Tier 1 itself, whose code did not change, reads 10 % lower on
-`control_tier1_no_prefilter_text` in the newer build, so part of this
-is the placement of the code and not the loop; it is not explained
-further here.
+#### Revision on a newer main
+
+The branch started from a main that has since gained fat LTO with one
+codegen unit, the rules of `docs/hot-loop-kernels.md`, a faster Tier 2
+and the inverted searches. Moved onto it, the variant's counter-free
+loop was up to 17 % slower than at C4 although its source had not
+changed in meaning. What was found, each with `scripts/perf.py wall`
+against a pinned commit:
+
+- **The search of a scan state was no longer inlined.** C5 gave
+  `Needles::find` a second caller (the runs), and the compiler then left
+  it out of line: the loop saved and restored its variables around
+  each search. `find` is now always inlined; the searches for all bytes
+  but a few, which only runs use, stay out of line. 12 to 17 % on
+  `control_tier1_no_prefilter_text`, `literal_dense`, `churn` and the
+  `lf` and `end` fixtures.
+- **One loop for plans with and without registers.** The loop is now two
+  functions chosen once a chunk by a constant (`chunk_in::<COUNTED>`),
+  as the kernel rules ask: the one without registers has no test for
+  register states.
+- **`chunk` and `finish` are out of line**, as for the other engines
+  that are not Tier 1 to 3, so that the dispatcher stays thin.
+- **A stream that is decided returns at once**: an anchored pattern fed
+  a long input paid the call into the loop for every chunk (the three
+  anchored fixtures: about twice as fast).
+
+Counter-free plans, MiB/s, against warm Tier 1 of the same build:
+
+| Fixture | Tier 1 warm | Compiled | Ratio |
+|---|---|---|---|
+| `control_tier1_literal_text`, `aws_key_text`, `gap_text` (unrolled) | 3,940 to 4,000 | 3,340 to 3,370 | 0.85 |
+| `control_tier1_no_prefilter_text` | 817 | 646 | 0.79 |
+| `churn` | 565 | 457 | 0.81 |
+| `literal_dense` | 267 | 414 | 1.55 |
+| `gap_entered` (unrolled) | 324 | 602 | 1.86 |
+| assertion fixtures without a scan (`word`, `mixed`, ...) | 461 | 461 | 1.00 |
+| `lf`, `end` | 462, 476 | 444, 430 | 0.96, 0.90 |
+| `endlf` | 644 | 462 | 0.72 |
+
+Against the C4 commit built on the same main, the four counter-free
+text fixtures are 1 to 4 % faster: the move cost nothing once the search
+was inlined again. (The earlier note here, that the loop kept its place in
+memory since C4, stands: the register loop takes it by value.)
+
+Verification after the move: the workspace tests in release and the
+engine's in debug, clippy, the Callgrind gate against the new main (83
+cases, none regressed), `fuzz --batch` on 29,000 seeds with
+`--compiled-control` and 9,000 with counters kept.
 
 Checks: section 15, claim 4. Of 22 wrong versions of the rules (which
 count is kept, when; the bounds of a run; what a run requires of the
@@ -896,7 +947,7 @@ What it changed:
 - Finding the runs looked at an entry once per class that has it; now
   once per row, at most 256 steps an entry of the table.
 
-CRS build time with counters kept: 0.92 s admitted, 1.30 s rejected
+CRS build time with counters kept: 0.89 s admitted, 1.25 s rejected
 (C4: 0.90, 1.27); admission unchanged (274, and 275 at the default
 unrolling).
 

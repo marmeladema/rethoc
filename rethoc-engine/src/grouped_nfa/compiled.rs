@@ -63,8 +63,8 @@ use std::sync::OnceLock;
 use super::analysis::Rejection;
 use super::exact::accepts;
 use super::{GroupedNfaPlan, Op, Scope, Succ};
-use crate::memclass::{MemclassTable, memclass};
-use crate::memrange::memrange;
+use crate::memclass::{MemclassTable, memclass, memclass_inv};
+use crate::memrange::{memrange, memrange_inv};
 use crate::{AssertEval, AssertKind, ByteClassBits, ByteMap, Regex, State, StateIdx};
 
 /// A scan needs at least this many bytes ahead.
@@ -530,6 +530,10 @@ enum Needles {
     Range(u8, u8),
     /// Up to eight bytes (`memclass`).
     Class(MemclassTable, [u8; 8], u8),
+    /// Every byte outside a range (`memrange_inv`).
+    NotRange(u8, u8),
+    /// Every byte but up to eight (`memclass_inv`).
+    NotClass(MemclassTable, [u8; 8], u8),
 }
 
 impl Needles {
@@ -557,8 +561,34 @@ impl Needles {
         }
     }
 
-    /// The first of the bytes in `haystack`.
-    #[inline]
+    /// As [`new`](Self::new), or for a set that is all bytes but a few:
+    /// outside a range, or but up to eight.
+    fn new_or_all_but(leaves: &[bool; 256]) -> Option<Self> {
+        if let Some(found) = Self::new(leaves) {
+            return Some(found);
+        }
+        let keeps: Vec<u8> = (0..=255u8).filter(|&b| !leaves[b as usize]).collect();
+        let (&lo, &hi) = (keeps.first()?, keeps.last()?);
+        if usize::from(hi - lo) + 1 == keeps.len() {
+            Some(Self::NotRange(lo, hi))
+        } else if keeps.len() <= 8 {
+            let mut list = [0u8; 8];
+            list[..keeps.len()].copy_from_slice(&keeps);
+            Some(Self::NotClass(
+                MemclassTable::new(&keeps),
+                list,
+                keeps.len() as u8,
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// The first of the bytes in `haystack`.  Always inline: the loop of
+    /// the scan states keeps its variables in registers only without a
+    /// call here, and a second caller (the runs) is enough for the
+    /// compiler to leave this out of line.
+    #[inline(always)]
     fn find(&self, haystack: &[u8]) -> Option<usize> {
         match *self {
             Self::Bytes([1, a, ..]) => memchr::memchr(a, haystack),
@@ -566,6 +596,19 @@ impl Needles {
             Self::Bytes([_, a, b, c]) => memchr::memchr3(a, b, c, haystack),
             Self::Range(lo, hi) => memrange(lo, hi, haystack),
             Self::Class(ref table, ..) => memclass(table, haystack),
+            Self::NotRange(..) | Self::NotClass(..) => self.find_all_but(haystack),
+        }
+    }
+
+    /// [`find`](Self::find) for all bytes but a few.  Out of line: only
+    /// runs look for such sets, and the loop of the scan states, which
+    /// inlines `find`, does not carry these searches.
+    #[inline(never)]
+    fn find_all_but(&self, haystack: &[u8]) -> Option<usize> {
+        match *self {
+            Self::NotRange(lo, hi) => memrange_inv(lo, hi, haystack),
+            Self::NotClass(ref table, ..) => memclass_inv(table, haystack),
+            _ => unreachable!("a set looked for as it is"),
         }
     }
 }
@@ -585,6 +628,8 @@ impl fmt::Display for Needles {
             Self::Bytes(found) => write!(f, "{:02x?}", &found[1..=found[0] as usize]),
             Self::Range(lo, hi) => write!(f, "[{lo:02x}-{hi:02x}]"),
             Self::Class(_, list, n) => write!(f, "{:02x?}", &list[..*n as usize]),
+            Self::NotRange(lo, hi) => write!(f, "not [{lo:02x}-{hi:02x}]"),
+            Self::NotClass(_, list, n) => write!(f, "not {:02x?}", &list[..*n as usize]),
         }
     }
 }
@@ -1917,14 +1962,37 @@ impl CompiledStream {
     #[inline]
     pub(crate) fn chunk_on(&mut self, plan: &CompiledPlan, input: &[u8]) {
         assert!(!self.finished, "chunk on a finished stream: reset it first");
+        if self.state <= DEAD {
+            // Decided: no byte changes it, and a caller may feed many
+            // more chunks.
+            return;
+        }
+        // The tests for register states are hoisted out of the loop: a
+        // plan without them runs a loop that does not know of them.
+        if plan.reg_end == plan.scan_end {
+            self.chunk_in::<false>(plan, input);
+        } else {
+            self.chunk_in::<true>(plan, input);
+        }
+    }
+
+    /// [`chunk_on`](Self::chunk_on) for a plan with register states
+    /// (`COUNTED`) or without.
+    // Each a function of its own: inlined into one caller, the two loops
+    // share its registers, and the one without register states is slower
+    // for the other's sake.
+    #[inline(never)]
+    fn chunk_in<const COUNTED: bool>(&mut self, plan: &CompiledPlan, input: &[u8]) {
         let (next, classes, shift) = (&*plan.next, &plan.classes, plan.shift);
         // States as the table holds them: shifted to their row's index.
         let dead_end = (u32::from(DEAD) + 1) << shift;
         let scan_end = u32::from(plan.scan_end) << shift;
         // Below this a state needs more than a table step.
-        let special_end = u32::from(plan.reg_end) << shift;
-        // Whether there are register states to leave a pause for.
-        let counted = scan_end != special_end;
+        let special_end = if COUNTED {
+            u32::from(plan.reg_end) << shift
+        } else {
+            scan_end
+        };
         let mut at = u32::from(self.state) << shift;
         let n = input.len();
         let mut i = 0;
@@ -1938,7 +2006,7 @@ impl CompiledStream {
                 if at < dead_end {
                     break;
                 }
-                if at >= scan_end {
+                if COUNTED && at >= scan_end {
                     (at, i) = plan.register_steps(at, &mut self.registers, input, i);
                     continue;
                 }
@@ -1962,7 +2030,7 @@ impl CompiledStream {
                     while i < end {
                         at = next[at as usize + classes[input[i] as usize] as usize];
                         i += 1;
-                        if at < dead_end || (counted && at >= scan_end && at < special_end) {
+                        if at < dead_end || (COUNTED && at >= scan_end && at < special_end) {
                             break;
                         }
                     }
@@ -1978,7 +2046,7 @@ impl CompiledStream {
                 }
             }
         }
-        if at >= scan_end && at < special_end && plan.certain(at, &mut self.registers) {
+        if COUNTED && at >= scan_end && at < special_end && plan.certain(at, &mut self.registers) {
             // Matched whatever follows: known between chunks as the
             // grouped stream knows it.
             at = u32::from(MATCH) << shift;
@@ -2068,12 +2136,15 @@ pub struct CompiledMatcher<'a> {
 
 impl CompiledMatcher<'_> {
     /// Feed the next bytes of the input.
-    #[inline]
+    // Out of line: `AnyMatcher::chunk` stays a thin dispatcher (see there).
+    #[inline(never)]
     pub fn chunk(&mut self, input: &[u8]) {
         self.stream.chunk(self.regex, input);
     }
 
     /// Signal end of input and return the final result.
+    // Out of line: `AnyMatcher::finish` stays a thin dispatcher (see there).
+    #[inline(never)]
     pub fn finish(mut self) -> bool {
         self.stream.finish(self.regex)
     }

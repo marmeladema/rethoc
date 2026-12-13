@@ -1278,6 +1278,11 @@ fn runs_agree_with_stepping() {
         ("#[^;#]{40,}[^;#]x", b"#;x", b"ab"),
         ("f.{10,100}[^f]z", b"fz", b"xy"),
         ("^a{2,300}b", b"b", b"a"),
+        // The bytes that count up are few: the stream looks for the first
+        // byte that is none of them.
+        (r"x\s{2,40}y", b"xy", b" \t\n"),
+        (r"x[ \t]{0,70}y", b"xy", b" \t"),
+        ("x[a-f]{3,90}y", b"xy", b"abcdef"),
     ];
     let mut rng = Rng(0x0c5_c0de);
     let rounds = if cfg!(debug_assertions) { 40 } else { 400 };
