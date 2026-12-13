@@ -47,7 +47,9 @@
 //! A stream stops reading at `MATCH` and at `DEAD`.  In a *scan state*,
 //! one that every byte but a few keeps (up to three, a range, or up to
 //! eight), it looks for these bytes instead of stepping: the idle stretches of a pattern
-//! that starts with a literal cost what a prefilter does.
+//! that starts with a literal cost what a prefilter does.  A scan may be
+//! shared by a few states that every byte but a few keeps the stream
+//! among ([`scans_of`]): the start states of `\bfoo`.
 //!
 //! With counted scopes the states are the sets of active raw rows all the
 //! same, but the rows of the nodes inside a scope are not part of the
@@ -72,10 +74,15 @@ const SCAN_MIN: usize = 16;
 /// A scan that finds its byte nearer than this has not paid for itself:
 /// about the table steps that one search costs.
 const SCAN_CLOSE: usize = 4;
+/// The same for a scan in another state than the last: it costs about as
+/// much again (other needles, often another search), so that two states
+/// that alternate do not keep each other scanning for a few bytes each.
+const SCAN_CLOSE_OTHER: usize = 8;
 /// After this many scans in a row that have not paid for themselves,
 /// [`SCAN_PAUSE`] bytes are stepped through without scanning: where the
 /// bytes a scan state waits for are frequent, the table is faster than
-/// looking for them.
+/// looking for them.  After a pause two such scans start the next
+/// one, until a scan pays.
 const SCAN_NEAR: u32 = 8;
 /// Work of the relation of [`Sim`] between two looks at its budget.
 const SIM_STEP: u64 = 4096;
@@ -83,6 +90,12 @@ const SIM_STEP: u64 = 4096;
 /// leaves is seldom kept for long.
 const SCAN_RANGE: usize = 64;
 const SCAN_PAUSE: usize = 128;
+/// A pause that follows a pause without a scan that paid in between is
+/// twice as long, up to this: where the bytes stay frequent, the scans
+/// that find it out again become rare.
+const SCAN_PAUSE_MOST: usize = 4096;
+/// The most states that share one scan ([`scans_of`]).
+const SCAN_GROUP: usize = 4;
 
 /// The state of a stream that has matched: every byte keeps it.
 const MATCH: u16 = 0;
@@ -255,11 +268,16 @@ pub(crate) struct CompiledPlan {
     /// a few keeps the stream in them, so the stream looks for those
     /// bytes instead of stepping.
     scan_end: u16,
+    /// The scan states from `lone_end` on share their scan with other
+    /// states ([`scans_of`]): every byte but a few keeps the stream among
+    /// them, and the last byte passed says in which.
+    lone_end: u16,
     /// The states from `scan_end` to `reg_end` are *register states*:
     /// some transition of theirs reads or writes the registers, and their
     /// steps are in `counted`, not in `next`.
     reg_end: u16,
-    /// For each scan state, the bytes that leave it.
+    /// For each scan state, the bytes it looks for: all those that leave
+    /// it, or that leave the states it shares its scan with.
     needles: Box<[Needles]>,
     /// State of a fresh stream.
     start: u16,
@@ -281,6 +299,11 @@ impl CompiledPlan {
     /// States that are scanned for instead of stepped through.
     pub(crate) fn scan_states(&self) -> usize {
         self.needles.len()
+    }
+
+    /// Of the scan states, those that share their scan with other states.
+    pub(crate) fn shared_scan_states(&self) -> usize {
+        usize::from(self.scan_end - self.lone_end)
     }
 
     /// Byte classes.
@@ -348,6 +371,50 @@ impl CompiledPlan {
         size_of::<CompiledStream>() + self.register_words() * size_of::<u64>()
     }
 
+    /// Panics unless every scan is what the stream takes it for: from a
+    /// scan state, every byte that is not looked for leads to the same
+    /// state from every state reached without one (that state itself,
+    /// for a scan that is not shared).
+    #[cfg(test)]
+    pub(crate) fn check_scans(&self) {
+        assert!(2 <= self.lone_end && self.lone_end <= self.scan_end);
+        assert!(self.scan_end <= self.reg_end);
+        let to = |state: usize, b: u8| {
+            (self.next[(state << self.shift) + self.classes[b as usize] as usize] >> self.shift)
+                as usize
+        };
+        for (i, needles) in self.needles.iter().enumerate() {
+            let state = i + 2;
+            let shared = state >= usize::from(self.lone_end);
+            let passed: Vec<u8> = (0..=255u8).filter(|&b| !needles.has(b)).collect();
+            assert!(passed.len() < 256, "state {state} looks for no byte");
+            let mut reached = vec![state];
+            let mut at = 0;
+            while at < reached.len() {
+                for &b in &passed {
+                    let t = to(reached[at], b);
+                    assert_eq!(
+                        t,
+                        to(state, b),
+                        "state {state}: byte {b:#04x} from state {}",
+                        reached[at]
+                    );
+                    assert!(
+                        (2..usize::from(self.scan_end)).contains(&t)
+                            || t >= usize::from(self.reg_end),
+                        "state {state}: byte {b:#04x} leads to state {t}"
+                    );
+                    if !reached.contains(&t) {
+                        reached.push(t);
+                    }
+                }
+                at += 1;
+            }
+            assert_eq!(shared, reached.len() > 1, "state {state}: {reached:?}");
+            assert!(reached.len() <= SCAN_GROUP, "state {state}: {reached:?}");
+        }
+    }
+
     /// Whether `other` is the same table: all but the figures of the
     /// construction.
     #[cfg(test)]
@@ -355,6 +422,7 @@ impl CompiledPlan {
         self.classes == other.classes
             && (self.stride, self.shift, self.start, self.scan_end)
                 == (other.stride, other.shift, other.start, other.scan_end)
+            && self.lone_end == other.lone_end
             && self.reg_end == other.reg_end
             && match (&self.counted, &other.counted) {
                 (None, None) => true,
@@ -432,6 +500,7 @@ impl fmt::Debug for CompiledPlan {
             .field("states", &self.states())
             .field("byte_classes", &self.stride)
             .field("scan_states", &self.scan_states())
+            .field("shared_scan_states", &self.shared_scan_states())
             .field("register_states", &self.register_states())
             .field("register_words", &self.register_words())
             .field("count_registers", &self.count_registers())
@@ -449,12 +518,13 @@ impl fmt::Display for CompiledPlan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(
             f,
-            "  states: {} (from {} raw, {} steps), {} scanned, byte classes: {}, start {}, \
-             table {} bytes",
+            "  states: {} (from {} raw, {} steps), {} scanned ({} with other states), byte \
+             classes: {}, start {}, table {} bytes",
             self.states(),
             self.raw_states,
             self.work,
             self.scan_states(),
+            self.shared_scan_states(),
             self.stride,
             self.start,
             self.table_bytes()
@@ -496,6 +566,9 @@ impl fmt::Display for CompiledPlan {
             }
             if let Some(needles) = s.checked_sub(2).and_then(|i| self.needles.get(i)) {
                 write!(f, " scan for {needles}")?;
+                if s >= usize::from(self.lone_end) {
+                    write!(f, " with other states")?;
+                }
             }
             writeln!(f)?;
         }
@@ -521,7 +594,8 @@ impl fmt::Display for CompiledPlan {
 // Construction
 // ---------------------------------------------------------------------------
 
-/// The bytes that leave a scan state, by how they are looked for.
+/// The bytes a scan state looks for ([`scans_of`]), or those that end
+/// a run, by how they are looked for.
 #[derive(Clone, Copy, Debug)]
 enum Needles {
     /// One, two or three bytes (`memchr`): their number, then the bytes.
@@ -584,6 +658,18 @@ impl Needles {
         }
     }
 
+    /// Whether `b` is one of the bytes.
+    #[cfg(test)]
+    fn has(&self, b: u8) -> bool {
+        match *self {
+            Self::Bytes(found) => found[1..=found[0] as usize].contains(&b),
+            Self::Range(lo, hi) => (lo..=hi).contains(&b),
+            Self::Class(_, list, n) => list[..n as usize].contains(&b),
+            Self::NotRange(lo, hi) => !(lo..=hi).contains(&b),
+            Self::NotClass(_, list, n) => !list[..n as usize].contains(&b),
+        }
+    }
+
     /// The first of the bytes in `haystack`.  Always inline: the loop of
     /// the scan states keeps its variables in registers only without a
     /// call here, and a second caller (the runs) is enough for the
@@ -611,6 +697,153 @@ impl Needles {
             _ => unreachable!("a set looked for as it is"),
         }
     }
+}
+
+/// A scan as [`scans_of`] finds it: the bytes looked for, and the other
+/// states that share it.
+struct Scan {
+    leaves: [bool; 256],
+    needles: Needles,
+    others: Vec<usize>,
+}
+
+/// The scan of each state that has one: the bytes to look for, and
+/// whether the scan is shared with other states.
+///
+/// A state has a scan of its own when every byte but a few that can be
+/// looked for keeps it.  Failing that, it may share one with up to
+/// [`SCAN_GROUP`] - 1 of its successors (those that the most bytes lead
+/// to, tried one more at a time): every byte but a few leads from all of
+/// them to the same one of them.  The states a stream goes through until
+/// one of the few bytes are then all among them, and the one it is in
+/// after a byte is the successor of any of them by that byte.  This is
+/// what states that differ in the class of the previous byte only look
+/// like (`\bfoo` before its `f`).
+///
+/// A shared scan is left out when the stream is about to be in a state
+/// whose scan stops less often, as far as the bytes tell: one of the
+/// states it is shared with has a scan of its own for no more bytes (in
+/// `foo`, the state after `f` could scan for `o` with the start state,
+/// which scans for `f`), or a shared one for fewer of the same bytes (in
+/// `\bfoo`, for `f` and `o` with the two start states).  It is kept
+/// against a scan of its own for more bytes: in `\d+\.\d+` the state
+/// after a digit scans for `.` with the start state, which scans for the
+/// ten digits.
+///
+/// `successor(state, class)` is the table; `plain(state)` says whether a
+/// state may have a scan (not `MATCH`, `DEAD` or a register state).
+fn scans_of(
+    states: usize,
+    classes: &[u8; 256],
+    successor: &dyn Fn(usize, usize) -> usize,
+    plain: &dyn Fn(usize) -> bool,
+) -> Vec<Option<(Needles, bool)>> {
+    // The bytes of each class: the search goes by class.
+    let mut sizes = vec![
+        0usize;
+        classes
+            .iter()
+            .map(|&c| usize::from(c) + 1)
+            .max()
+            .unwrap_or(0)
+    ];
+    for &c in classes {
+        sizes[c as usize] += 1;
+    }
+    let found: Vec<Option<Scan>> = (0..states)
+        .map(|state| {
+            plain(state)
+                .then(|| scan_of(state, classes, &sizes, successor, plain))
+                .flatten()
+        })
+        .collect();
+    let count = |scan: &Scan| scan.leaves.iter().filter(|&&leaves| leaves).count();
+    let fewer =
+        |a: &Scan, b: &Scan| a.leaves != b.leaves && (0..256).all(|i| !a.leaves[i] || b.leaves[i]);
+    found
+        .iter()
+        .map(|scan| {
+            let scan = scan.as_ref()?;
+            let passed = scan.others.iter().any(|&other| {
+                found[other].as_ref().is_some_and(|o| {
+                    if o.others.is_empty() {
+                        count(o) <= count(scan)
+                    } else {
+                        fewer(o, scan)
+                    }
+                })
+            });
+            (!passed).then_some((scan.needles, !scan.others.is_empty()))
+        })
+        .collect()
+}
+
+/// The scan of `state` for [`scans_of`], before any is left out.
+fn scan_of(
+    state: usize,
+    classes: &[u8; 256],
+    sizes: &[usize],
+    successor: &dyn Fn(usize, usize) -> usize,
+    plain: &dyn Fn(usize) -> bool,
+) -> Option<Scan> {
+    let to: Vec<usize> = (0..sizes.len()).map(|c| successor(state, c)).collect();
+    // The successors, those of the most bytes first (then the lowest).
+    let mut next: Vec<(usize, usize)> = to
+        .iter()
+        .zip(sizes)
+        .filter(|&(&t, _)| t != state && plain(t))
+        .map(|(&t, &bytes)| (t, bytes))
+        .collect();
+    next.sort_unstable();
+    next.dedup_by(|more, kept| {
+        let same = more.0 == kept.0;
+        if same {
+            kept.1 += more.1;
+        }
+        same
+    });
+    next.sort_by_key(|&(other, bytes)| (std::cmp::Reverse(bytes), other));
+    let mut others = Vec::new();
+    let mut leaving = vec![false; sizes.len()];
+    for more in 0..SCAN_GROUP {
+        if more > 0 {
+            others.push(next.get(more - 1)?.0);
+        }
+        let mut bytes = 0;
+        for (c, &t) in to.iter().enumerate() {
+            leaving[c] = (t != state && !others.contains(&t))
+                || others.iter().any(|&other| successor(other, c) != t);
+            bytes += usize::from(leaving[c]) * sizes[c];
+        }
+        // No set of more bytes is looked for.
+        if bytes > SCAN_RANGE {
+            continue;
+        }
+        // Each of the others is to be reached by a byte that is not
+        // looked for (all of them are reached from `state` then, being
+        // its successors).  Without this, a state that nothing reaches
+        // would only add its disagreements to the bytes looked for, and
+        // those could happen to make a set that can be looked for.
+        if others.iter().any(|other| {
+            !to.iter()
+                .zip(&leaving)
+                .any(|(t, &leaves)| !leaves && t == other)
+        }) {
+            continue;
+        }
+        let mut leaves = [false; 256];
+        for (leaves, &c) in leaves.iter_mut().zip(classes) {
+            *leaves = leaving[c as usize];
+        }
+        if let Some(needles) = Needles::new(&leaves) {
+            return Some(Scan {
+                leaves,
+                needles,
+                others,
+            });
+        }
+    }
+    None
 }
 
 /// The needles of the scan state `state` of `plan`. Cold, so that the
@@ -1809,23 +2042,20 @@ fn table(
     // Every raw state is reached from the start, so every block was met.
     debug_assert_eq!(row_of.len(), blocks);
 
-    // Scan states: those that all bytes but a few keep.  They get the
+    // Scan states ([`scans_of`]).  They get the
     // ids after `DEAD`, so that one comparison tells a state that needs
     // more than a table step.
-    let mut needles_of: Vec<Option<Needles>> = vec![None; blocks];
-    for (state, needles) in needles_of.iter_mut().enumerate().skip(2) {
-        let mut leaves = [false; 256];
-        for b in 0..=255u8 {
-            leaves[b as usize] =
-                walked[state * k + raw.classes[b as usize] as usize] as usize != state;
-        }
-        // A state that every byte keeps is `MATCH` or `DEAD`.
-        debug_assert!(leaves.contains(&true));
-        *needles = Needles::new(&leaves);
-    }
+    let needles_of = scans_of(
+        blocks,
+        &raw.classes,
+        &|from, c| walked[from * k + c] as usize,
+        &|state| state >= 2,
+    );
     let mut id_of = vec![0u16; blocks];
     let mut order: Vec<usize> = vec![MATCH as usize, DEAD as usize];
-    order.extend((2..blocks).filter(|&s| needles_of[s].is_some()));
+    order.extend((2..blocks).filter(|&s| matches!(needles_of[s], Some((_, false)))));
+    let lone_end = order.len() as u16;
+    order.extend((2..blocks).filter(|&s| matches!(needles_of[s], Some((_, true)))));
     let scan_end = order.len() as u16;
     order.extend((2..blocks).filter(|&s| needles_of[s].is_none()));
     for (id, &state) in order.iter().enumerate() {
@@ -1843,22 +2073,26 @@ fn table(
     }
     let needles: Vec<Needles> = order[2..scan_end as usize]
         .iter()
-        .map(|&s| needles_of[s].expect("a scan state"))
+        .map(|&s| needles_of[s].expect("a scan state").0)
         .collect();
-    Ok(CompiledPlan {
+    let plan = CompiledPlan {
         classes: raw.classes,
         stride: k,
         shift,
         next: next.into_boxed_slice(),
         finals: finals.into_boxed_slice(),
         scan_end,
+        lone_end,
         reg_end: scan_end,
         needles: needles.into_boxed_slice(),
         start: id_of[start as usize],
         raw_states: raw.explored,
         work: raw.work,
         counted: None,
-    })
+    };
+    #[cfg(test)]
+    plan.check_scans();
+    Ok(plan)
 }
 
 // ---------------------------------------------------------------------------
@@ -1967,26 +2201,36 @@ impl CompiledStream {
             // more chunks.
             return;
         }
-        // The tests for register states are hoisted out of the loop: a
-        // plan without them runs a loop that does not know of them.
-        if plan.reg_end == plan.scan_end {
-            self.chunk_in::<false>(plan, input);
-        } else {
-            self.chunk_in::<true>(plan, input);
+        // The tests for register states and for shared scans are hoisted
+        // out of the loop: a plan without them runs a loop that does not
+        // know of them.
+        match (
+            plan.reg_end != plan.scan_end,
+            plan.lone_end != plan.scan_end,
+        ) {
+            (false, false) => self.chunk_in::<false, false>(plan, input),
+            (false, true) => self.chunk_in::<false, true>(plan, input),
+            (true, false) => self.chunk_in::<true, false>(plan, input),
+            (true, true) => self.chunk_in::<true, true>(plan, input),
         }
     }
 
     /// [`chunk_on`](Self::chunk_on) for a plan with register states
-    /// (`COUNTED`) or without.
-    // Each a function of its own: inlined into one caller, the two loops
+    /// (`COUNTED`) or without, with shared scans (`SHARED`) or without.
+    // Each a function of its own: inlined into one caller, the loops
     // share its registers, and the one without register states is slower
-    // for the other's sake.
+    // for the others' sake.
     #[inline(never)]
-    fn chunk_in<const COUNTED: bool>(&mut self, plan: &CompiledPlan, input: &[u8]) {
+    fn chunk_in<const COUNTED: bool, const SHARED: bool>(
+        &mut self,
+        plan: &CompiledPlan,
+        input: &[u8],
+    ) {
         let (next, classes, shift) = (&*plan.next, &plan.classes, plan.shift);
         // States as the table holds them: shifted to their row's index.
         let dead_end = (u32::from(DEAD) + 1) << shift;
         let scan_end = u32::from(plan.scan_end) << shift;
+        let lone_end = u32::from(plan.lone_end) << shift;
         // Below this a state needs more than a table step.
         let special_end = if COUNTED {
             u32::from(plan.reg_end) << shift
@@ -1996,8 +2240,13 @@ impl CompiledStream {
         let mut at = u32::from(self.state) << shift;
         let n = input.len();
         let mut i = 0;
-        // Scans in a row that found their byte near.
-        let mut near = 0;
+        // Scans in a row that found their byte near, in the low
+        // `NEAR_BITS` bits; above them, the pauses since a scan paid.
+        // One variable, so that a scan that pays resets both with the
+        // one store it had.
+        const NEAR_BITS: u32 = 8;
+        const PAUSES_MOST: u32 = (SCAN_PAUSE_MOST / SCAN_PAUSE).trailing_zeros();
+        let mut near: u32 = 0;
         // The scan state searched last, and its needles.
         let mut scanned = u32::MAX;
         let mut needles = &Needles::Bytes([1, 0, 0, 0]);
@@ -2010,23 +2259,35 @@ impl CompiledStream {
                     (at, i) = plan.register_steps(at, &mut self.registers, input, i);
                     continue;
                 }
-                if n - i >= SCAN_MIN && near < SCAN_NEAR {
-                    // A scan state: nothing changes before one of its
-                    // bytes.
+                if n - i >= SCAN_MIN && near & ((1 << NEAR_BITS) - 1) < SCAN_NEAR {
+                    // A scan state: before one of its bytes the stream
+                    // only moves among the states that share the scan.
+                    let mut close = SCAN_CLOSE;
                     if at != scanned {
                         scanned = at;
                         needles = needles_of(plan, (at >> shift) as usize);
+                        close = SCAN_CLOSE_OTHER;
                     }
                     let rest = &input[i..];
                     let found = needles.find(rest).unwrap_or(rest.len());
-                    near = if found < SCAN_CLOSE { near + 1 } else { 0 };
+                    if SHARED && at >= lone_end && found > 0 {
+                        // A scan shared by several states: the last byte
+                        // passed says which of them this is.
+                        at = next[at as usize + classes[rest[found - 1] as usize] as usize];
+                    }
+                    near = if found < close { near + 1 } else { 0 };
                     i += found;
                 } else {
                     // Too little left to scan, or the bytes awaited are
                     // frequent here: table steps without regard for scan
-                    // states, for a while.
-                    near = 0;
-                    let end = n.min(i + SCAN_PAUSE);
+                    // states, for a while.  Then two scans that do not
+                    // pay are enough to pause again: two and not one, so
+                    // that an input with one of the bytes right after
+                    // each pause (lines of that length) is scanned again.
+                    // A pause after a pause is twice as long.
+                    let pauses = near >> NEAR_BITS;
+                    let end = n.min(i + (SCAN_PAUSE << pauses));
+                    near = (pauses + 1).min(PAUSES_MOST) << NEAR_BITS | (SCAN_NEAR - 2);
                     while i < end {
                         at = next[at as usize + classes[input[i] as usize] as usize];
                         i += 1;
