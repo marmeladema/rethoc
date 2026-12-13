@@ -93,6 +93,10 @@ pub use info::{
 #[doc(hidden)]
 pub use memrange::memrange as memrange_simd;
 #[doc(hidden)]
+pub use memrange::memrange_inv as memrange_inv_simd;
+#[doc(hidden)]
+pub use memrange::memrange_inv_scalar;
+#[doc(hidden)]
 pub use memrange::memrange_scalar;
 
 /// Re-export so users do not need a direct `regex-syntax` dependency.

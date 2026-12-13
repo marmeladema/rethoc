@@ -2,6 +2,8 @@
 //!
 //! `memclass(table, haystack)` finds the index of the first byte in
 //! `haystack` that belongs to a precomputed set of up to 8 bytes.
+//! `memclass_inv` finds the first byte that does NOT belong to the set:
+//! the same kernel with the match mask inverted.
 //!
 //! **Core technique**: split each byte into two 4-bit nibbles, use
 //! SIMD shuffle (`vtbl`/`vpshufb`) to look up each nibble in a
@@ -73,7 +75,23 @@ pub fn memclass(table: &MemclassTable, haystack: &[u8]) -> Option<usize> {
     if haystack.is_empty() {
         return None;
     }
-    imp::memclass(table, haystack)
+    imp::memclass::<false>(table, haystack)
+}
+
+/// Find the first byte in `haystack` that does NOT belong to the class
+/// defined by `table`.
+///
+/// Returns `None` if the haystack is empty or every byte is a member.
+///
+/// Uses SIMD acceleration (NEON on aarch64, SSE2/AVX2 on x86_64) when
+/// available, falling back to a scalar loop for short haystacks or
+/// unsupported targets.
+#[inline]
+pub fn memclass_inv(table: &MemclassTable, haystack: &[u8]) -> Option<usize> {
+    if haystack.is_empty() {
+        return None;
+    }
+    imp::memclass::<true>(table, haystack)
 }
 
 /// Scalar byte-at-a-time implementation, exposed for benchmarking.
@@ -83,13 +101,23 @@ pub fn memclass_scalar(table: &MemclassTable, haystack: &[u8]) -> Option<usize> 
     if haystack.is_empty() {
         return None;
     }
-    memclass_fallback(table, haystack)
+    memclass_fallback::<false>(table, haystack)
+}
+
+/// Scalar byte-at-a-time inverted implementation, exposed for benchmarking.
+#[doc(hidden)]
+#[inline]
+pub fn memclass_inv_scalar(table: &MemclassTable, haystack: &[u8]) -> Option<usize> {
+    if haystack.is_empty() {
+        return None;
+    }
+    memclass_fallback::<true>(table, haystack)
 }
 
 /// Scalar fallback: simple byte-at-a-time loop.
 #[inline]
-fn memclass_fallback(table: &MemclassTable, haystack: &[u8]) -> Option<usize> {
-    haystack.iter().position(|&b| table.contains(b))
+fn memclass_fallback<const INVERT: bool>(table: &MemclassTable, haystack: &[u8]) -> Option<usize> {
+    haystack.iter().position(|&b| table.contains(b) != INVERT)
 }
 
 // ---------------------------------------------------------------------------
@@ -101,13 +129,16 @@ mod imp {
     use core::arch::x86_64::*;
 
     #[inline]
-    pub(super) fn memclass(table: &MemclassTable, haystack: &[u8]) -> Option<usize> {
+    pub(super) fn memclass<const INVERT: bool>(
+        table: &MemclassTable,
+        haystack: &[u8],
+    ) -> Option<usize> {
         if is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 detected at runtime.
-            unsafe { memclass_avx2(table, haystack) }
+            unsafe { memclass_avx2::<INVERT>(table, haystack) }
         } else {
             // SAFETY: SSE2 is baseline on x86_64.
-            unsafe { memclass_sse2(table, haystack) }
+            unsafe { memclass_sse2::<INVERT>(table, haystack) }
         }
     }
 
@@ -116,10 +147,13 @@ mod imp {
     const SSE2_WIDTH: usize = 16;
 
     #[target_feature(enable = "sse2", enable = "ssse3")]
-    unsafe fn memclass_sse2(table: &MemclassTable, haystack: &[u8]) -> Option<usize> {
+    unsafe fn memclass_sse2<const INVERT: bool>(
+        table: &MemclassTable,
+        haystack: &[u8],
+    ) -> Option<usize> {
         let len = haystack.len();
         if len < SSE2_WIDTH {
-            return memclass_fallback(table, haystack);
+            return memclass_fallback::<INVERT>(table, haystack);
         }
 
         // SAFETY: SSE2/SSSE3 are enabled on this function; the tables are 16 bytes and every haystack load stays within `haystack` (len >= 16).
@@ -131,7 +165,7 @@ mod imp {
 
             // First unaligned load: [0, 16)
             let chunk = _mm_loadu_si128(ptr as *const __m128i);
-            let bits = test_sse2(chunk, v_lo_table, v_hi_table, v_mask_lo);
+            let bits = test_sse2::<INVERT>(chunk, v_lo_table, v_hi_table, v_mask_lo);
             if bits != 0 {
                 return Some(bits.trailing_zeros() as usize);
             }
@@ -144,7 +178,7 @@ mod imp {
 
             while p < p_end {
                 let chunk = _mm_load_si128(p);
-                let bits = test_sse2(chunk, v_lo_table, v_hi_table, v_mask_lo);
+                let bits = test_sse2::<INVERT>(chunk, v_lo_table, v_hi_table, v_mask_lo);
                 if bits != 0 {
                     let offset = (p as usize) - (ptr as usize);
                     return Some(offset + bits.trailing_zeros() as usize);
@@ -154,7 +188,7 @@ mod imp {
 
             // Final unaligned load: [len-16, len)
             let chunk = _mm_loadu_si128(ptr.add(len - SSE2_WIDTH) as *const __m128i);
-            let bits = test_sse2(chunk, v_lo_table, v_hi_table, v_mask_lo);
+            let bits = test_sse2::<INVERT>(chunk, v_lo_table, v_hi_table, v_mask_lo);
             if bits != 0 {
                 return Some(len - SSE2_WIDTH + bits.trailing_zeros() as usize);
             }
@@ -164,9 +198,9 @@ mod imp {
     }
 
     /// Test 16 bytes: returns a bitmask where bit `i` is set if byte `i`
-    /// is a member of the class.
+    /// is a member of the class (a non-member when `INVERT`).
     #[inline(always)]
-    unsafe fn test_sse2(
+    unsafe fn test_sse2<const INVERT: bool>(
         chunk: __m128i,
         v_lo_table: __m128i,
         v_hi_table: __m128i,
@@ -182,14 +216,13 @@ mod imp {
             let hi_bits = _mm_shuffle_epi8(v_hi_table, hi_nibbles);
             // A byte matches iff both nibble lookups share a bit.
             let matched = _mm_and_si128(lo_bits, hi_bits);
-            // Convert to bitmask: any non-zero byte → bit set.
-            // _mm_cmpeq_epi8 with zero gives 0xFF for zero bytes;
-            // we want the inverse (non-zero = match).
+            // _mm_cmpeq_epi8 with zero gives 0xFF for non-member bytes, so
+            // its movemask IS the inverted answer; the positive search pays
+            // the NOT (masked to the 16 real lanes), the inverted one is free.
             let zero = _mm_setzero_si128();
             let is_zero = _mm_cmpeq_epi8(matched, zero);
-            // Invert: matched bytes have 0 in is_zero → bit clear in movemask.
-            // So we invert the movemask.
-            !_mm_movemask_epi8(is_zero) & 0xFFFF
+            let bits = _mm_movemask_epi8(is_zero);
+            if INVERT { bits } else { !bits & 0xFFFF }
         }
     }
 
@@ -198,11 +231,14 @@ mod imp {
     const AVX2_WIDTH: usize = 32;
 
     #[target_feature(enable = "avx2")]
-    unsafe fn memclass_avx2(table: &MemclassTable, haystack: &[u8]) -> Option<usize> {
+    unsafe fn memclass_avx2<const INVERT: bool>(
+        table: &MemclassTable,
+        haystack: &[u8],
+    ) -> Option<usize> {
         let len = haystack.len();
         if len < AVX2_WIDTH {
             // SAFETY: AVX2 implies SSE2 and SSSE3.
-            return unsafe { memclass_sse2(table, haystack) };
+            return unsafe { memclass_sse2::<INVERT>(table, haystack) };
         }
 
         // SAFETY: AVX2 is enabled on this function; the tables are 16 bytes and every haystack load stays within `haystack` (len >= 32).
@@ -217,7 +253,7 @@ mod imp {
 
             // First unaligned load: [0, 32)
             let chunk = _mm256_loadu_si256(ptr as *const __m256i);
-            let bits = test_avx2(chunk, v_lo_table, v_hi_table, v_mask_lo);
+            let bits = test_avx2::<INVERT>(chunk, v_lo_table, v_hi_table, v_mask_lo);
             if bits != 0 {
                 return Some(bits.trailing_zeros() as usize);
             }
@@ -230,7 +266,7 @@ mod imp {
 
             while p < p_end {
                 let chunk = _mm256_load_si256(p);
-                let bits = test_avx2(chunk, v_lo_table, v_hi_table, v_mask_lo);
+                let bits = test_avx2::<INVERT>(chunk, v_lo_table, v_hi_table, v_mask_lo);
                 if bits != 0 {
                     let offset = (p as usize) - (ptr as usize);
                     return Some(offset + bits.trailing_zeros() as usize);
@@ -240,7 +276,7 @@ mod imp {
 
             // Final unaligned load: [len-32, len)
             let chunk = _mm256_loadu_si256(ptr.add(len - AVX2_WIDTH) as *const __m256i);
-            let bits = test_avx2(chunk, v_lo_table, v_hi_table, v_mask_lo);
+            let bits = test_avx2::<INVERT>(chunk, v_lo_table, v_hi_table, v_mask_lo);
             if bits != 0 {
                 return Some(len - AVX2_WIDTH + bits.trailing_zeros() as usize);
             }
@@ -250,9 +286,9 @@ mod imp {
     }
 
     /// Test 32 bytes: returns a bitmask where bit `i` is set if byte `i`
-    /// is a member of the class.
+    /// is a member of the class (a non-member when `INVERT`).
     #[inline(always)]
-    unsafe fn test_avx2(
+    unsafe fn test_avx2<const INVERT: bool>(
         chunk: __m256i,
         v_lo_table: __m256i,
         v_hi_table: __m256i,
@@ -265,9 +301,13 @@ mod imp {
             let lo_bits = _mm256_shuffle_epi8(v_lo_table, lo_nibbles);
             let hi_bits = _mm256_shuffle_epi8(v_hi_table, hi_nibbles);
             let matched = _mm256_and_si256(lo_bits, hi_bits);
+            // cmpeq-with-zero marks non-members, so its movemask IS the
+            // inverted answer; the positive search pays the NOT (all 32
+            // movemask bits are real lanes).
             let zero = _mm256_setzero_si256();
             let is_zero = _mm256_cmpeq_epi8(matched, zero);
-            !_mm256_movemask_epi8(is_zero)
+            let bits = _mm256_movemask_epi8(is_zero);
+            if INVERT { bits } else { !bits }
         }
     }
 }
@@ -283,16 +323,22 @@ mod imp {
     const NEON_WIDTH: usize = 16;
 
     #[inline]
-    pub(super) fn memclass(table: &MemclassTable, haystack: &[u8]) -> Option<usize> {
+    pub(super) fn memclass<const INVERT: bool>(
+        table: &MemclassTable,
+        haystack: &[u8],
+    ) -> Option<usize> {
         // SAFETY: NEON availability guaranteed by cfg(target_feature = "neon").
-        unsafe { memclass_neon(table, haystack) }
+        unsafe { memclass_neon::<INVERT>(table, haystack) }
     }
 
     #[target_feature(enable = "neon")]
-    unsafe fn memclass_neon(table: &MemclassTable, haystack: &[u8]) -> Option<usize> {
+    unsafe fn memclass_neon<const INVERT: bool>(
+        table: &MemclassTable,
+        haystack: &[u8],
+    ) -> Option<usize> {
         let len = haystack.len();
         if len < NEON_WIDTH {
-            return memclass_fallback(table, haystack);
+            return memclass_fallback::<INVERT>(table, haystack);
         }
 
         unsafe {
@@ -303,7 +349,7 @@ mod imp {
 
             // First load: [0, 16)
             let chunk = vld1q_u8(ptr);
-            if let Some(pos) = test_neon(chunk, v_lo_table, v_hi_table, v_mask_lo) {
+            if let Some(pos) = test_neon::<INVERT>(chunk, v_lo_table, v_hi_table, v_mask_lo) {
                 return Some(pos);
             }
 
@@ -315,7 +361,7 @@ mod imp {
 
             while p < p_end {
                 let chunk = vld1q_u8(p);
-                if let Some(pos) = test_neon(chunk, v_lo_table, v_hi_table, v_mask_lo) {
+                if let Some(pos) = test_neon::<INVERT>(chunk, v_lo_table, v_hi_table, v_mask_lo) {
                     let offset = (p as usize) - (ptr as usize);
                     return Some(offset + pos);
                 }
@@ -324,7 +370,7 @@ mod imp {
 
             // Final load: [len-16, len)
             let chunk = vld1q_u8(ptr.add(len - NEON_WIDTH));
-            if let Some(pos) = test_neon(chunk, v_lo_table, v_hi_table, v_mask_lo) {
+            if let Some(pos) = test_neon::<INVERT>(chunk, v_lo_table, v_hi_table, v_mask_lo) {
                 return Some(len - NEON_WIDTH + pos);
             }
 
@@ -332,9 +378,10 @@ mod imp {
         }
     }
 
-    /// Test 16 bytes: returns `Some(pos)` of the first matching byte.
+    /// Test 16 bytes: returns `Some(pos)` of the first matching byte
+    /// (first non-member when `INVERT`).
     #[inline(always)]
-    unsafe fn test_neon(
+    unsafe fn test_neon<const INVERT: bool>(
         chunk: uint8x16_t,
         v_lo_table: uint8x16_t,
         v_hi_table: uint8x16_t,
@@ -349,6 +396,14 @@ mod imp {
             let hi_bits = vqtbl1q_u8(v_hi_table, hi_nibbles);
             // Match = both nibble lookups share a bit.
             let matched = vandq_u8(lo_bits, hi_bits);
+            // A member byte is non-zero but NOT all-ones (it carries a single
+            // class bit), so a u64 NOT cannot invert it directly: normalize
+            // non-members to 0xFF with a compare against zero first.
+            let matched = if INVERT {
+                vceqq_u8(matched, vdupq_n_u8(0))
+            } else {
+                matched
+            };
 
             // Find first non-zero byte via u64 lane inspection.
             let matched_u64 = vreinterpretq_u64_u8(matched);
@@ -376,8 +431,11 @@ mod imp {
     use super::{MemclassTable, memclass_fallback};
 
     #[inline]
-    pub(super) fn memclass(table: &MemclassTable, haystack: &[u8]) -> Option<usize> {
-        memclass_fallback(table, haystack)
+    pub(super) fn memclass<const INVERT: bool>(
+        table: &MemclassTable,
+        haystack: &[u8],
+    ) -> Option<usize> {
+        memclass_fallback::<INVERT>(table, haystack)
     }
 }
 
@@ -579,5 +637,161 @@ mod tests {
         // 0x32: lo=2, hi=3.  lo_table[2] has bit for 0x12, hi_table[3] has bit for 0x34.
         // AND = different bits → 0.
         assert!(!t.contains(0x32));
+    }
+
+    // ── memclass_inv search ──
+
+    #[test]
+    fn test_inv_empty_haystack() {
+        let t = MemclassTable::new(b"x");
+        assert_eq!(memclass_inv(&t, &[]), None);
+    }
+
+    #[test]
+    fn test_inv_no_match() {
+        // Every byte is a member → no non-member found.
+        let t = MemclassTable::new(b"ab");
+        assert_eq!(memclass_inv(&t, b"abbaabababbbaaab"), None);
+    }
+
+    #[test]
+    fn test_inv_first_byte_matches() {
+        let t = MemclassTable::new(b"aA");
+        assert_eq!(memclass_inv(&t, b"xaAaAa"), Some(0));
+    }
+
+    #[test]
+    fn test_inv_last_byte_matches() {
+        let t = MemclassTable::new(b"ab");
+        assert_eq!(memclass_inv(&t, b"ababa!"), Some(5));
+    }
+
+    #[test]
+    fn test_inv_match_in_middle() {
+        let t = MemclassTable::new(b"05");
+        let hay = b"0505050505050505X505";
+        assert_eq!(memclass_inv(&t, hay), Some(16));
+    }
+
+    #[test]
+    fn test_inv_eight_byte_class() {
+        let t = MemclassTable::new(b"aAbBcCdD");
+        assert_eq!(memclass_inv(&t, b"aAbBcCdDaA"), None);
+        assert_eq!(memclass_inv(&t, b"aAbBcCdDaAe"), Some(10));
+    }
+
+    // ── Large haystacks (exercise SIMD paths) ──
+
+    #[test]
+    fn test_inv_large_no_match() {
+        let t = MemclassTable::new(b"x");
+        let hay = vec![b'x'; 1024];
+        assert_eq!(memclass_inv(&t, &hay), None);
+    }
+
+    #[test]
+    fn test_inv_large_match_at_start() {
+        let t = MemclassTable::new(b"x");
+        let mut hay = vec![b'x'; 1024];
+        hay[0] = b'a';
+        assert_eq!(memclass_inv(&t, &hay), Some(0));
+    }
+
+    #[test]
+    fn test_inv_large_match_at_end() {
+        let t = MemclassTable::new(b"x");
+        let mut hay = vec![b'x'; 1024];
+        hay[1023] = b'a';
+        assert_eq!(memclass_inv(&t, &hay), Some(1023));
+    }
+
+    #[test]
+    fn test_inv_large_match_past_simd_boundary() {
+        let t = MemclassTable::new(b"xX");
+        let mut hay = vec![b'x'; 1024];
+        hay[500] = b'a';
+        assert_eq!(memclass_inv(&t, &hay), Some(500));
+    }
+
+    #[test]
+    fn test_inv_all_bytes_match() {
+        let t = MemclassTable::new(b"a");
+        let hay = vec![b'b'; 256];
+        assert_eq!(memclass_inv(&t, &hay), Some(0));
+    }
+
+    #[test]
+    fn test_inv_various_lengths() {
+        // Test lengths around SIMD boundaries (16, 32), including the
+        // scalar-fallback short-haystack path.
+        let t = MemclassTable::new(b"aAbB");
+        for len in 1..=128 {
+            let mut hay = vec![b'a'; len];
+            assert_eq!(memclass_inv(&t, &hay), None, "len={len}");
+            hay[len - 1] = b'z';
+            assert_eq!(memclass_inv(&t, &hay), Some(len - 1), "len={len}");
+            hay[0] = b'z';
+            assert_eq!(memclass_inv(&t, &hay), Some(0), "len={len}");
+        }
+    }
+
+    // ── Scalar vs SIMD consistency ──
+
+    #[test]
+    fn test_inv_scalar_matches_simd() {
+        let t = MemclassTable::new(b"aAbBxX");
+        for pos in 0..256 {
+            let mut hay = vec![b'X'; 256];
+            hay[pos] = b'.';
+            let scalar = memclass_inv_scalar(&t, &hay);
+            let simd = memclass_inv(&t, &hay);
+            assert_eq!(
+                scalar, simd,
+                "mismatch at pos {pos}: scalar={scalar:?}, simd={simd:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_inv_random_data_matches_scalar() {
+        // Deterministic pseudo-random data (LCG) over alignments and lengths.
+        let mut data = vec![0u8; 1024];
+        let mut state: u32 = 0xDEAD_BEEF;
+        for b in data.iter_mut() {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *b = (state >> 16) as u8;
+        }
+
+        let t = MemclassTable::new(&[0x00, 0x12, 0x34, 0xFF]);
+        for start in 0..64 {
+            for len in [1, 2, 15, 16, 17, 31, 32, 33, 63, 64, 128, 256, 512] {
+                if start + len > data.len() {
+                    continue;
+                }
+                let hay = &data[start..start + len];
+                let expected = hay.iter().position(|&b| !t.contains(b));
+                assert_eq!(memclass_inv(&t, hay), expected, "start={start}, len={len}");
+                assert_eq!(
+                    memclass_inv_scalar(&t, hay),
+                    expected,
+                    "start={start}, len={len}"
+                );
+            }
+        }
+    }
+
+    // ── Boundary values ──
+
+    #[test]
+    fn test_inv_byte_zero_member() {
+        // 0x00 is a member; the first non-member is elsewhere.
+        let t = MemclassTable::new(&[0u8]);
+        assert_eq!(memclass_inv(&t, &[0, 0, 0, 5]), Some(3));
+    }
+
+    #[test]
+    fn test_inv_byte_255_member() {
+        let t = MemclassTable::new(&[255u8]);
+        assert_eq!(memclass_inv(&t, &[255, 255, 0]), Some(2));
     }
 }
