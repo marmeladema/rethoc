@@ -100,14 +100,15 @@ mod imp {
         let Some((first, rest)) = haystack.split_first_chunk::<SSE2_WIDTH>() else {
             return memrange_fallback::<INVERT>(lo, hi, haystack);
         };
+        let no_hit = no_hit_sse2::<INVERT>();
         // SAFETY: SSE2 is baseline on x86_64. The array holds a full vector
         // and loadu does not require it to be aligned.
         let bits = unsafe {
             let chunk = _mm_loadu_si128(first.as_ptr().cast());
-            test_sse2::<INVERT>(chunk, _mm_set1_epi8(lo as i8), _mm_set1_epi8(hi as i8))
+            test_sse2(chunk, _mm_set1_epi8(lo as i8), _mm_set1_epi8(hi as i8))
         };
-        if bits != 0 {
-            return Some(bits.trailing_zeros() as usize);
+        if bits != no_hit {
+            return Some((bits ^ no_hit).trailing_zeros() as usize);
         }
 
         let offset = if rest.len() >= AVX2_WIDTH && is_x86_feature_detected!("avx2") {
@@ -136,12 +137,13 @@ mod imp {
             let ptr = haystack.as_ptr();
             let v_lo = _mm_set1_epi8(lo as i8);
             let v_hi = _mm_set1_epi8(hi as i8);
+            let no_hit = no_hit_sse2::<INVERT>();
 
             // First unaligned load: [0, 16)
             let chunk = _mm_loadu_si128(ptr as *const __m128i);
-            let bits = test_sse2::<INVERT>(chunk, v_lo, v_hi);
-            if bits != 0 {
-                return Some(bits.trailing_zeros() as usize);
+            let bits = test_sse2(chunk, v_lo, v_hi);
+            if bits != no_hit {
+                return Some((bits ^ no_hit).trailing_zeros() as usize);
             }
 
             // Aligned middle loop.
@@ -152,19 +154,19 @@ mod imp {
 
             while p < p_end {
                 let chunk = _mm_load_si128(p);
-                let bits = test_sse2::<INVERT>(chunk, v_lo, v_hi);
-                if bits != 0 {
+                let bits = test_sse2(chunk, v_lo, v_hi);
+                if bits != no_hit {
                     let offset = (p as usize) - (ptr as usize);
-                    return Some(offset + bits.trailing_zeros() as usize);
+                    return Some(offset + (bits ^ no_hit).trailing_zeros() as usize);
                 }
                 p = p.add(1);
             }
 
             // Final unaligned load: [len-16, len)
             let chunk = _mm_loadu_si128(ptr.add(len - SSE2_WIDTH) as *const __m128i);
-            let bits = test_sse2::<INVERT>(chunk, v_lo, v_hi);
-            if bits != 0 {
-                return Some(len - SSE2_WIDTH + bits.trailing_zeros() as usize);
+            let bits = test_sse2(chunk, v_lo, v_hi);
+            if bits != no_hit {
+                return Some(len - SSE2_WIDTH + (bits ^ no_hit).trailing_zeros() as usize);
             }
 
             None
@@ -172,18 +174,26 @@ mod imp {
     }
 
     /// Test 16 bytes: returns a bitmask where bit `i` is set if byte `i`
-    /// is in `[lo, hi]` (outside it when `INVERT`).
+    /// is in `[lo, hi]`.  The caller compares against [`no_hit_sse2`] so an
+    /// inverted search costs nothing per vector.
     #[inline(always)]
-    unsafe fn test_sse2<const INVERT: bool>(chunk: __m128i, v_lo: __m128i, v_hi: __m128i) -> i32 {
+    unsafe fn test_sse2(chunk: __m128i, v_lo: __m128i, v_hi: __m128i) -> i32 {
         // SAFETY: the caller has the required target feature enabled; these are register-only intrinsics.
         unsafe {
             let clamped = _mm_min_epu8(_mm_max_epu8(chunk, v_lo), v_hi);
-            let bits = _mm_movemask_epi8(_mm_cmpeq_epi8(clamped, chunk));
-            // Bits 16..32 of the SSE movemask are zero; a bare NOT would set
-            // them and report a phantom match at offset 16 on an all-in-range
-            // chunk, so mask back down to the 16 real lanes.
-            if INVERT { !bits & 0xFFFF } else { bits }
+            _mm_movemask_epi8(_mm_cmpeq_epi8(clamped, chunk))
         }
+    }
+
+    /// The raw mask of a vector with nothing to report: every lane in range
+    /// for an inverted search, no lane in range otherwise.  Comparing the
+    /// raw mask against this keeps the inversion out of the per-vector
+    /// loop; the XOR that recovers hit positions runs once, on exit.  Only
+    /// bits 0..16 of the SSE movemask are real lanes, hence 0xFFFF and not
+    /// -1: XORing with -1 would set the dead bits and report a phantom hit
+    /// at offset 16.
+    const fn no_hit_sse2<const INVERT: bool>() -> i32 {
+        if INVERT { 0xFFFF } else { 0 }
     }
 
     // -- AVX2 (32 bytes per iteration) --
@@ -204,12 +214,13 @@ mod imp {
             let ptr = haystack.as_ptr();
             let v_lo = _mm256_set1_epi8(lo as i8);
             let v_hi = _mm256_set1_epi8(hi as i8);
+            let no_hit = no_hit_avx2::<INVERT>();
 
             // First unaligned load: [0, 32)
             let chunk = _mm256_loadu_si256(ptr as *const __m256i);
-            let bits = test_avx2::<INVERT>(chunk, v_lo, v_hi);
-            if bits != 0 {
-                return Some(bits.trailing_zeros() as usize);
+            let bits = test_avx2(chunk, v_lo, v_hi);
+            if bits != no_hit {
+                return Some((bits ^ no_hit).trailing_zeros() as usize);
             }
 
             // Aligned middle loop.
@@ -220,19 +231,19 @@ mod imp {
 
             while p < p_end {
                 let chunk = _mm256_load_si256(p);
-                let bits = test_avx2::<INVERT>(chunk, v_lo, v_hi);
-                if bits != 0 {
+                let bits = test_avx2(chunk, v_lo, v_hi);
+                if bits != no_hit {
                     let offset = (p as usize) - (ptr as usize);
-                    return Some(offset + bits.trailing_zeros() as usize);
+                    return Some(offset + (bits ^ no_hit).trailing_zeros() as usize);
                 }
                 p = p.add(1);
             }
 
             // Final unaligned load: [len-32, len)
             let chunk = _mm256_loadu_si256(ptr.add(len - AVX2_WIDTH) as *const __m256i);
-            let bits = test_avx2::<INVERT>(chunk, v_lo, v_hi);
-            if bits != 0 {
-                return Some(len - AVX2_WIDTH + bits.trailing_zeros() as usize);
+            let bits = test_avx2(chunk, v_lo, v_hi);
+            if bits != no_hit {
+                return Some(len - AVX2_WIDTH + (bits ^ no_hit).trailing_zeros() as usize);
             }
 
             None
@@ -240,16 +251,20 @@ mod imp {
     }
 
     /// Test 32 bytes: returns a bitmask where bit `i` is set if byte `i`
-    /// is in `[lo, hi]` (outside it when `INVERT`).
+    /// is in `[lo, hi]`.  The caller compares against [`no_hit_avx2`] so an
+    /// inverted search costs nothing per vector.
     #[inline(always)]
-    unsafe fn test_avx2<const INVERT: bool>(chunk: __m256i, v_lo: __m256i, v_hi: __m256i) -> i32 {
+    unsafe fn test_avx2(chunk: __m256i, v_lo: __m256i, v_hi: __m256i) -> i32 {
         // SAFETY: the caller has the required target feature enabled; these are register-only intrinsics.
         unsafe {
             let clamped = _mm256_min_epu8(_mm256_max_epu8(chunk, v_lo), v_hi);
-            let bits = _mm256_movemask_epi8(_mm256_cmpeq_epi8(clamped, chunk));
-            // All 32 movemask bits are real lanes here; a bare NOT is exact.
-            if INVERT { !bits } else { bits }
+            _mm256_movemask_epi8(_mm256_cmpeq_epi8(clamped, chunk))
         }
+    }
+
+    /// [`no_hit_sse2`] for the AVX2 mask, where all 32 bits are real lanes.
+    const fn no_hit_avx2<const INVERT: bool>() -> i32 {
+        if INVERT { -1 } else { 0 }
     }
 }
 
@@ -336,19 +351,20 @@ mod imp {
 
             // Extract first match position via u64 lane inspection.
             // Each matching byte is 0xFF (all bits set), non-matching is 0x00.
-            // The lanes are exactly all-ones or all-zero, so a u64 NOT turns
-            // an in-range search into an out-of-range search.
+            // The lanes are exactly all-ones or all-zero, so comparing
+            // against all-ones instead of zero turns an in-range search
+            // into an out-of-range one; the XOR that recovers positions
+            // runs only on a hit.
             // On little-endian aarch64, byte 0 occupies the LSB of lane 0.
+            let no_hit: u64 = if INVERT { u64::MAX } else { 0 };
             let eq_u64 = vreinterpretq_u64_u8(eq);
             let lo64 = vgetq_lane_u64::<0>(eq_u64);
-            let lo64 = if INVERT { !lo64 } else { lo64 };
-            if lo64 != 0 {
-                return Some((lo64.trailing_zeros() / 8) as usize);
+            if lo64 != no_hit {
+                return Some(((lo64 ^ no_hit).trailing_zeros() / 8) as usize);
             }
             let hi64 = vgetq_lane_u64::<1>(eq_u64);
-            let hi64 = if INVERT { !hi64 } else { hi64 };
-            if hi64 != 0 {
-                return Some(8 + (hi64.trailing_zeros() / 8) as usize);
+            if hi64 != no_hit {
+                return Some(8 + ((hi64 ^ no_hit).trailing_zeros() / 8) as usize);
             }
             None
         }
