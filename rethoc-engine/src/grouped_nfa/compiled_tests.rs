@@ -410,18 +410,44 @@ fn scan_states_agree_on_long_inputs() {
         // A range of bytes leaves the start state, then a small class.
         (r"\d+\.\d+:\d+", &[b"abcdef 0.9:", b"01.:", b"abc"]),
         (r"[aeiou+-]k", &[b"xyzaeiou+-k", b"ak+", b"xyz"]),
+        // Scans shared by states that differ in the previous byte's
+        // class, and by a state with the one it falls back to.
+        (r"\bfoo", &[b"abcde f.o", b"fo f", b" .f", b"abc"]),
+        (
+            r"\bfoo.{0,9}bar",
+            &[b"abcde fo.bar", b"fo bar", b" .f", b"abc"],
+        ),
+        (r"foo\b.*\bbar", &[b"abcdefo bar.", b"fo.bar", b"abc"]),
+        (r"(?m)^foo$|\bq\B", &[b"abcdefo\nq", b"fo\n", b"q .\n"]),
+        (r"\d+\.\d+\.\d+", &[b"abcdef 0.9", b"01.", b"..a0"]),
+        (r"\Bfoo\B|(?m)^\w+:", &[b"abcdefo \n:", b"fo:\n", b" .:"]),
+        // Three and four states in one scan.
+        (r"\ba$", &[b"bcdefa ", b"a ", b" .b"]),
+        (r"\d+x$|\Bf", &[b"abcde0x f", b"0x", b"f 0", b"abc"]),
+        // A state that could add its disagreements to the bytes looked
+        // for without being reached.
+        (r"[a-zA-Z][A-z]x", &[b"0123aZ_x", b"a_x", b"_^x", b"012"]),
+        (r"[0-9a-f][0-f]x", &[b"zzzz0a:x", b"0:x", b":;x", b"zzz"]),
         (
             "((?:ASIA|AKIA|AROA|AIDA)([A-Z0-7]{16}))",
             &[b"ASIKROD0123abcxyz", b"AKIASD", b"abcxyz"],
         ),
     ];
-    let mut scanned = 0;
-    for &(pattern, alphabets) in cases {
-        let re = compile(pattern);
+    // Unrolled and with counters kept: the second has register states
+    // beside the scans.
+    let (mut scanned, mut shared, mut both) = (0, 0, 0);
+    for (&(pattern, alphabets), counted) in cases.iter().flat_map(|c| [(c, false), (c, true)]) {
+        let re = if counted {
+            compile_with(pattern, counters())
+        } else {
+            compile(pattern)
+        };
         let plan = re
             .compiled_plan()
             .unwrap_or_else(|e| panic!("`{pattern}`: {e}"));
         scanned += usize::from(plan.scan_states() > 0);
+        shared += usize::from(plan.shared_scan_states() > 0);
+        both += usize::from(plan.shared_scan_states() > 0 && plan.register_states() > 0);
         let oracle = oracle(pattern);
         let mut rng = Rng(0x5eed ^ pattern.len() as u64);
         for alphabet in alphabets {
@@ -455,7 +481,56 @@ fn scan_states_agree_on_long_inputs() {
             }
         }
     }
-    assert!(scanned >= 7, "{scanned} patterns have a scan state");
+    assert!(scanned >= 30, "{scanned} plans have a scan state");
+    assert!(shared >= 18, "{shared} plans have a shared scan");
+    assert!(both >= 1, "{both} plans have a shared scan and registers");
+}
+
+/// Which states share a scan: those that differ in the class of the
+/// previous byte, and a state with the one it falls back to when that
+/// one looks for more bytes; not a state whose fallback scans for no
+/// more bytes than the two would.
+#[test]
+fn scans_are_shared_where_that_stops_less_often() {
+    for (pattern, scans, shared) in [
+        // The start state alone.
+        ("foo", 1, 0),
+        ("foo$", 1, 0),
+        // The two start states, before a word byte and before another.
+        (r"\bfoo", 2, 2),
+        (r"\bfoo.{0,100}bar", 2, 2),
+        // The start state for a digit; the state after a digit for the
+        // dot, with the start state.
+        (r"\d+\.x", 2, 1),
+        // The start of a line could look for `f` with the state inside
+        // a line, which looks for one byte too (the line feed): not
+        // shared.
+        (r"(?m)^foo", 1, 0),
+        // Three states in a scan, and four (the most).
+        (r"\ba$", 3, 3),
+        (r"\W  ", 3, 3),
+        (r"\d+x$|\Bf", 4, 4),
+        // Two of a scan beside a scan of its own.
+        (r"\dqq", 3, 2),
+    ] {
+        let re = compile_with(pattern, counters());
+        let plan = re
+            .compiled_plan()
+            .unwrap_or_else(|e| panic!("`{pattern}`: {e}"));
+        assert_eq!(
+            (plan.scan_states(), plan.shared_scan_states()),
+            (scans, shared),
+            "`{pattern}`:\n{plan}"
+        );
+        // The dump says which.
+        let shown = plan.to_string();
+        assert_eq!(shown.matches(" scan for ").count(), scans, "{shown}");
+        assert_eq!(
+            shown.matches(" with other states\n").count(),
+            shared,
+            "{shown}"
+        );
+    }
 }
 
 /// `says_after` keeps one table per kind, indexed by the kind.
@@ -1757,6 +1832,9 @@ fn crs_report() {
             // count, the words rows alone would take, and the states
             // with registers and with a run.
             let mut regs = [0usize; 6];
+            // Scan states, those that share their scan, and the plans
+            // that have some of each.
+            let mut scans = [0usize; 4];
             let (mut time_ok, mut time_rejected, mut slowest) = (0.0f64, 0.0f64, (0.0f64, 0));
             for (i, re) in regexes.iter().enumerate() {
                 let Some(re) = re else { continue };
@@ -1774,6 +1852,10 @@ fn crs_report() {
                         bytes.push(plan.table_bytes());
                         work = work.max(plan.work());
                         raw_states += plan.raw_states();
+                        scans[0] += plan.scan_states();
+                        scans[1] += plan.shared_scan_states();
+                        scans[2] += usize::from(plan.scan_states() > 0);
+                        scans[3] += usize::from(plan.shared_scan_states() > 0);
                         if plan.register_words() > 0 {
                             let rows = build_with(
                                 re,
@@ -1824,6 +1906,7 @@ fn crs_report() {
                 "raw cap {cap:>6}, pruning {}: admitted {admitted:>3}, {raw_states} raw states; \
                  rejected by {reasons:?}\n\
                  \x20   states p50 {} p90 {} max {}; u8 ids would fit {}\n\
+                 \x20   scan states {} in {} plans, {} of them shared in {} plans\n\
                  \x20   table bytes p50 {} p90 {} max {} total {}\n\
                  \x20   build {:.3}s admitted, {:.3}s rejected, slowest {:.3}s (pattern {}); \
                  most work admitted {work}\n\
@@ -1834,6 +1917,10 @@ fn crs_report() {
                 pct(&states, 90),
                 states.last().copied().unwrap_or(0),
                 states.iter().filter(|&&s| s <= 256).count(),
+                scans[0],
+                scans[2],
+                scans[1],
+                scans[3],
                 pct(&bytes, 50),
                 pct(&bytes, 90),
                 bytes.last().copied().unwrap_or(0),

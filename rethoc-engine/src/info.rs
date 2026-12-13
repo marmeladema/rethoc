@@ -194,6 +194,8 @@ pub enum CompiledControlInfo {
         states: usize,
         /// States the stream scans for instead of stepping through.
         scan_states: usize,
+        /// Of those, the states that share their scan with other states.
+        shared_scan_states: usize,
         /// States with a transition that reads or writes registers.
         register_states: usize,
         /// Of those, the states in which the stream looks ahead for the
@@ -334,6 +336,7 @@ impl fmt::Display for CompiledControlInfo {
                 plan_bytes,
                 states,
                 scan_states,
+                shared_scan_states,
                 register_states,
                 run_states,
                 actions,
@@ -345,7 +348,7 @@ impl fmt::Display for CompiledControlInfo {
                 stream_bytes,
             } => write!(
                 f,
-                "admitted, {states} states ({scan_states} scanned, {register_states} with registers, {run_states} of them with a run; from {raw_states} raw, \
+                "admitted, {states} states ({scan_states} scanned, {shared_scan_states} of them with other states, {register_states} with registers, {run_states} of them with a run; from {raw_states} raw, \
                  {work} steps), {byte_classes} byte classes, {actions} actions; plan {plan_bytes} bytes, stream \
                  {stream_bytes} bytes ({register_words} register words, {count_registers} of one count)"
             ),

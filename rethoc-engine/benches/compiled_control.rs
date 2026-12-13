@@ -48,6 +48,12 @@ const AWS_KEY: &str = "((?:ASIA|AKIA|AROA|AIDA)([A-Z0-7]{16}))";
 /// A bounded gap, compiled with its count unrolled.
 const GAP: &str = "foo.{0,100}bar";
 
+/// A literal between word boundaries: its start states share a scan.
+const WORD: &str = r"\bfoobar\b";
+
+/// [`GAP`] after a word boundary: shared scans and registers.
+const WORD_GAP: &str = r"\bfoo.{0,100}bar";
+
 struct Fixture {
     name: String,
     regex: Regex,
@@ -136,6 +142,30 @@ fn fixtures() -> Vec<Fixture> {
     }
     let text = (reengage::Case::named("control_tier1_literal_text").haystack)(TEXT_SIZE);
     add("aws_key_text", AWS_KEY, 32, text);
+    // Scans shared by several states, without registers: the two start
+    // states of a word boundary, over text.  (The stream's loop comes in
+    // four kinds, with register states or without and with shared scans
+    // or without; `control_tier1_no_prefilter_text` is of this kind too,
+    // the literal fixtures of the kind with neither.)
+    let text = (reengage::Case::named("control_tier1_literal_text").haystack)(TEXT_SIZE);
+    add("word_text", WORD, 32, text);
+    // Two inputs that the rules for pausing a scan must not get wrong.
+    // Lines of one width near the length of a pause: the byte looked for
+    // comes right after each pause, and the next is a line away.
+    let mut lines = b"x\n".repeat(8);
+    lines.extend(
+        [&[b'x'; 131][..], b"\n"]
+            .concat()
+            .iter()
+            .copied()
+            .cycle()
+            .take(TEXT_SIZE),
+    );
+    add("lines_132", "(?m)^foo", 32, lines);
+    // Two scan states that alternate, each finding its byte a few bytes
+    // on: neither scan pays, though one of them is not close.
+    let input = b"1aaaa.a".iter().copied().cycle().take(TEXT_SIZE).collect();
+    add("scans_alternate", r"\d+\.\d+", 32, input);
     // A counted gap unrolled: over text, where it is seldom entered, and
     // over an input that enters it every 150 bytes and never leaves it by
     // `bar`.
@@ -273,6 +303,21 @@ fn benchmarks(c: &mut Criterion) {
         entered.extend(filler.iter().copied().cycle().take(147));
         let input = entered.iter().copied().cycle().take(TEXT_SIZE).collect();
         cases.push((name, "foo.{10,100}bar", input));
+    }
+    // Register states and shared scans in one plan (the other counted
+    // fixtures have registers only, but for
+    // `tier2_word_boundary_gap_once`, which has one candidate): over
+    // text, and with the gap entered every 150 bytes.
+    let text = (reengage::Case::named("control_tier1_literal_text").haystack)(TEXT_SIZE);
+    cases.push(("word_gap_text", WORD_GAP, text));
+    for (name, filler) in [
+        ("word_gap_entered", &b"x"[..]),
+        ("word_gap_entered_near", b"xxxxxxbxxxxf"),
+    ] {
+        let mut entered = b" foo".to_vec();
+        entered.extend(filler.iter().copied().cycle().take(146));
+        let input = entered.iter().copied().cycle().take(TEXT_SIZE).collect();
+        cases.push((name, WORD_GAP, input));
     }
     for (name, pattern, input) in &cases {
         let (name, pattern) = (*name, *pattern);

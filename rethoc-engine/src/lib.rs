@@ -1409,6 +1409,7 @@ impl Regex {
                     plan_bytes: plan.heap_bytes(),
                     states: plan.states(),
                     scan_states: plan.scan_states(),
+                    shared_scan_states: plan.shared_scan_states(),
                     register_states: plan.register_states(),
                     run_states: plan.run_states(),
                     actions: plan.actions(),

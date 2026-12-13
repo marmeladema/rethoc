@@ -59,7 +59,7 @@ use super::super::{Increment, Op, Row, Scope, Succ};
 use super::has;
 use super::{
     CompiledLimits, CompiledPlan, CompiledRejection, DEAD, Explorer, Interner, MATCH, Needles, Sim,
-    minimise_from, ones, set,
+    minimise_from, ones, scans_of, set,
 };
 use crate::StateIdx;
 
@@ -1765,21 +1765,18 @@ fn table(
     };
 
     // Register states: those with an action or a certain probe.  Of the
-    // others, scan states: those that all bytes but a few keep.
+    // others, scan states (`scans_of`).
     let mut is_reg = vec![false; states];
-    let mut needles_of: Vec<Option<Needles>> = vec![None; states];
-    for state in 2..states {
-        is_reg[state] = (0..k).any(|c| letter(state, c).0 != 0) || letter(state, k + 1).0 != 0;
-        if !is_reg[state] {
-            let mut leaves = [false; 256];
-            for b in 0..=255u8 {
-                leaves[b as usize] = plain(state, raw.classes[b as usize] as usize) != state;
-            }
-            needles_of[state] = Needles::new(&leaves);
-        }
+    for (state, reg) in is_reg.iter_mut().enumerate().skip(2) {
+        *reg = (0..k).any(|c| letter(state, c).0 != 0) || letter(state, k + 1).0 != 0;
     }
+    let needles_of = scans_of(states, &raw.classes, &plain, &|state| {
+        state >= 2 && !is_reg[state]
+    });
     let mut order: Vec<usize> = vec![MATCH as usize, DEAD as usize];
-    order.extend((2..states).filter(|&s| needles_of[s].is_some()));
+    order.extend((2..states).filter(|&s| matches!(needles_of[s], Some((_, false)))));
+    let lone_end = order.len();
+    order.extend((2..states).filter(|&s| matches!(needles_of[s], Some((_, true)))));
     let scan_end = order.len();
     order.extend((2..states).filter(|&s| is_reg[s]));
     let reg_end = order.len();
@@ -1998,7 +1995,7 @@ fn table(
     }
     let needles: Vec<Needles> = order[2..scan_end]
         .iter()
-        .map(|&s| needles_of[s].expect("a scan state"))
+        .map(|&s| needles_of[s].expect("a scan state").0)
         .collect();
     #[cfg(test)]
     let layout = (!limits.merge).then(|| {
@@ -2053,6 +2050,7 @@ fn table(
         next: next.into_boxed_slice(),
         finals: finals.into_boxed_slice(),
         scan_end: scan_end as u16,
+        lone_end: lone_end as u16,
         reg_end: reg_end as u16,
         needles: needles.into_boxed_slice(),
         start: (target(raw.start) >> shift) as u16,
@@ -2061,6 +2059,8 @@ fn table(
         counted: (reg_end > scan_end || !counted.final_probes.is_empty())
             .then(|| Box::new(counted)),
     };
+    #[cfg(test)]
+    plan.check_scans();
     let bytes = plan.table_bytes();
     if bytes > limits.max_table_bytes {
         return Err(CompiledRejection::TableTooLarge {

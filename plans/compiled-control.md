@@ -429,10 +429,32 @@ Added only where C3 or C5 measurements justify them.
 - **Scan.** A state s whose transition is s itself, with no operation, on
   every byte class except a set E, where the bytes of E fit an existing
   search: at most three bytes (`memchr`), at most eight (`memclass`), or a
-  range of at most 16 values (`memrange`). The stream searches for the
+  range of at most 64 values (`memrange`). The stream searches for the
   next byte of E. States whose E is larger are not accelerated; the
   derivative engines report that vectorised search loses there. First
   version: only states of plans with one previous-byte class.
+
+  As built (after C5): a scan may be *shared*. A state that is not kept
+  by all bytes but a few may still be one of up to four states such
+  that every byte outside E leads from each of them to the same one of
+  them. A stream in any of them stays among them until a byte of E, and
+  the one it is in after a byte is the successor of any of them by that
+  byte: the stream searches for E, then takes one table step on the
+  last byte passed. The states tried are the state and its successors
+  by the most bytes, one more at a time, each of which a byte outside
+  E must lead to. This is what states that
+  differ in the previous-byte class look like (`\bfoo` before its `f`:
+  one state after a word byte, one after another), and it is defined on
+  the table, so it also covers a state and the one it falls back to
+  (`\d+\.\d+`: after a digit, search for `.`; the start state alone
+  searches for ten digits).
+
+  A shared scan is not always the better one: in `foo` the state after
+  `f` could search for `o` with the start state, and would stop at
+  every `o` of a text. It is left out when a state it is shared with
+  has a scan of its own for no more bytes, or a shared one for a proper
+  subset of its bytes. The number of bytes stands for how often a
+  search stops; nothing better is known when the table is built.
 - **Run.** A state whose only live register is the row r of a one-node
   body, and a set X of byte classes on which the transition is the single
   operation `Shift(r, r)` returning to the same state when the outcome is
@@ -955,13 +977,121 @@ Not decided here: the unroll limit the variant should compile with. At
 the default (32) these gaps stay counted and are admitted with registers
 since C4; the C5 results compare the two forms of one gap.
 
+### Scan results
+
+Shared scans (section 8, "Scan": as built after C5), after the C5
+results showed the variant four times slower than the default engines
+where the start states differ in the previous-byte class.
+
+MiB/s, 16 KiB chunks. "Before" is the variant at the commit before.
+
+| Fixture | Default | Before | Shared scans |
+|---|---|---|---|
+| `tier2_word_boundary_gap_once` (`\bfoo.{0,100}bar`, one candidate) | 2,006 | 461 | 35,700 |
+| `tier3_no_prefilter_gap_once`, `tier3_no_prefilter_start` | 1,815, 1,842 | 461 | 35,600, 38,400 |
+| `word_gap_text` (`\bfoo.{0,100}bar` over text; new) | 508 | | 2,950 |
+| `word_text` (`\bfoobar\b` over text; new; Tier 1 warm) | 462 | | 3,149 |
+| `control_tier1_no_prefilter_text` (`\d+\.\d+\.\d+\.\d+:\d+`; Tier 1 warm) | 817 | 646 | 1,820 |
+| `tier2_dense_candidates`, `tier3_dense_candidates` | 160, 101 | 296 | 425 |
+| `literal_dense` (Tier 1 warm) | 267 | 414 | 454 |
+| `word_gap_entered` (`\bfoo.{0,100}bar`, the gap entered every 150 bytes; new) | 288 | | 67 |
+| `scans_alternate` (`\d+\.\d+` over `1aaaa.a`; new; Tier 1 warm; see the review) | 1,002 | 860 | 391 |
+
+Every other fixture of both groups is within about 3 % of before, but
+`nonword` (19 % faster) and `end` (5 % faster).
+
+- The three fixtures the C5 results left at 461 against about 1,900 are
+  now at 35,000 and more: the stream no longer steps through its start
+  states.
+- `control_tier1_no_prefilter_text` was not a target: the state after a
+  digit shares a scan for `.` with the start state, which looks for ten
+  digits. The variant was at 0.79 of warm Tier 1 there and is at 2.2
+  times.
+- The dense fixtures gained from changes to the pause, not from shared
+  scans. Shared scans made them necessary: with more scan states, the
+  fixtures whose bytes are frequent (`\bfoo\b` over ` fooX !fooX `)
+  lost 5 % to scans that did not pay. Now, after a pause, two scans
+  that do not pay start the next pause (it took eight), and a pause
+  that follows a pause is twice as long, up to 4,096 bytes, until a
+  scan pays. A scan in another state than the last counts as not
+  paying below eight bytes instead of four: it costs about four times
+  a scan in the same state (the review's measure: 47 cycles against
+  12).
+- **The rule that leaves a shared scan out was found by measuring.**
+  With every shared scan kept, the literal text fixtures were 25 to
+  80 % slower: the state after `f` of `foobar` shares a scan for `o`
+  with the start state, and stops at every `o`. Leaving a shared scan
+  out whenever a state of it scans alone lost the gain on the address
+  pattern above. The rule kept compares the numbers of bytes looked
+  for.
+- The loop has two more instances (with shared scans, without), chosen
+  once a chunk like the two for register states: the test for a shared
+  scan in a loop that has none cost 8 % on `tier3_rule_text`.
+- **Left: `word_gap_entered`, 67 against 293** (and 1,717 for the same
+  gap without `\b`). Inside the gap the stream alternates between two
+  register states, after a word byte and after another, and neither has
+  a run: the bytes that keep each are the word bytes, not a set that is
+  looked for. It is the same shape one level up, a run shared by states,
+  and is not built.
+
+CRS (counters kept): 785 scan states in 182 of the 274 plans, 320 of
+them shared, in 47 plans. Build time 0.94 s admitted (0.89): the search
+for scans goes by byte class, a state costing a sort of its classes and
+at most four passes over them against four states. It is not charged
+to the work limit; the limits on the table bound it.
+
+Checks: every plan built in a test is checked for what the stream
+relies on (from a scan state, a byte not looked for leads to the same
+state from every state reached without one, at most four of them, none
+of them `MATCH`, `DEAD` or a register state; a scan is shared exactly
+when another state is reached). Of 19 wrong versions of the search, the
+rule and the loop, the tests catch 16; the three left change no result
+(groups of five, the order the successors are tried in, what counts as
+a scan that paid). `fuzz --batch`: 30,000 seeds and 12,000 with
+counters kept.
+
+Review (a second reading, with its own generator: about 140,000 plans
+and 6 million stream runs against the oracle and against stepping, 59,000
+of the plans with shared scans, and 25 wrong versions): no wrong answer.
+What it changed:
+
+- **Lines of one width locked the stream out of scanning.** With one
+  scan after a pause, an input with the byte looked for right after
+  each pause (lines of 130 to 133 bytes for a pause of 128) paused
+  again every time: 470 MiB/s where the commit before ran at 10,000.
+  Two scans after a pause, the second of which runs a whole line. The
+  bench has the input (`lines_132`).
+- **Two scan states that alternate.** `\d+\.\d+` over `1aaaa.a`
+  repeated: the state after the digit scans for `.`, four bytes on,
+  which counted as paying, and the start state for the digit, two bytes
+  on; 196 MiB/s, below the table's speed, against 884 before (one scan
+  for the digit every seven bytes). With the higher mark for a scan in
+  another state the stream pauses: 391, the table's speed
+  (`scans_alternate`). The 884 is not got back: the choice between the
+  two scans is made when the table is built, by the number of bytes,
+  and this input is the one where it is wrong.
+- **A scan called shared with no state to share it.** Trying one more
+  state could only add its disagreements to the bytes looked for, and
+  the larger set could happen to be one that is looked for when the
+  state's own was not (`[a-zA-Z][A-z]x`: the range from `A` to `z`).
+  The result was right and the check of the tests stopped on it. Each
+  of the states added must now be reached.
+- Five of its wrong versions passed the tests: groups of two, three and
+  five states, the label of the dump, and the pause. The tests now have
+  patterns with three and four states in a scan, the label, and the
+  loop with registers and shared scans on every pattern of
+  `scan_states_agree_on_long_inputs` (it had one pattern).
+- The comments that still described a scan state as one that every byte
+  but a few keeps.
+
 ## 13. Open questions
 
 1. Table layout: by byte class (smaller) or by byte (no class lookup).
 2. Whether the outcome combinations need pruning beyond the table of
    section 5, for patterns with many live counters.
 3. Whether `Scan` can cover states that differ only in the previous-byte
-   class.
+   class. Answered: shared scans (section 8, "Scan"; section 12, "Scan
+   results").
 4. Default compilation for the variant: unrolled (larger control, no
    registers) or counters (smaller control, registers). The probe shows
    neither dominates.
