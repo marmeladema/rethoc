@@ -1,10 +1,12 @@
 //! SIMD-accelerated byte-range search.
 //!
 //! `memrange(lo, hi, haystack)` finds the index of the first byte `b` in
-//! `haystack` satisfying `lo <= b <= hi`.
+//! `haystack` satisfying `lo <= b <= hi`.  `memrange_inv` finds the first
+//! byte *outside* the range: the same kernel with the match mask inverted.
 //!
 //! **Core insight**: `clamp(x, lo, hi) == x` iff `lo <= x <= hi`.
 //! In vector ops: `cmpeq(min(max(x, lo), hi), x)` — 3 SIMD ops per chunk.
+//! The inverted variant NOTs the extracted mask, one extra op per chunk.
 //!
 //! Provides SSE2/AVX2 paths on x86_64, NEON on aarch64, and a scalar
 //! fallback for other targets or short haystacks.
@@ -22,13 +24,35 @@ pub fn memrange(lo: u8, hi: u8, haystack: &[u8]) -> Option<usize> {
     if lo > hi || haystack.is_empty() {
         return None;
     }
-    imp::memrange(lo, hi, haystack)
+    imp::memrange::<false>(lo, hi, haystack)
+}
+
+/// Find the first byte in `haystack` NOT in the inclusive range `[lo, hi]`.
+///
+/// Returns `None` if the haystack is empty or every byte is in range.
+/// An empty range (`lo > hi`) contains nothing, so the first byte matches.
+///
+/// Uses SIMD acceleration (NEON on aarch64, SSE2/AVX2 on x86_64) when
+/// available, falling back to a scalar loop for short haystacks or
+/// unsupported targets.
+#[doc(hidden)]
+#[inline(always)]
+pub fn memrange_inv(lo: u8, hi: u8, haystack: &[u8]) -> Option<usize> {
+    if haystack.is_empty() {
+        return None;
+    }
+    if lo > hi {
+        return Some(0);
+    }
+    imp::memrange::<true>(lo, hi, haystack)
 }
 
 /// Scalar fallback: simple byte-at-a-time loop.
 #[inline]
-fn memrange_fallback(lo: u8, hi: u8, haystack: &[u8]) -> Option<usize> {
-    haystack.iter().position(|&b| b >= lo && b <= hi)
+fn memrange_fallback<const INVERT: bool>(lo: u8, hi: u8, haystack: &[u8]) -> Option<usize> {
+    haystack
+        .iter()
+        .position(|&b| (b >= lo && b <= hi) != INVERT)
 }
 
 /// Scalar byte-at-a-time implementation, exposed for benchmarking against
@@ -39,7 +63,21 @@ pub fn memrange_scalar(lo: u8, hi: u8, haystack: &[u8]) -> Option<usize> {
     if lo > hi || haystack.is_empty() {
         return None;
     }
-    memrange_fallback(lo, hi, haystack)
+    memrange_fallback::<false>(lo, hi, haystack)
+}
+
+/// Scalar byte-at-a-time implementation, exposed for benchmarking against
+/// the SIMD-accelerated [`memrange_inv`].
+#[doc(hidden)]
+#[inline]
+pub fn memrange_inv_scalar(lo: u8, hi: u8, haystack: &[u8]) -> Option<usize> {
+    if haystack.is_empty() {
+        return None;
+    }
+    if lo > hi {
+        return Some(0);
+    }
+    memrange_fallback::<true>(lo, hi, haystack)
 }
 
 // ---------------------------------------------------------------------------
@@ -56,17 +94,17 @@ mod imp {
     // per candidate, and with one codegen unit and fat LTO the inliner
     // does leave it out of line under a plain `#[inline]`.
     #[inline(always)]
-    pub(super) fn memrange(lo: u8, hi: u8, haystack: &[u8]) -> Option<usize> {
+    pub(super) fn memrange<const INVERT: bool>(lo: u8, hi: u8, haystack: &[u8]) -> Option<usize> {
         // Short skips are common when a range is used as a start prefilter.
         // Check the first vector before dispatching to the long scan.
         let Some((first, rest)) = haystack.split_first_chunk::<SSE2_WIDTH>() else {
-            return memrange_fallback(lo, hi, haystack);
+            return memrange_fallback::<INVERT>(lo, hi, haystack);
         };
         // SAFETY: SSE2 is baseline on x86_64. The array holds a full vector
         // and loadu does not require it to be aligned.
         let bits = unsafe {
             let chunk = _mm_loadu_si128(first.as_ptr().cast());
-            test_sse2(chunk, _mm_set1_epi8(lo as i8), _mm_set1_epi8(hi as i8))
+            test_sse2::<INVERT>(chunk, _mm_set1_epi8(lo as i8), _mm_set1_epi8(hi as i8))
         };
         if bits != 0 {
             return Some(bits.trailing_zeros() as usize);
@@ -74,10 +112,10 @@ mod imp {
 
         let offset = if rest.len() >= AVX2_WIDTH && is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 detected at runtime.
-            unsafe { memrange_avx2(lo, hi, rest) }
+            unsafe { memrange_avx2::<INVERT>(lo, hi, rest) }
         } else {
             // SAFETY: SSE2 is baseline on x86_64.
-            unsafe { memrange_sse2(lo, hi, rest) }
+            unsafe { memrange_sse2::<INVERT>(lo, hi, rest) }
         };
         offset.map(|i| SSE2_WIDTH + i)
     }
@@ -87,10 +125,10 @@ mod imp {
     const SSE2_WIDTH: usize = 16;
 
     #[target_feature(enable = "sse2")]
-    unsafe fn memrange_sse2(lo: u8, hi: u8, haystack: &[u8]) -> Option<usize> {
+    unsafe fn memrange_sse2<const INVERT: bool>(lo: u8, hi: u8, haystack: &[u8]) -> Option<usize> {
         let len = haystack.len();
         if len < SSE2_WIDTH {
-            return memrange_fallback(lo, hi, haystack);
+            return memrange_fallback::<INVERT>(lo, hi, haystack);
         }
 
         // SAFETY: SSE2 is enabled on this function; every load stays within `haystack` (len >= 16): the first and last loads cover [0, 16) and [len-16, len), aligned loads stay below `aligned_end`.
@@ -101,7 +139,7 @@ mod imp {
 
             // First unaligned load: [0, 16)
             let chunk = _mm_loadu_si128(ptr as *const __m128i);
-            let bits = test_sse2(chunk, v_lo, v_hi);
+            let bits = test_sse2::<INVERT>(chunk, v_lo, v_hi);
             if bits != 0 {
                 return Some(bits.trailing_zeros() as usize);
             }
@@ -114,7 +152,7 @@ mod imp {
 
             while p < p_end {
                 let chunk = _mm_load_si128(p);
-                let bits = test_sse2(chunk, v_lo, v_hi);
+                let bits = test_sse2::<INVERT>(chunk, v_lo, v_hi);
                 if bits != 0 {
                     let offset = (p as usize) - (ptr as usize);
                     return Some(offset + bits.trailing_zeros() as usize);
@@ -124,7 +162,7 @@ mod imp {
 
             // Final unaligned load: [len-16, len)
             let chunk = _mm_loadu_si128(ptr.add(len - SSE2_WIDTH) as *const __m128i);
-            let bits = test_sse2(chunk, v_lo, v_hi);
+            let bits = test_sse2::<INVERT>(chunk, v_lo, v_hi);
             if bits != 0 {
                 return Some(len - SSE2_WIDTH + bits.trailing_zeros() as usize);
             }
@@ -134,13 +172,17 @@ mod imp {
     }
 
     /// Test 16 bytes: returns a bitmask where bit `i` is set if byte `i`
-    /// is in `[lo, hi]`.
+    /// is in `[lo, hi]` (outside it when `INVERT`).
     #[inline(always)]
-    unsafe fn test_sse2(chunk: __m128i, v_lo: __m128i, v_hi: __m128i) -> i32 {
+    unsafe fn test_sse2<const INVERT: bool>(chunk: __m128i, v_lo: __m128i, v_hi: __m128i) -> i32 {
         // SAFETY: the caller has the required target feature enabled; these are register-only intrinsics.
         unsafe {
             let clamped = _mm_min_epu8(_mm_max_epu8(chunk, v_lo), v_hi);
-            _mm_movemask_epi8(_mm_cmpeq_epi8(clamped, chunk))
+            let bits = _mm_movemask_epi8(_mm_cmpeq_epi8(clamped, chunk));
+            // Bits 16..32 of the SSE movemask are zero; a bare NOT would set
+            // them and report a phantom match at offset 16 on an all-in-range
+            // chunk, so mask back down to the 16 real lanes.
+            if INVERT { !bits & 0xFFFF } else { bits }
         }
     }
 
@@ -149,12 +191,12 @@ mod imp {
     const AVX2_WIDTH: usize = 32;
 
     #[target_feature(enable = "avx2")]
-    unsafe fn memrange_avx2(lo: u8, hi: u8, haystack: &[u8]) -> Option<usize> {
+    unsafe fn memrange_avx2<const INVERT: bool>(lo: u8, hi: u8, haystack: &[u8]) -> Option<usize> {
         let len = haystack.len();
         if len < AVX2_WIDTH {
             // Fall through to SSE2 for 16–31 byte inputs.
             // SAFETY: AVX2 implies SSE2 and SSSE3.
-            return unsafe { memrange_sse2(lo, hi, haystack) };
+            return unsafe { memrange_sse2::<INVERT>(lo, hi, haystack) };
         }
 
         // SAFETY: AVX2 is enabled on this function; every load stays within `haystack` (len >= 32): the first and last loads cover [0, 32) and [len-32, len), aligned loads stay below `aligned_end`.
@@ -165,7 +207,7 @@ mod imp {
 
             // First unaligned load: [0, 32)
             let chunk = _mm256_loadu_si256(ptr as *const __m256i);
-            let bits = test_avx2(chunk, v_lo, v_hi);
+            let bits = test_avx2::<INVERT>(chunk, v_lo, v_hi);
             if bits != 0 {
                 return Some(bits.trailing_zeros() as usize);
             }
@@ -178,7 +220,7 @@ mod imp {
 
             while p < p_end {
                 let chunk = _mm256_load_si256(p);
-                let bits = test_avx2(chunk, v_lo, v_hi);
+                let bits = test_avx2::<INVERT>(chunk, v_lo, v_hi);
                 if bits != 0 {
                     let offset = (p as usize) - (ptr as usize);
                     return Some(offset + bits.trailing_zeros() as usize);
@@ -188,7 +230,7 @@ mod imp {
 
             // Final unaligned load: [len-32, len)
             let chunk = _mm256_loadu_si256(ptr.add(len - AVX2_WIDTH) as *const __m256i);
-            let bits = test_avx2(chunk, v_lo, v_hi);
+            let bits = test_avx2::<INVERT>(chunk, v_lo, v_hi);
             if bits != 0 {
                 return Some(len - AVX2_WIDTH + bits.trailing_zeros() as usize);
             }
@@ -198,13 +240,15 @@ mod imp {
     }
 
     /// Test 32 bytes: returns a bitmask where bit `i` is set if byte `i`
-    /// is in `[lo, hi]`.
+    /// is in `[lo, hi]` (outside it when `INVERT`).
     #[inline(always)]
-    unsafe fn test_avx2(chunk: __m256i, v_lo: __m256i, v_hi: __m256i) -> i32 {
+    unsafe fn test_avx2<const INVERT: bool>(chunk: __m256i, v_lo: __m256i, v_hi: __m256i) -> i32 {
         // SAFETY: the caller has the required target feature enabled; these are register-only intrinsics.
         unsafe {
             let clamped = _mm256_min_epu8(_mm256_max_epu8(chunk, v_lo), v_hi);
-            _mm256_movemask_epi8(_mm256_cmpeq_epi8(clamped, chunk))
+            let bits = _mm256_movemask_epi8(_mm256_cmpeq_epi8(clamped, chunk));
+            // All 32 movemask bits are real lanes here; a bare NOT is exact.
+            if INVERT { !bits } else { bits }
         }
     }
 }
@@ -224,9 +268,9 @@ mod imp {
     const NEON_WIDTH: usize = 16;
 
     #[inline]
-    pub(super) fn memrange(lo: u8, hi: u8, haystack: &[u8]) -> Option<usize> {
+    pub(super) fn memrange<const INVERT: bool>(lo: u8, hi: u8, haystack: &[u8]) -> Option<usize> {
         // SAFETY: NEON availability guaranteed by cfg(target_feature = "neon").
-        unsafe { memrange_neon(lo, hi, haystack) }
+        unsafe { memrange_neon::<INVERT>(lo, hi, haystack) }
     }
 
     /// NEON: 16 bytes per iteration.
@@ -236,10 +280,10 @@ mod imp {
     /// 0xFF in the comparison result; we extract two u64 halves and use
     /// `trailing_zeros() / 8` to find the first set byte.
     #[target_feature(enable = "neon")]
-    unsafe fn memrange_neon(lo: u8, hi: u8, haystack: &[u8]) -> Option<usize> {
+    unsafe fn memrange_neon<const INVERT: bool>(lo: u8, hi: u8, haystack: &[u8]) -> Option<usize> {
         let len = haystack.len();
         if len < NEON_WIDTH {
-            return memrange_fallback(lo, hi, haystack);
+            return memrange_fallback::<INVERT>(lo, hi, haystack);
         }
 
         unsafe {
@@ -249,7 +293,7 @@ mod imp {
 
             // First load: [0, 16)
             let chunk = vld1q_u8(ptr);
-            if let Some(pos) = test_neon(chunk, v_lo, v_hi) {
+            if let Some(pos) = test_neon::<INVERT>(chunk, v_lo, v_hi) {
                 return Some(pos);
             }
 
@@ -261,7 +305,7 @@ mod imp {
 
             while p < p_end {
                 let chunk = vld1q_u8(p);
-                if let Some(pos) = test_neon(chunk, v_lo, v_hi) {
+                if let Some(pos) = test_neon::<INVERT>(chunk, v_lo, v_hi) {
                     let offset = (p as usize) - (ptr as usize);
                     return Some(offset + pos);
                 }
@@ -270,7 +314,7 @@ mod imp {
 
             // Final load: [len-16, len)
             let chunk = vld1q_u8(ptr.add(len - NEON_WIDTH));
-            if let Some(pos) = test_neon(chunk, v_lo, v_hi) {
+            if let Some(pos) = test_neon::<INVERT>(chunk, v_lo, v_hi) {
                 return Some(len - NEON_WIDTH + pos);
             }
 
@@ -278,23 +322,31 @@ mod imp {
         }
     }
 
-    /// Test 16 bytes: returns `Some(pos)` of the first byte in `[lo, hi]`,
-    /// or `None` if no byte matches.
+    /// Test 16 bytes: returns `Some(pos)` of the first byte in `[lo, hi]`
+    /// (outside it when `INVERT`), or `None` if no byte matches.
     #[inline(always)]
-    unsafe fn test_neon(chunk: uint8x16_t, v_lo: uint8x16_t, v_hi: uint8x16_t) -> Option<usize> {
+    unsafe fn test_neon<const INVERT: bool>(
+        chunk: uint8x16_t,
+        v_lo: uint8x16_t,
+        v_hi: uint8x16_t,
+    ) -> Option<usize> {
         unsafe {
             let clamped = vminq_u8(vmaxq_u8(chunk, v_lo), v_hi);
             let eq = vceqq_u8(clamped, chunk);
 
             // Extract first match position via u64 lane inspection.
             // Each matching byte is 0xFF (all bits set), non-matching is 0x00.
+            // The lanes are exactly all-ones or all-zero, so a u64 NOT turns
+            // an in-range search into an out-of-range search.
             // On little-endian aarch64, byte 0 occupies the LSB of lane 0.
             let eq_u64 = vreinterpretq_u64_u8(eq);
             let lo64 = vgetq_lane_u64::<0>(eq_u64);
+            let lo64 = if INVERT { !lo64 } else { lo64 };
             if lo64 != 0 {
                 return Some((lo64.trailing_zeros() / 8) as usize);
             }
             let hi64 = vgetq_lane_u64::<1>(eq_u64);
+            let hi64 = if INVERT { !hi64 } else { hi64 };
             if hi64 != 0 {
                 return Some(8 + (hi64.trailing_zeros() / 8) as usize);
             }
@@ -314,8 +366,8 @@ mod imp {
     use super::memrange_fallback;
 
     #[inline]
-    pub(super) fn memrange(lo: u8, hi: u8, haystack: &[u8]) -> Option<usize> {
-        memrange_fallback(lo, hi, haystack)
+    pub(super) fn memrange<const INVERT: bool>(lo: u8, hi: u8, haystack: &[u8]) -> Option<usize> {
+        memrange_fallback::<INVERT>(lo, hi, haystack)
     }
 }
 
@@ -324,7 +376,7 @@ mod imp {
 // ---------------------------------------------------------------------------
 #[cfg(test)]
 mod tests {
-    use super::memrange;
+    use super::{memrange, memrange_inv};
 
     #[test]
     fn empty_haystack() {
@@ -459,6 +511,148 @@ mod tests {
                     let hay = &data[start..start + len];
                     let expected = scalar(lo, hi, hay);
                     let actual = memrange(lo, hi, hay);
+                    assert_eq!(
+                        actual, expected,
+                        "lo={lo}, hi={hi}, start={start}, len={len}",
+                    );
+                }
+            }
+        }
+    }
+
+    // ── Inverted search ──
+
+    #[test]
+    fn inv_empty_haystack() {
+        assert_eq!(memrange_inv(0, 255, &[]), None);
+        assert_eq!(memrange_inv(10, 5, &[]), None);
+    }
+
+    #[test]
+    fn inv_empty_range_matches_first_byte() {
+        // An empty range contains nothing, so every byte is outside it.
+        assert_eq!(memrange_inv(10, 5, &[7]), Some(0));
+    }
+
+    #[test]
+    fn inv_full_range_never_matches() {
+        let hay = vec![0u8; 128];
+        assert_eq!(memrange_inv(0, 255, &hay), None);
+        assert_eq!(memrange_inv(0, 255, &[42]), None);
+    }
+
+    #[test]
+    fn inv_single_byte_exact() {
+        assert_eq!(memrange_inv(5, 5, &[5]), None);
+        assert_eq!(memrange_inv(5, 5, &[4]), Some(0));
+        assert_eq!(memrange_inv(5, 5, &[6]), Some(0));
+    }
+
+    #[test]
+    fn inv_digit_range() {
+        // First non-digit after a digit run.
+        assert_eq!(memrange_inv(b'0', b'9', b"123456789abc"), Some(9));
+    }
+
+    #[test]
+    fn inv_no_match() {
+        let hay = vec![b'5'; 128];
+        assert_eq!(memrange_inv(b'0', b'9', &hay), None);
+    }
+
+    #[test]
+    fn inv_match_first_byte() {
+        assert_eq!(memrange_inv(b'0', b'9', b"x123"), Some(0));
+    }
+
+    #[test]
+    fn inv_match_last_byte() {
+        assert_eq!(memrange_inv(b'0', b'9', b"12345x"), Some(5));
+    }
+
+    #[test]
+    fn inv_boundary_values() {
+        // lo and hi themselves are in range; their neighbours are not.
+        assert_eq!(memrange_inv(10, 20, &[10]), None);
+        assert_eq!(memrange_inv(10, 20, &[20]), None);
+        assert_eq!(memrange_inv(10, 20, &[9]), Some(0));
+        assert_eq!(memrange_inv(10, 20, &[21]), Some(0));
+    }
+
+    #[test]
+    fn inv_various_lengths() {
+        // Test lengths around SIMD boundaries (16, 32).
+        for len in 1..=128 {
+            let mut hay = vec![b'5'; len];
+            // No match.
+            assert_eq!(memrange_inv(b'0', b'9', &hay), None, "len={len}");
+            // Match at last position.
+            hay[len - 1] = b'A';
+            assert_eq!(memrange_inv(b'0', b'9', &hay), Some(len - 1), "len={len}");
+            // Match at first position.
+            hay[0] = b'A';
+            assert_eq!(memrange_inv(b'0', b'9', &hay), Some(0), "len={len}");
+        }
+    }
+
+    #[test]
+    fn inv_alignment_offsets() {
+        // Test at every alignment offset within a large buffer.
+        let mut buf = vec![b'5'; 256 + 64];
+        for offset in 0..64 {
+            let hay = &mut buf[offset..offset + 128];
+            for b in hay.iter_mut() {
+                *b = b'5';
+            }
+            for pos in [0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 127] {
+                hay[pos] = b'A';
+                assert_eq!(
+                    memrange_inv(b'0', b'9', hay),
+                    Some(pos),
+                    "offset={offset}, pos={pos}",
+                );
+                hay[pos] = b'5';
+            }
+        }
+    }
+
+    #[test]
+    fn inv_compare_with_scalar() {
+        // Compare SIMD result against a known-correct scalar implementation.
+        let scalar = |lo: u8, hi: u8, hay: &[u8]| -> Option<usize> {
+            hay.iter().position(|&b| b < lo || b > hi)
+        };
+
+        // Deterministic pseudo-random data (LCG).
+        let mut data = vec![0u8; 1024];
+        let mut state: u32 = 0xDEAD_BEEF;
+        for b in data.iter_mut() {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *b = (state >> 16) as u8;
+        }
+
+        let ranges: &[(u8, u8)] = &[
+            (b'0', b'9'),
+            (b'a', b'z'),
+            (b'A', b'F'),
+            (0, 31),
+            (128, 255),
+            (100, 100),
+            (0, 0),
+            (255, 255),
+            (0, 254),
+            (1, 255),
+        ];
+
+        for &(lo, hi) in ranges {
+            for start in 0..64 {
+                for len in [1, 2, 15, 16, 17, 31, 32, 33, 63, 64, 128, 256, 512] {
+                    if start + len > data.len() {
+                        continue;
+                    }
+                    let hay = &data[start..start + len];
+                    let expected = scalar(lo, hi, hay);
+                    let actual = memrange_inv(lo, hi, hay);
                     assert_eq!(
                         actual, expected,
                         "lo={lo}, hi={hi}, start={start}, len={len}",
