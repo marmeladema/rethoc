@@ -1,0 +1,68 @@
+{
+  "schema_version": 1,
+  "source": {
+    "name": "Snort 3 Community Rules (Cisco Talos)",
+    "url": "https://www.snort.org/downloads/community/snort3-community-rules.tar.gz",
+    "snapshot": "https://web.archive.org/web/20261213214138id_/https://www.snort.org/downloads/community/snort3-community-rules.tar.gz",
+    "sha256": "3e208f1d0f7c9ad5203c4b50cd04c3dc6d42beda03b304dc3c4adb90ce939f62",
+    "released": "2026-12-11",
+    "license": "GPL-2.0",
+    "rules_glob": "snort3-community-rules/*.rules"
+  },
+  "extractor": "scripts/extract_snort_corpus.py",
+  "counts": {
+    "rules": 1045,
+    "pcre_keywords": 1098,
+    "enabled_keywords": 1098,
+    "negated_keywords": 4,
+    "records": 731,
+    "supported_records": 633,
+    "unique_patterns": 633,
+    "unsupported": {
+      "backreference": 55,
+      "lookaround": 43
+    },
+    "rewrites": {
+      "horizontal_space": 9,
+      "angle_bracket_escape": 1,
+      "literal_brace": 1
+    },
+    "end_anchor": 87,
+    "modifiers": {
+      "i": 544,
+      "s": 323,
+      "m": 300,
+      "G": 2,
+      "A": 1
+    },
+    "flags_by_keyword": {
+      "i": 789,
+      "s": 558,
+      "m": 305,
+      "R": 111,
+      "G": 3,
+      "A": 2
+    },
+    "buffers_by_keyword": {
+      "(none)": 645,
+      "http_uri": 197,
+      "http_client_body": 111,
+      "http_header": 58,
+      "file_data": 51,
+      "http_raw_uri": 13,
+      "http_cookie": 10,
+      "dce_stub_data": 3,
+      "http_header:field authorization": 3,
+      "base64_data": 1,
+      "http_header:field content-type": 1,
+      "http_header:field http2-settings": 1,
+      "http_header:field location": 1,
+      "http_raw_cookie": 1,
+      "http_uri:query": 1,
+      "raw_data": 1
+    },
+    "by_file": {
+      "snort3-community-rules/snort3-community.rules": 1098
+    }
+  }
+}
