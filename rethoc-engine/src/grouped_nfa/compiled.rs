@@ -10,13 +10,14 @@
 //!
 //! # Status
 //!
-//! Milestones C1 to C4.  For a plan without counted scopes the table is
+//! Milestones C1 to C5.  For a plan without counted scopes the table is
 //! the deterministic automaton of the pattern with the fewest states (its
 //! columns, the byte classes, are those of the plan and are not merged),
 //! and a stream is one state id.  For a plan with counted scopes the
 //! stream also holds *registers*, the rows of the nodes inside the scopes,
-//! of a size fixed by the pattern; the table then says which increments
-//! and which moves between registers a step makes (`compiled/counted.rs`).
+//! of a size fixed by the pattern (a row of counts, or one count where
+//! that is enough); the table then says which increments and which moves
+//! between registers a step makes (`compiled/counted.rs`).
 //! The variant is only ever forced ([`CompiledStream`],
 //! [`MatcherMemory::matcher_compiled`](crate::MatcherMemory::matcher_compiled));
 //! it takes no part in automatic selection.
@@ -122,6 +123,9 @@ pub(crate) struct CompiledLimits {
     /// Words of the registers of a stream, at most
     /// [`counted::MAX_REGISTER_WORDS`].
     pub(crate) max_register_words: usize,
+    /// Whether a register is one count where that is exact (tests compare
+    /// the registers that are rows with the grouped stream's).
+    pub(crate) integers: bool,
     /// Whether equivalent states are merged (tests compare the unmerged
     /// states of a plan with counters with the grouped stream).
     pub(crate) merge: bool,
@@ -140,6 +144,7 @@ impl CompiledLimits {
         max_table_bytes: 4 << 20,
         max_outcomes: 81,
         max_register_words: counted::MAX_REGISTER_WORDS,
+        integers: true,
         merge: true,
         general: false,
     };
@@ -298,6 +303,17 @@ impl CompiledPlan {
         self.counted.as_ref().map_or(0, |c| c.register_words())
     }
 
+    /// Register states in which the stream looks ahead for the bytes
+    /// that do more than count a register up.
+    pub(crate) fn run_states(&self) -> usize {
+        self.counted.as_ref().map_or(0, |c| c.runs())
+    }
+
+    /// The registers that hold one count instead of a row of counts.
+    pub(crate) fn count_registers(&self) -> usize {
+        self.counted.as_ref().map_or(0, |c| c.counts())
+    }
+
     /// Transitions and probes that read or write registers.
     pub(crate) fn actions(&self) -> usize {
         self.counted.as_ref().map_or(0, |c| c.actions())
@@ -356,32 +372,40 @@ impl CompiledPlan {
     }
 
     /// Step from the register state `at` (shifted, as the table holds
-    /// states) through `input` from `*i`, until the input ends or a state
-    /// of another kind is entered.
+    /// states) through `input` from `i`, until the input ends or a state
+    /// of another kind is entered: the state and the place reached.  The
+    /// place goes and comes by value, so that the caller's stays in a
+    /// register.
     #[inline(never)]
     fn register_steps(
         &self,
         mut at: u32,
         registers: &mut [u64],
         input: &[u8],
-        i: &mut usize,
-    ) -> u32 {
+        mut i: usize,
+    ) -> (u32, usize) {
         let counted = self
             .counted
             .as_deref()
             .expect("register states have a side");
         let scan_end = u32::from(self.scan_end) << self.shift;
         let special_end = u32::from(self.reg_end) << self.shift;
-        while *i < input.len() {
-            let class = self.classes[input[*i] as usize] as usize;
+        while i < input.len() {
+            let class = self.classes[input[i] as usize] as usize;
             let entry = counted.entry((at - scan_end) as usize, class);
-            at = counted.step(entry, registers);
-            *i += 1;
+            let next = counted.step(entry, registers);
+            i += 1;
+            if next == at {
+                // Kept: the bytes that follow may keep it the same way.
+                let index = ((at - scan_end) >> self.shift) as usize;
+                i += counted.run_ahead(index, registers, &input[i..]);
+            }
+            at = next;
             if at < scan_end || at >= special_end {
                 break;
             }
         }
-        at
+        (at, i)
     }
 
     /// Whether the register state `at` (shifted) has matched whatever
@@ -410,6 +434,8 @@ impl fmt::Debug for CompiledPlan {
             .field("scan_states", &self.scan_states())
             .field("register_states", &self.register_states())
             .field("register_words", &self.register_words())
+            .field("count_registers", &self.count_registers())
+            .field("run_states", &self.run_states())
             .field("actions", &self.actions())
             .field("start", &self.start)
             .field("raw_states", &self.raw_states)
@@ -476,9 +502,11 @@ impl fmt::Display for CompiledPlan {
         if let Some(counted) = &self.counted {
             writeln!(
                 f,
-                "  registers: {} words a stream, {} register states, {} actions",
+                "  registers: {} words a stream ({} registers of one count), {} register states ({} with a run), {} actions",
                 counted.register_words(),
+                counted.counts(),
                 self.register_states(),
+                counted.runs(),
                 counted.actions()
             )?;
             for line in counted.show_actions(self.shift) {
@@ -1895,6 +1923,8 @@ impl CompiledStream {
         let scan_end = u32::from(plan.scan_end) << shift;
         // Below this a state needs more than a table step.
         let special_end = u32::from(plan.reg_end) << shift;
+        // Whether there are register states to leave a pause for.
+        let counted = scan_end != special_end;
         let mut at = u32::from(self.state) << shift;
         let n = input.len();
         let mut i = 0;
@@ -1909,7 +1939,7 @@ impl CompiledStream {
                     break;
                 }
                 if at >= scan_end {
-                    at = plan.register_steps(at, &mut self.registers, input, &mut i);
+                    (at, i) = plan.register_steps(at, &mut self.registers, input, i);
                     continue;
                 }
                 if n - i >= SCAN_MIN && near < SCAN_NEAR {
@@ -1932,7 +1962,7 @@ impl CompiledStream {
                     while i < end {
                         at = next[at as usize + classes[input[i] as usize] as usize];
                         i += 1;
-                        if at < special_end && (at < dead_end || at >= scan_end) {
+                        if at < dead_end || (counted && at >= scan_end && at < special_end) {
                             break;
                         }
                     }

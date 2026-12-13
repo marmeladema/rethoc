@@ -69,6 +69,65 @@ fn build_counting_work(
     )
 }
 
+/// The limits with every register a row of counts, as the grouped stream
+/// keeps them.
+fn rows_only() -> CompiledLimits {
+    CompiledLimits {
+        integers: false,
+        ..CompiledLimits::DEFAULT
+    }
+}
+
+/// `plan` and `rows`, the same plan with every register a row of counts,
+/// go through the same states on `input` and answer `expected`: byte by
+/// byte and in one chunk.
+fn check_against_rows(
+    plan: &super::compiled::CompiledPlan,
+    rows: &super::compiled::CompiledPlan,
+    input: &[u8],
+    expected: bool,
+    label: &str,
+) {
+    let (mut a, mut b) = (CompiledStream::on(plan), CompiledStream::on(rows));
+    for (at, &byte) in input.iter().enumerate() {
+        a.chunk_on(plan, &[byte]);
+        b.chunk_on(rows, &[byte]);
+        assert_eq!(
+            a.parts().0,
+            b.parts().0,
+            "{label}: after {:?}",
+            &input[..=at]
+        );
+    }
+    assert_eq!(a.finish_on(plan), expected, "{label}: {input:?}");
+    assert_eq!(b.finish_on(rows), expected, "{label}: {input:?}, rows");
+    // In one chunk: the state and the registers of the stream fed byte
+    // by byte, unless it has matched or cannot (nothing is kept then).
+    let stepped = |plan: &super::compiled::CompiledPlan| {
+        let mut s = CompiledStream::on(plan);
+        for &byte in input {
+            s.chunk_on(plan, &[byte]);
+        }
+        s
+    };
+    let (mut a, mut b) = (CompiledStream::on(plan), CompiledStream::on(rows));
+    a.chunk_on(plan, input);
+    b.chunk_on(rows, input);
+    for (whole, plan) in [(&a, plan), (&b, rows)] {
+        let stepped = stepped(plan);
+        if stepped.parts().0 > 1 {
+            assert_eq!(whole.parts(), stepped.parts(), "{label}: {input:?} whole");
+        }
+    }
+    assert_eq!(a.parts().0, b.parts().0, "{label}: {input:?} whole");
+    assert_eq!(a.finish_on(plan), expected, "{label}: {input:?} whole");
+    assert_eq!(
+        b.finish_on(rows),
+        expected,
+        "{label}: {input:?} whole, rows"
+    );
+}
+
 /// The limits without subsumption.
 fn unpruned() -> CompiledLimits {
     CompiledLimits {
@@ -791,6 +850,14 @@ const COUNTED: &[(&str, &[u8])] = &[
     ("x(?:ab|cd){2,3}y", b"xabcdy"),
     ("a[ab]{2,}b[ab]{3}", b"ab"),
     ("(?:a|b){2}c{0,2}a{2,}", b"abc"),
+    // Two counts meet in one row of a scope that keeps the smallest.
+    ("x(?:a|aa){0,4}y", b"xay"),
+    ("x(?:a|ab|b){1,5}y", b"xaby"),
+    // A row takes two rows that hold different counts.
+    ("x(?:[ab]b|b){3}y", b"xaby"),
+    // An increment takes two rows that hold different counts, and no row
+    // takes two.
+    ("x(?:ab?|x[ab]){2,3}y", b"xaby"),
     // A consumer with a byte table inside a counted body.
     ("^(ab|cd|ef){1,3}x$", b"abcdefx"),
     // States that differ only in what their final probe answers, and in
@@ -823,10 +890,13 @@ fn counted_patterns_match_the_oracle_and_the_grouped_stream() {
         let oracle = oracle(pattern);
         for config in [counters(), RegexConfig::default()] {
             let re = compile_with(pattern, config);
-            re.compiled_plan()
+            let plan = re
+                .compiled_plan()
                 .unwrap_or_else(|e| panic!("`{pattern}`: {e}"));
+            let rows = build_with(&re, &rows_only()).expect("admitted");
             for (k, input) in strings_within(alphabet, budget).iter().enumerate() {
                 check_input(&re, &oracle, input, k as u64, pattern);
+                check_against_rows(plan, &rows, input, oracle.is_match(input), pattern);
             }
         }
     }
@@ -838,12 +908,13 @@ fn counted_patterns_match_the_oracle_and_the_grouped_stream() {
 #[test]
 fn counted_states_are_the_grouped_rows() {
     let budget = if cfg!(debug_assertions) { 1500 } else { 20_000 };
-    let limits = CompiledLimits {
-        merge: false,
-        max_sim_work: 0,
-        ..CompiledLimits::DEFAULT
-    };
-    for &(pattern, alphabet) in COUNTED {
+    for (&(pattern, alphabet), integers) in COUNTED.iter().flat_map(|c| [(c, false), (c, true)]) {
+        let limits = CompiledLimits {
+            merge: false,
+            max_sim_work: 0,
+            integers,
+            ..CompiledLimits::DEFAULT
+        };
         let re = compile_with(pattern, counters());
         let grouped_plan = re.grouped_plan().expect("admitted");
         let plan = build_with(&re, &limits).unwrap_or_else(|e| panic!("`{pattern}`: {e}"));
@@ -873,11 +944,26 @@ fn counted_states_are_the_grouped_rows() {
                     );
                     if live && scope != super::Scope::Outside {
                         let reg = layout.reg_of[n] as usize;
-                        assert_eq!(
-                            registers[reg..reg + row.range().len()],
-                            grouped.raw()[row.range()],
-                            "{label}: node {n}"
-                        );
+                        let counts = &grouped.raw()[row.range()];
+                        // The count a register of one word keeps, plus
+                        // one: the smallest or the largest of the row.
+                        let least = counts
+                            .iter()
+                            .position(|&w| w != 0)
+                            .map(|i| i as u64 * 64 + u64::from(counts[i].trailing_zeros()) + 1);
+                        let most = counts
+                            .iter()
+                            .rposition(|&w| w != 0)
+                            .map(|i| i as u64 * 64 + 64 - u64::from(counts[i].leading_zeros()));
+                        match layout.kinds[n] {
+                            0 => assert_eq!(
+                                registers[reg..reg + counts.len()],
+                                *counts,
+                                "{label}: node {n}"
+                            ),
+                            1 => assert_eq!(Some(registers[reg]), least, "{label}: node {n}"),
+                            _ => assert_eq!(Some(registers[reg]), most, "{label}: node {n}"),
+                        }
                     }
                 }
             }
@@ -939,7 +1025,7 @@ fn random_counted_patterns_match_the_oracle() {
     let mut rng = Rng(0x6a09_e667_f3bc_c908);
     let strings = all_strings(b"abc \n", 5);
     let count = if cfg!(debug_assertions) { 150 } else { 3000 };
-    let (mut admitted, mut registers) = (0, 0);
+    let (mut admitted, mut registers, mut counts, mut mixed) = (0, 0, 0, 0);
     for n in 0..count {
         let pattern = random_pattern(&mut rng, 3);
         let Ok(oracle) = regex::bytes::RegexBuilder::new(&pattern)
@@ -964,8 +1050,16 @@ fn random_counted_patterns_match_the_oracle() {
         };
         admitted += 1;
         registers += usize::from(plan.register_words() != 0);
+        counts += usize::from(plan.count_registers() != 0);
+        mixed += usize::from(
+            plan.count_registers() != 0 && plan.register_words() > plan.count_registers(),
+        );
+        let rows = build_with(&re, &rows_only()).expect("admitted with counts");
         let label = format!("#{n} `{pattern}`");
         for (k, input) in strings.iter().enumerate() {
+            if plan.count_registers() != 0 {
+                check_against_rows(plan, &rows, input, oracle.is_match(input), &label);
+            }
             if k % 7 == n % 7 {
                 check_input(&re, &oracle, input, k as u64, &label);
             } else {
@@ -973,9 +1067,12 @@ fn random_counted_patterns_match_the_oracle() {
             }
         }
     }
+    eprintln!(
+        "{admitted} admitted, {registers} with registers, {counts} with counts, {mixed} mixed"
+    );
     assert!(
-        admitted > count / 2 && registers > count / 10,
-        "{admitted} admitted, {registers} with registers"
+        admitted > count / 2 && registers > count / 10 && counts > count / 20,
+        "{admitted} admitted, {registers} with registers, {counts} with counts"
     );
 }
 
@@ -1055,7 +1152,8 @@ fn merged_counted_states_report_a_certain_match() {
 #[test]
 fn wide_registers_match_the_oracle() {
     // (pattern, alternatives of the body, counts around which to test)
-    let cases: &[(&str, &[&[u8]], &[usize])] = &[
+    type Case = (&'static str, &'static [&'static [u8]], &'static [usize]);
+    let cases: &[Case] = &[
         ("y(?:ab|cd|ef){2,70}x", &[b"ab", b"cd", b"ef"], &[2, 64, 70]),
         ("y(?:abc|de){2,64}x", &[b"abc", b"de"], &[2, 64]),
         ("y(?:ab|cd){2,300}x", &[b"ab", b"cd"], &[2, 128, 300]),
@@ -1067,7 +1165,7 @@ fn wide_registers_match_the_oracle() {
             &[2, 60, 130],
         ),
     ];
-    let mut rng = Rng(0x5eed_0f_c4);
+    let mut rng = Rng(0x5eed_0fc4);
     let mut widest = 0;
     for &(pattern, alts, counts) in cases {
         let oracle = oracle(pattern);
@@ -1075,8 +1173,9 @@ fn wide_registers_match_the_oracle() {
         let plan = re
             .compiled_plan()
             .unwrap_or_else(|e| panic!("`{pattern}`: {e}"));
-        assert!(plan.register_words() > 1, "`{pattern}`: {plan:?}");
-        widest = widest.max(plan.register_words());
+        let rows = build_with(&re, &rows_only()).expect("admitted");
+        assert!(rows.register_words() > 1, "`{pattern}`: {rows:?}");
+        widest = widest.max(rows.register_words());
         let mut seed = 0;
         for &count in counts {
             for n in count.saturating_sub(2)..=count + 2 {
@@ -1094,6 +1193,7 @@ fn wide_registers_match_the_oracle() {
                     input.extend_from_slice(b"x");
                     seed += 1;
                     check_input(&re, &oracle, &input, seed, pattern);
+                    check_against_rows(plan, &rows, &input, oracle.is_match(&input), pattern);
                 }
             }
         }
@@ -1102,6 +1202,206 @@ fn wide_registers_match_the_oracle() {
         widest > 16,
         "no register past the second temporary: {widest}"
     );
+}
+
+/// Which registers are one count: (pattern, registers, of one count,
+/// words).
+#[test]
+fn registers_of_one_count_are_chosen_where_exact() {
+    for (pattern, registers, counts, words) in [
+        // Every incremented count breaks: the smallest.
+        ("foo.{0,100}bar", 1, 1, 1),
+        ("a.{1,1000}c", 1, 1, 1),
+        // Counts saturate: the largest.
+        ("x[xa]{3,}y", 1, 1, 1),
+        ("x(?:a|aa){70,}y", 2, 2, 2),
+        // A new `#` ends the count before: one count at a time.
+        ("#[0a]{3};", 1, 1, 1),
+        ("y(?:ab){700,800}x", 2, 2, 2),
+        // Every break is the match: the largest.
+        ("x[xa]{3}", 1, 1, 1),
+        ("x(?:a|aa){2,3}", 2, 2, 2),
+        // A byte or an assertion between the break and the match, and
+        // rows of several counts: rows.
+        ("x[xa]{3}y", 1, 0, 1),
+        ("x[xa]{3}$", 1, 0, 1),
+        ("(ab|c){5,300}x", 2, 0, 10),
+        // One scope of each.
+        ("x[xa]{3}y.{0,9}z", 2, 1, 2),
+    ] {
+        let re = compile_with(pattern, counters());
+        let plan = re
+            .compiled_plan()
+            .unwrap_or_else(|e| panic!("`{pattern}`: {e}"));
+        let rows = build_with(&re, &rows_only()).expect("admitted");
+        assert_eq!(rows.count_registers(), 0, "`{pattern}`");
+        assert_eq!(
+            (plan.count_registers(), plan.register_words()),
+            (counts, words),
+            "`{pattern}`: {plan:?}"
+        );
+        assert_eq!(
+            plan.register_words() - plan.count_registers() == 0,
+            registers == counts,
+            "`{pattern}`"
+        );
+        assert_eq!(plan.states(), rows.states(), "`{pattern}`");
+    }
+}
+
+/// A run (the stream looks ahead for the bytes that do more than count
+/// up, and adds the distance to the count) leaves the state and the
+/// registers that stepping byte by byte leaves, however the input is cut:
+/// for registers of one count and for rows.
+#[test]
+fn runs_agree_with_stepping() {
+    // (pattern, bytes that are rare in the inputs, bytes that fill them)
+    let cases: &[(&str, &[u8], &[u8])] = &[
+        ("foo.{0,100}bar", b"fobar", b"xyz "),
+        ("foo.{10,100}bar", b"fobar", b"xyz "),
+        ("foo.{1,70}bar.{3,9}baz", b"fobarz", b"xy"),
+        ("a.{0,1000}c", b"ac", b"b"),
+        ("a.{30,}c", b"ac", b"b"),
+        ("x[^y]{5,}y", b"xy", b"ab"),
+        ("x[^y]{3,200}y", b"xy", b"ab"),
+        ("#[0-9a-f]{6};", b"#;g", b"0a9f"),
+        ("x[ab]{64}y", b"xy", b"ab"),
+        ("x[ab]{60,130}y", b"xy", b"ab"),
+        (r"\bx\w{2,90}\b", b"x .", b"ab"),
+        // One count, kept below `min` and no further: the run stops there.
+        ("#[^;#]{6,9};", b"#;", b"ab"),
+        ("#[^;#]{6,};", b"#;", b"ab"),
+        ("#[^;#]{40,70};x", b"#;x", b"ab"),
+        // The byte at which a count breaks leads to another state: one
+        // state is kept below `min` only, the other from `min` on only.
+        ("#[^;#]{6,9}[^;#]x", b"#;x", b"ab"),
+        ("#[^;#]{40,}[^;#]x", b"#;x", b"ab"),
+        ("f.{10,100}[^f]z", b"fz", b"xy"),
+        ("^a{2,300}b", b"b", b"a"),
+    ];
+    let mut rng = Rng(0x0c5_c0de);
+    let rounds = if cfg!(debug_assertions) { 40 } else { 400 };
+    let (mut with_counts, mut with_rows) = (0, 0);
+    for &(pattern, rare, fill) in cases {
+        let oracle = oracle(pattern);
+        let re = compile_with(pattern, counters());
+        let counts = build_with(&re, &CompiledLimits::DEFAULT).expect("admitted");
+        let rows = build_with(&re, &rows_only()).expect("admitted");
+        // No run where the bytes to look for are too many
+        // (`#[0-9a-f]{6};`).
+        with_counts += usize::from(counts.count_registers() > 0 && counts.run_states() > 0);
+        with_rows += usize::from(rows.run_states() > 0);
+        // Two counts far apart in one row: the run ends when the larger
+        // is gone, since the smaller does not break yet.
+        let mut fixed: Vec<Vec<u8>> = Vec::new();
+        if pattern == "f.{10,100}[^f]z" {
+            for (a, b) in (84..=101).flat_map(|a| (0..=14).map(move |b| (a, b))) {
+                let mut input = b"f".to_vec();
+                input.resize(1 + a, b'x');
+                input.push(b'f');
+                input.resize(2 + a + b, b'x');
+                input.push(b'z');
+                fixed.push(input);
+            }
+        }
+        for round in 0..rounds + fixed.len() {
+            // Stretches of filling bytes, of lengths around the bounds.
+            let mut input = fixed
+                .get(round.wrapping_sub(rounds))
+                .cloned()
+                .unwrap_or_default();
+            let random = input.is_empty();
+            for _ in 0..if random { 1 + rng.below(6) } else { 0 } {
+                for _ in 0..1 + rng.below(4) {
+                    input.push(rare[rng.below(rare.len())]);
+                }
+                if rng.below(3) == 0 {
+                    input.extend_from_slice(&pattern.as_bytes()[..3.min(pattern.len())]);
+                }
+                let stretch = [
+                    0, 1, 2, 5, 9, 29, 30, 31, 63, 64, 65, 99, 100, 101, 129, 300,
+                ][rng.below(16)]
+                    + rng.below(3);
+                for _ in 0..stretch {
+                    input.push(fill[rng.below(fill.len())]);
+                }
+            }
+            let expected = oracle.is_match(&input);
+            for plan in [&counts, &rows] {
+                let label = format!("`{pattern}` round {round} on {input:?}");
+                let mut stepped = CompiledStream::on(plan);
+                for &b in &input {
+                    stepped.chunk_on(plan, &[b]);
+                }
+                let mut whole = CompiledStream::on(plan);
+                whole.chunk_on(plan, &input);
+                let mut cut = CompiledStream::on(plan);
+                let mut rest = &input[..];
+                while !rest.is_empty() {
+                    let (head, tail) = rest.split_at(1 + rng.below(rest.len().min(150)));
+                    cut.chunk_on(plan, head);
+                    rest = tail;
+                }
+                for (name, stream) in [("whole", &mut whole), ("cut", &mut cut)] {
+                    assert_eq!(stream.ismatch(), stepped.ismatch(), "{label}: {name}");
+                    if !stepped.ismatch() && stepped.parts().0 != 1 {
+                        assert_eq!(stream.parts(), stepped.parts(), "{label}: {name}");
+                    }
+                    assert_eq!(stream.finish_on(plan), expected, "{label}: {name}");
+                }
+                assert_eq!(stepped.finish_on(plan), expected, "{label}: stepped");
+            }
+        }
+    }
+    assert!(
+        with_counts >= 5 && with_rows >= 5,
+        "{with_counts} {with_rows}"
+    );
+}
+
+/// Patterns a second reading found the tests blind to: an increment of
+/// two rows; a state kept from `min` on that a count below `min` enters;
+/// two counters in one step, the first with many counts kept as one;
+/// a smallest count taken from two rows, in a plan of counts and in one
+/// with rows too; bodies with a loop inside, whose actions are almost
+/// runs (they give the count to another register, take two rows, or
+/// come with a second increment); a state that every byte keeps.
+#[test]
+fn counts_and_runs_on_corner_patterns() {
+    let cases: &[(&str, &[u8])] = &[
+        ("(?:x|xc)(?:[ax]b?|c[ax]){2,4}y", b"xcaby"),
+        ("^(?:x|xa)(?:ab|bab){2,3}y", b"xaby"),
+        ("x(?:ab?|x[ab]){2,3}y", b"xaby"),
+        ("(?:x(?:ab?|x[ab]){3}y)", b"xaby"),
+        ("(?:#[^#]{6,}[^#]|[^#]q)x", b"#qxa"),
+        ("(?:#[^#]{3,5}[^#]|[^#]q)x", b"#qxa"),
+        ("xa{70,}y|xa{2,5}z", b"xayz"),
+        ("x[xa]{3}z|x[xa]{70,}y", b"xayz"),
+        ("x(?:ab?|x[ab]){1,3}y", b"xaby"),
+        ("x(?:ab?|x[ab]){1,3}y|x[xa]{3}b", b"xaby"),
+        ("x(?:a|aa){1,4}y|x[xa]{3}y", b"xay"),
+        ("x(?:c[^cdy]*|[^cdy]d){2,5}y", b"xcady"),
+        ("x(?:c[^cz]*[^cz]){2,5}[^cz]z", b"xcaz"),
+        ("x(?:c[^cz]*|[^cz]){2,9}z", b"xcaz"),
+        ("x(?:[^az]a*){3,6}z", b"xbaz"),
+        ("x(?:[^az]a*){2,}z", b"xbaz"),
+        ("x(?:[^z]c*|d[^dz]*){2,3}z", b"xcdaz"),
+        ("x[^z]{3,9}y|x(?:c[^cz]*){2,5}[^z]z", b"xcazy"),
+        ("x[^z]{2,}y|x(?:c[^cz]*){2,5}[^z]z", b"xcazy"),
+        ("^x.{3,6}$", b"xa"),
+    ];
+    let budget = if cfg!(debug_assertions) { 1500 } else { 60_000 };
+    for &(pattern, alphabet) in cases {
+        let oracle = oracle(pattern);
+        let re = compile_with(pattern, counters());
+        let plan = re
+            .compiled_plan()
+            .unwrap_or_else(|e| panic!("`{pattern}`: {e}"));
+        let rows = build_with(&re, &rows_only()).expect("admitted");
+        for input in strings_within(alphabet, budget) {
+            check_against_rows(plan, &rows, &input, oracle.is_match(&input), pattern);
+        }
+    }
 }
 
 /// A state that holds counts and from which no match can follow is the
@@ -1448,6 +1748,10 @@ fn crs_report() {
             let mut reasons: std::collections::BTreeMap<&str, usize> = Default::default();
             let (mut admitted, mut states, mut bytes) = (0usize, Vec::new(), Vec::new());
             let mut work = 0u64;
+            // Plans with registers; their words, those that are one
+            // count, the words rows alone would take, and the states
+            // with registers and with a run.
+            let mut regs = [0usize; 6];
             let (mut time_ok, mut time_rejected, mut slowest) = (0.0f64, 0.0f64, (0.0f64, 0));
             for (i, re) in regexes.iter().enumerate() {
                 let Some(re) = re else { continue };
@@ -1465,6 +1769,26 @@ fn crs_report() {
                         bytes.push(plan.table_bytes());
                         work = work.max(plan.work());
                         raw_states += plan.raw_states();
+                        if plan.register_words() > 0 {
+                            let rows = build_with(
+                                re,
+                                &CompiledLimits {
+                                    integers: false,
+                                    ..limits
+                                },
+                            )
+                            .map_or(0, |p| p.register_words());
+                            for (sum, n) in regs.iter_mut().zip([
+                                1,
+                                plan.register_words(),
+                                plan.count_registers(),
+                                rows,
+                                plan.register_states(),
+                                plan.run_states(),
+                            ]) {
+                                *sum += n;
+                            }
+                        }
                     }
                     Err(r) => {
                         time_rejected += dt;
@@ -1497,7 +1821,9 @@ fn crs_report() {
                  \x20   states p50 {} p90 {} max {}; u8 ids would fit {}\n\
                  \x20   table bytes p50 {} p90 {} max {} total {}\n\
                  \x20   build {:.3}s admitted, {:.3}s rejected, slowest {:.3}s (pattern {}); \
-                 most work admitted {work}",
+                 most work admitted {work}\n\
+                 \x20   {} plans with registers: {} words, {} registers of one count \
+                 ({} words as rows, where those fit); {} register states, {} with a run",
                 if sim == 0 { "off" } else { "on" },
                 pct(&states, 50),
                 pct(&states, 90),
@@ -1511,6 +1837,12 @@ fn crs_report() {
                 time_rejected,
                 slowest.0,
                 slowest.1,
+                regs[0],
+                regs[1],
+                regs[2],
+                regs[3],
+                regs[4],
+                regs[5],
             );
         }
     }
