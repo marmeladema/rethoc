@@ -162,12 +162,13 @@ mod imp {
             let v_lo_table = _mm_loadu_si128(table.lo.as_ptr() as *const __m128i);
             let v_hi_table = _mm_loadu_si128(table.hi.as_ptr() as *const __m128i);
             let v_mask_lo = _mm_set1_epi8(0x0F);
+            let no_hit = no_hit_sse2::<INVERT>();
 
             // First unaligned load: [0, 16)
             let chunk = _mm_loadu_si128(ptr as *const __m128i);
-            let bits = test_sse2::<INVERT>(chunk, v_lo_table, v_hi_table, v_mask_lo);
-            if bits != 0 {
-                return Some(bits.trailing_zeros() as usize);
+            let bits = test_sse2(chunk, v_lo_table, v_hi_table, v_mask_lo);
+            if bits != no_hit {
+                return Some((bits ^ no_hit).trailing_zeros() as usize);
             }
 
             // Aligned middle loop.
@@ -178,19 +179,19 @@ mod imp {
 
             while p < p_end {
                 let chunk = _mm_load_si128(p);
-                let bits = test_sse2::<INVERT>(chunk, v_lo_table, v_hi_table, v_mask_lo);
-                if bits != 0 {
+                let bits = test_sse2(chunk, v_lo_table, v_hi_table, v_mask_lo);
+                if bits != no_hit {
                     let offset = (p as usize) - (ptr as usize);
-                    return Some(offset + bits.trailing_zeros() as usize);
+                    return Some(offset + (bits ^ no_hit).trailing_zeros() as usize);
                 }
                 p = p.add(1);
             }
 
             // Final unaligned load: [len-16, len)
             let chunk = _mm_loadu_si128(ptr.add(len - SSE2_WIDTH) as *const __m128i);
-            let bits = test_sse2::<INVERT>(chunk, v_lo_table, v_hi_table, v_mask_lo);
-            if bits != 0 {
-                return Some(len - SSE2_WIDTH + bits.trailing_zeros() as usize);
+            let bits = test_sse2(chunk, v_lo_table, v_hi_table, v_mask_lo);
+            if bits != no_hit {
+                return Some(len - SSE2_WIDTH + (bits ^ no_hit).trailing_zeros() as usize);
             }
 
             None
@@ -198,9 +199,10 @@ mod imp {
     }
 
     /// Test 16 bytes: returns a bitmask where bit `i` is set if byte `i`
-    /// is a member of the class (a non-member when `INVERT`).
+    /// is NOT a member of the class.  The caller compares against
+    /// [`no_hit_sse2`], so neither polarity pays a NOT per vector.
     #[inline(always)]
-    unsafe fn test_sse2<const INVERT: bool>(
+    unsafe fn test_sse2(
         chunk: __m128i,
         v_lo_table: __m128i,
         v_hi_table: __m128i,
@@ -216,14 +218,23 @@ mod imp {
             let hi_bits = _mm_shuffle_epi8(v_hi_table, hi_nibbles);
             // A byte matches iff both nibble lookups share a bit.
             let matched = _mm_and_si128(lo_bits, hi_bits);
-            // _mm_cmpeq_epi8 with zero gives 0xFF for non-member bytes, so
-            // its movemask IS the inverted answer; the positive search pays
-            // the NOT (masked to the 16 real lanes), the inverted one is free.
+            // _mm_cmpeq_epi8 with zero gives 0xFF for non-member bytes;
+            // the caller's sentinel comparison supplies the polarity.
             let zero = _mm_setzero_si128();
             let is_zero = _mm_cmpeq_epi8(matched, zero);
-            let bits = _mm_movemask_epi8(is_zero);
-            if INVERT { bits } else { !bits & 0xFFFF }
+            _mm_movemask_epi8(is_zero)
         }
+    }
+
+    /// The raw mask of a vector with nothing to report: no non-member for
+    /// an inverted search, every lane a non-member otherwise.  Comparing
+    /// the raw mask against this keeps both polarities free of a per-vector
+    /// NOT; the XOR that recovers hit positions runs once, on exit.  Only
+    /// bits 0..16 of the SSE movemask are real lanes, hence 0xFFFF and not
+    /// -1: XORing with -1 would set the dead bits and report a phantom hit
+    /// at offset 16.
+    const fn no_hit_sse2<const INVERT: bool>() -> i32 {
+        if INVERT { 0 } else { 0xFFFF }
     }
 
     // -- AVX2 (32 bytes per iteration) --
@@ -250,12 +261,13 @@ mod imp {
             let v_lo_table = _mm256_broadcastsi128_si256(lo_128);
             let v_hi_table = _mm256_broadcastsi128_si256(hi_128);
             let v_mask_lo = _mm256_set1_epi8(0x0F);
+            let no_hit = no_hit_avx2::<INVERT>();
 
             // First unaligned load: [0, 32)
             let chunk = _mm256_loadu_si256(ptr as *const __m256i);
-            let bits = test_avx2::<INVERT>(chunk, v_lo_table, v_hi_table, v_mask_lo);
-            if bits != 0 {
-                return Some(bits.trailing_zeros() as usize);
+            let bits = test_avx2(chunk, v_lo_table, v_hi_table, v_mask_lo);
+            if bits != no_hit {
+                return Some((bits ^ no_hit).trailing_zeros() as usize);
             }
 
             // Aligned middle loop.
@@ -266,19 +278,19 @@ mod imp {
 
             while p < p_end {
                 let chunk = _mm256_load_si256(p);
-                let bits = test_avx2::<INVERT>(chunk, v_lo_table, v_hi_table, v_mask_lo);
-                if bits != 0 {
+                let bits = test_avx2(chunk, v_lo_table, v_hi_table, v_mask_lo);
+                if bits != no_hit {
                     let offset = (p as usize) - (ptr as usize);
-                    return Some(offset + bits.trailing_zeros() as usize);
+                    return Some(offset + (bits ^ no_hit).trailing_zeros() as usize);
                 }
                 p = p.add(1);
             }
 
             // Final unaligned load: [len-32, len)
             let chunk = _mm256_loadu_si256(ptr.add(len - AVX2_WIDTH) as *const __m256i);
-            let bits = test_avx2::<INVERT>(chunk, v_lo_table, v_hi_table, v_mask_lo);
-            if bits != 0 {
-                return Some(len - AVX2_WIDTH + bits.trailing_zeros() as usize);
+            let bits = test_avx2(chunk, v_lo_table, v_hi_table, v_mask_lo);
+            if bits != no_hit {
+                return Some(len - AVX2_WIDTH + (bits ^ no_hit).trailing_zeros() as usize);
             }
 
             None
@@ -286,9 +298,10 @@ mod imp {
     }
 
     /// Test 32 bytes: returns a bitmask where bit `i` is set if byte `i`
-    /// is a member of the class (a non-member when `INVERT`).
+    /// is NOT a member of the class.  The caller compares against
+    /// [`no_hit_avx2`], so neither polarity pays a NOT per vector.
     #[inline(always)]
-    unsafe fn test_avx2<const INVERT: bool>(
+    unsafe fn test_avx2(
         chunk: __m256i,
         v_lo_table: __m256i,
         v_hi_table: __m256i,
@@ -301,14 +314,17 @@ mod imp {
             let lo_bits = _mm256_shuffle_epi8(v_lo_table, lo_nibbles);
             let hi_bits = _mm256_shuffle_epi8(v_hi_table, hi_nibbles);
             let matched = _mm256_and_si256(lo_bits, hi_bits);
-            // cmpeq-with-zero marks non-members, so its movemask IS the
-            // inverted answer; the positive search pays the NOT (all 32
-            // movemask bits are real lanes).
+            // cmpeq-with-zero marks non-members; the caller's sentinel
+            // comparison supplies the polarity.
             let zero = _mm256_setzero_si256();
             let is_zero = _mm256_cmpeq_epi8(matched, zero);
-            let bits = _mm256_movemask_epi8(is_zero);
-            if INVERT { bits } else { !bits }
+            _mm256_movemask_epi8(is_zero)
         }
+    }
+
+    /// [`no_hit_sse2`] for the AVX2 mask, where all 32 bits are real lanes.
+    const fn no_hit_avx2<const INVERT: bool>() -> i32 {
+        if INVERT { 0 } else { -1 }
     }
 }
 
