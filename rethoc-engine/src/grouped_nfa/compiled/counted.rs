@@ -1,4 +1,4 @@
-//! Counted scopes of the compiled control (milestone C4 of
+//! Counted scopes of the compiled control (milestones C4 and C5 of
 //! `plans/compiled-control.md`).
 //!
 //! With counters, a raw state of the grouped NFA is more than a set of
@@ -6,8 +6,8 @@
 //! construction determinises the set and leaves the counts where they
 //! are.  A *control state* is the set of live raw nodes and the
 //! previous-byte class; a *register* is the row of a raw node inside a
-//! scope, kept in the stream, exactly the row the grouped stream would
-//! hold.
+//! scope, kept in the stream: the row the grouped stream would hold, or
+//! one count of it where one count says as much (below).
 //!
 //! A step of a control state on a byte class is found by running the
 //! grouped step on symbols instead of rows:
@@ -34,8 +34,24 @@
 //! States are merged when they have the same actions and lead to merged
 //! states: safe, and not a minimal form (none is known for automata with
 //! registers).
+//!
+//! # Registers of one count
+//!
+//! After the exploration, [`relayout`] chooses per counter how its
+//! registers hold their counts: the smallest count ([`LEAST`]), the
+//! largest ([`MOST`]), or all of them, a bit each ([`BITS`]).  One count
+//! is kept only where it says what every increment reports and what the
+//! count kept of the next row is, so the control found by the exploration
+//! stands, and only the registers and the code of the actions change.
+//!
+//! # Runs
+//!
+//! A register state that the bytes of some classes keep, by an action
+//! that only counts one register up, has a [`Run`]: after such a byte the
+//! stream looks for the next byte of the other classes, no further than
+//! the count allows, and adds the distance to the count.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::super::exact::increment;
 use super::super::{Increment, Op, Row, Scope, Succ};
@@ -74,6 +90,54 @@ pub(super) fn outcomes(inc: Increment) -> &'static [(bool, bool)] {
     }
 }
 
+/// How a register holds the counts of its row: a bit a count, as the
+/// grouped stream does.
+pub(super) const BITS: u8 = 0;
+/// One word: the smallest count of the row plus one (0: none).  Exact for
+/// a scope whose every incremented count breaks (`min <= 1`): the smallest
+/// count continues the longest, and nothing else is asked of the others.
+pub(super) const LEAST: u8 = 1;
+/// One word: the largest count of the row plus one (0: none).  Exact when
+/// a row never holds two counts, when counts saturate (`{min,}`: the
+/// largest reaches `min` first and stays), and when every break is a
+/// match (no state before the match then holds a count that breaks, and
+/// below that the largest count says all that an increment reports).
+pub(super) const MOST: u8 = 2;
+
+/// The most shifts of an action, and the most registers one assigns, for
+/// the short way of running it.
+const SMALL_SHIFTS: usize = 8;
+const SMALL_ASSIGNS: usize = 16;
+
+/// In the words of an assignment: where the kind of its register is.
+const KIND_SHIFT: u32 = 30;
+const WORDS: u32 = (1 << KIND_SHIFT) - 1;
+
+/// Two registers of one word into one.
+#[inline(always)]
+fn join(kind: u8, a: u64, b: u64) -> u64 {
+    if kind == LEAST {
+        // 0 is no count: the smallest of those there are.
+        a.wrapping_sub(1).min(b.wrapping_sub(1)).wrapping_add(1)
+    } else {
+        a.max(b)
+    }
+}
+
+/// The increment of the one count `v - 1`: the register of what
+/// continues, whether it does, and whether the count breaks.
+#[inline(always)]
+fn count_up(v: u64, inc: Increment) -> (u64, bool, bool) {
+    debug_assert_ne!(v, 0, "an increment of an empty row");
+    match inc {
+        Increment::Finite { min, max } => (v + 1, v < u64::from(max), v >= u64::from(min)),
+        Increment::Saturating { min } => {
+            let t = v.min(u64::from(min));
+            (t + 1, true, t == u64::from(min))
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The table's side for register states
 // ---------------------------------------------------------------------------
@@ -82,7 +146,9 @@ pub(super) fn outcomes(inc: Increment) -> &'static [(bool, bool)] {
 #[derive(Clone, Copy, Debug)]
 struct Shift {
     inc: Increment,
-    /// Words of the rows of its scope.
+    /// How the registers of its scope hold their counts.
+    kind: u8,
+    /// Words of the registers of its scope.
     words: u16,
     /// First word of what continues, among the shift results of a step.
     cont: u16,
@@ -103,6 +169,24 @@ struct Action {
     outs: u32,
 }
 
+/// A register state of which most bytes only count one register up and
+/// stay: the stream looks for the next of the other bytes (`needles`)
+/// and adds how far it is to the count, as far as the count allows.
+#[derive(Clone, Copy, Debug)]
+struct Run {
+    /// `None`: every byte counts up.
+    needles: Option<Needles>,
+    /// The register counted up, how it holds its counts and its words.
+    reg: u32,
+    kind: u8,
+    words: u16,
+    inc: Increment,
+    /// Whether the state is kept while the count is below `min`, and
+    /// while it is at or above it.
+    below: bool,
+    above: bool,
+}
+
 /// What an action does for one combination of reports.
 #[derive(Clone, Copy, Debug)]
 struct Out {
@@ -118,6 +202,13 @@ struct Out {
 pub(super) struct Counted {
     /// Words of the registers of a stream.
     register_words: usize,
+    /// The registers that are one count ([`LEAST`], [`MOST`]).
+    counts: usize,
+    /// Whether the actions fit [`run_counts`](Self::run_counts).
+    small: bool,
+    /// For each register state, its place in `runs` or `u16::MAX`.
+    run_of: Box<[u16]>,
+    runs: Box<[Run]>,
     /// `acts[((state - scan_end) << shift) + class]` for a register state:
     /// a next state shifted to its row's index, or [`ACTION`] and an
     /// action.
@@ -147,11 +238,19 @@ pub(crate) struct Layout {
     pub(crate) sets: Vec<u64>,
     /// First register word of each node, or `u32::MAX`.
     pub(crate) reg_of: Vec<u32>,
+    /// How the register of each node holds its counts: 0 a bit a count,
+    /// 1 the smallest plus one, 2 the largest plus one.
+    pub(crate) kinds: Vec<u8>,
 }
 
 impl Counted {
     pub(super) fn register_words(&self) -> usize {
         self.register_words
+    }
+
+    /// The registers that hold one count instead of a row.
+    pub(super) fn counts(&self) -> usize {
+        self.counts
     }
 
     pub(super) fn actions(&self) -> usize {
@@ -165,6 +264,8 @@ impl Counted {
             + self.actions.len() * size_of::<Action>()
             + self.outs.len() * size_of::<Out>()
             + self.shifts.len() * size_of::<Shift>()
+            + self.run_of.len() * size_of::<u16>()
+            + self.runs.len() * size_of::<Run>()
     }
 
     /// The entry of the register state at `row` (its place among the
@@ -182,6 +283,125 @@ impl Counted {
         } else {
             self.run(entry & !ACTION, registers)
         }
+    }
+
+    /// States with a [`Run`].
+    pub(super) fn runs(&self) -> usize {
+        self.runs.len()
+    }
+
+    /// In register state `index`, which the last byte kept: how many of
+    /// the next bytes of `input` keep it too and only count its register
+    /// up, the register counted up by as many.  0 when the state has no
+    /// [`Run`].
+    #[inline]
+    pub(super) fn run_ahead(&self, index: usize, registers: &mut [u64], input: &[u8]) -> usize {
+        let at = self.run_of[index];
+        if at == u16::MAX {
+            return 0;
+        }
+        let run = &self.runs[at as usize];
+        if run.kind == BITS {
+            return Self::run_row(run, registers, input);
+        }
+        let v = registers[run.reg as usize];
+        let (min, max) = match run.inc {
+            Increment::Finite { min, max } => (u64::from(min), u64::from(max)),
+            Increment::Saturating { min } => (u64::from(min), u64::MAX),
+        };
+        // How many more increments report what this one did.
+        let bound = if v < min {
+            if !run.below {
+                return 0;
+            }
+            min - v
+        } else if v < max {
+            if !run.above {
+                return 0;
+            }
+            max - v
+        } else {
+            return 0;
+        };
+        let window = &input[..input
+            .len()
+            .min(usize::try_from(bound).unwrap_or(usize::MAX))];
+        let k = run
+            .needles
+            .as_ref()
+            .and_then(|needles| needles.find(window))
+            .unwrap_or(window.len());
+        registers[run.reg as usize] = match run.inc {
+            Increment::Finite { .. } => v + k as u64,
+            // Counts stay at `min`.
+            Increment::Saturating { .. } if k == 0 => v,
+            Increment::Saturating { .. } => (v + k as u64).min(min + 1),
+        };
+        k
+    }
+
+    /// [`run_ahead`](Self::run_ahead) for a register that is a row.
+    #[inline(never)]
+    fn run_row(run: &Run, registers: &mut [u64], input: &[u8]) -> usize {
+        let Increment::Finite { min, max } = run.inc else {
+            unreachable!("no run for a row whose counts saturate")
+        };
+        let (min, max) = (min as usize, max as usize);
+        let w = usize::from(run.words);
+        let row = &mut registers[run.reg as usize..run.reg as usize + w];
+        let (Some(first), Some(last)) = (
+            row.iter().position(|&x| x != 0),
+            row.iter().rposition(|&x| x != 0),
+        ) else {
+            return 0;
+        };
+        let lo = first * 64 + row[first].trailing_zeros() as usize;
+        let hi = last * 64 + 63 - row[last].leading_zeros() as usize;
+        // How many more increments surely report what this one did.  The
+        // counts lie below `max`; the largest breaks from `min - 1` on
+        // and until it has reached `max`, the smallest continues below
+        // `max - 1`.
+        let bound = if hi + 1 < min {
+            if !run.below {
+                return 0;
+            }
+            min - 1 - hi
+        } else {
+            if !run.above {
+                return 0;
+            }
+            (max - hi).min(max - 1 - lo)
+        };
+        let window = &input[..input.len().min(bound)];
+        let k = run
+            .needles
+            .as_ref()
+            .and_then(|needles| needles.find(window))
+            .unwrap_or(window.len());
+        if k == 0 {
+            return 0;
+        }
+        // The counts, `k` higher: those that reached `max` are gone.
+        let (words, bits) = (k / 64, k % 64);
+        for i in (0..w).rev() {
+            let mut x = if i >= words {
+                row[i - words] << bits
+            } else {
+                0
+            };
+            if bits != 0 && i > words {
+                x |= row[i - words - 1] >> (64 - bits);
+            }
+            row[i] = x;
+        }
+        for (i, x) in row.iter_mut().enumerate() {
+            if max <= i * 64 {
+                *x = 0;
+            } else if max < (i + 1) * 64 {
+                *x &= (1u64 << (max - i * 64)) - 1;
+            }
+        }
+        k
     }
 
     /// The certain probe of register state `index`: whether the stream
@@ -202,8 +422,79 @@ impl Counted {
     }
 
     /// Run `action` on `registers` and return the next state.
+    #[inline]
     fn run(&self, action: u32, registers: &mut [u64]) -> u32 {
-        // The temporaries are on the stack, sized by the registers.
+        if self.small {
+            self.run_counts(action, registers)
+        } else {
+            self.run_rows(action, registers)
+        }
+    }
+
+    /// [`run`](Self::run) when every register is one count, no action has
+    /// more than [`SMALL_SHIFTS`] shifts and none assigns more than
+    /// [`SMALL_ASSIGNS`] registers.
+    #[inline]
+    fn run_counts(&self, action: u32, registers: &mut [u64]) -> u32 {
+        let action = self.actions[action as usize];
+        let mut conts = [0u64; SMALL_SHIFTS];
+        let (mut index, mut radix) = (0usize, 1usize);
+        let (start, len) = (action.shifts.0 as usize, action.shifts.1 as usize);
+        // A shift's result is one word: its place is its number.
+        for (shift, cont) in self.shifts[start..start + len].iter().zip(&mut conts) {
+            let srcs = &self.code[shift.srcs.0 as usize..(shift.srcs.0 + shift.srcs.1) as usize];
+            let mut v = registers[srcs[0] as usize];
+            for &src in &srcs[1..] {
+                v = join(shift.kind, v, registers[src as usize]);
+            }
+            let (next, continues, breaks) = count_up(v, shift.inc);
+            *cont = next;
+            let local = shift.local[usize::from(continues) | usize::from(breaks) << 1];
+            assert!(
+                local != u8::MAX,
+                "an increment reported what its bounds exclude"
+            );
+            index += usize::from(local) * radix;
+            radix *= usize::from(shift.radix);
+        }
+        let out = self.outs[action.outs as usize + index];
+        let code = &self.code[out.code.0 as usize..(out.code.0 + out.code.1) as usize];
+        // All assignments read the registers as they were.
+        let mut new = [0u64; SMALL_ASSIGNS];
+        let (mut pc, mut k) = (0, 0);
+        while pc < code.len() {
+            let n = code[pc + 2] as usize;
+            let kind = (code[pc + 1] >> KIND_SHIFT) as u8;
+            let mut acc = 0;
+            for &term in &code[pc + 3..pc + 3 + n] {
+                let from = if term & CONT != 0 {
+                    conts[(term & !CONT) as usize]
+                } else if term & SEED != 0 {
+                    1
+                } else {
+                    registers[term as usize]
+                };
+                acc = join(kind, acc, from);
+            }
+            new[k] = acc;
+            k += 1;
+            pc += 3 + n;
+        }
+        let (mut pc, mut k) = (0, 0);
+        while pc < code.len() {
+            registers[code[pc] as usize] = new[k];
+            k += 1;
+            pc += 3 + code[pc + 2] as usize;
+        }
+        out.next
+    }
+
+    /// [`run`](Self::run) with registers that are rows.
+    #[inline]
+    fn run_rows(&self, action: u32, registers: &mut [u64]) -> u32 {
+        // The temporaries are on the stack, sized by the registers: each
+        // size is a function of its own, so that few registers do not pay
+        // for the frame of many.
         match self.register_words {
             0..=4 => self.run_in::<4>(action, registers),
             5..=16 => self.run_in::<16>(action, registers),
@@ -211,7 +502,7 @@ impl Counted {
         }
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn run_in<const N: usize>(&self, action: u32, registers: &mut [u64]) -> u32 {
         let action = self.actions[action as usize];
         // What each shift lets continue; a shift's source and result.
@@ -221,27 +512,38 @@ impl Counted {
         let (start, len) = (action.shifts.0 as usize, action.shifts.1 as usize);
         for shift in &self.shifts[start..start + len] {
             let w = shift.words as usize;
-            let scratch = scratch.as_flattened_mut();
-            scratch[..2 * w].fill(0);
             let srcs = &self.code[shift.srcs.0 as usize..(shift.srcs.0 + shift.srcs.1) as usize];
-            for &src in srcs {
-                for i in 0..w {
-                    scratch[i] |= registers[src as usize + i];
-                }
-            }
-            let (src, out) = (
-                Row {
-                    off: 0,
-                    words: w as u32,
-                },
-                Row {
-                    off: w as u32,
-                    words: w as u32,
-                },
-            );
-            let (cont, brk) = increment(scratch, src, out, shift.inc);
             let at = shift.cont as usize;
-            conts[at..at + w].copy_from_slice(&scratch[w..2 * w]);
+            let (cont, brk) = if shift.kind != BITS {
+                let mut v = 0;
+                for &src in srcs {
+                    v = join(shift.kind, v, registers[src as usize]);
+                }
+                let (next, cont, brk) = count_up(v, shift.inc);
+                conts[at] = next;
+                (cont, brk)
+            } else {
+                let scratch = scratch.as_flattened_mut();
+                scratch[..2 * w].fill(0);
+                for &src in srcs {
+                    for i in 0..w {
+                        scratch[i] |= registers[src as usize + i];
+                    }
+                }
+                let (src, out) = (
+                    Row {
+                        off: 0,
+                        words: w as u32,
+                    },
+                    Row {
+                        off: w as u32,
+                        words: w as u32,
+                    },
+                );
+                let (cont, brk) = increment(scratch, src, out, shift.inc);
+                conts[at..at + w].copy_from_slice(&scratch[w..2 * w]);
+                (cont, brk)
+            };
             let local = shift.local[usize::from(cont) | usize::from(brk) << 1];
             assert!(
                 local != u8::MAX,
@@ -259,11 +561,22 @@ impl Counted {
             while pc < code.len() {
                 let (dst, w, n) = (
                     code[pc] as usize,
-                    code[pc + 1] as usize,
+                    (code[pc + 1] & WORDS) as usize,
                     code[pc + 2] as usize,
                 );
+                let kind = (code[pc + 1] >> KIND_SHIFT) as u8;
                 for &term in &code[pc + 3..pc + 3 + n] {
-                    if term & CONT != 0 {
+                    if kind != BITS {
+                        // A seed is the count 0.
+                        let from = if term & CONT != 0 {
+                            conts[(term & !CONT) as usize]
+                        } else if term & SEED != 0 {
+                            1
+                        } else {
+                            registers[term as usize]
+                        };
+                        new[dst] = join(kind, new[dst], from);
+                    } else if term & CONT != 0 {
                         let at = (term & !CONT) as usize;
                         for i in 0..w {
                             new[dst + i] |= conts[at + i];
@@ -282,7 +595,7 @@ impl Counted {
             while pc < code.len() {
                 let (dst, w, n) = (
                     code[pc] as usize,
-                    code[pc + 1] as usize,
+                    (code[pc + 1] & WORDS) as usize,
                     code[pc + 2] as usize,
                 );
                 registers[dst..dst + w].copy_from_slice(&new[dst..dst + w]);
@@ -310,6 +623,16 @@ impl Counted {
         let mut text = format!("[{}]", entries.join(", "));
         if self.certain[index] != NONE {
             text.push_str(&format!(" certain by a{}", self.certain[index]));
+        }
+        if let Some(run) = self.runs.get(self.run_of[index] as usize) {
+            text.push_str(&format!(
+                " run of r{} until {}{}{}",
+                run.reg,
+                run.needles
+                    .map_or("no byte".to_string(), |needles| needles.to_string()),
+                if run.below { ", below min" } else { "" },
+                if run.above { ", from min" } else { "" },
+            ));
         }
         text
     }
@@ -350,7 +673,8 @@ impl Counted {
                 let srcs =
                     &self.code[shift.srcs.0 as usize..(shift.srcs.0 + shift.srcs.1) as usize];
                 line.push_str(&format!(
-                    " shift({}; {:?}) -> cont@{};",
+                    " {}({}; {:?}) -> cont@{};",
+                    ["shift", "least", "most"][usize::from(shift.kind)],
                     terms(srcs),
                     shift.inc,
                     shift.cont
@@ -380,6 +704,8 @@ impl Counted {
     #[cfg(test)]
     pub(super) fn same(&self, other: &Counted) -> bool {
         self.register_words == other.register_words
+            && self.counts == other.counts
+            && self.run_of == other.run_of
             && self.acts == other.acts
             && self.certain == other.certain
             && self.final_probes == other.final_probes
@@ -412,6 +738,10 @@ pub(super) const MAX_REGISTER_WORDS: usize = 128;
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ShiftSpec {
     inc: Increment,
+    /// The counter.
+    scope: u32,
+    /// [`BITS`] while exploring.
+    kind: u8,
     words: u32,
     srcs: Vec<u32>,
 }
@@ -441,6 +771,9 @@ struct Sym<'e, 'a> {
     next: Vec<u64>,
     next_terms: Vec<Vec<u32>>,
     next_touched: Vec<u32>,
+    /// The counters of which some explored closure breaks a count without
+    /// reaching `Match`.
+    open_breaks: HashSet<u32>,
 }
 
 impl<'e, 'a> Sym<'e, 'a> {
@@ -456,6 +789,19 @@ impl<'e, 'a> Sym<'e, 'a> {
             next: vec![0; ex.a],
             next_terms: vec![Vec::new(); n],
             next_touched: Vec::new(),
+            open_breaks: HashSet::new(),
+        }
+    }
+
+    /// Note the closure of `combos`, which reached `Match` or not.
+    fn note(&mut self, combos: &Combos, matched: bool) {
+        if matched {
+            return;
+        }
+        for (s, &digit) in combos.shifts.iter().zip(&combos.digits) {
+            if outcomes(s.inc)[usize::from(digit)].1 {
+                self.open_breaks.insert(s.scope);
+            }
         }
     }
 
@@ -532,8 +878,13 @@ impl<'e, 'a> Sym<'e, 'a> {
                             return Err(CompiledRejection::DependentIncrement);
                         }
                         let j = self.shifts.len();
+                        let Scope::Counter(scope) = node.scope else {
+                            unreachable!("an increment is inside its counter")
+                        };
                         self.shifts.push(ShiftSpec {
                             inc,
+                            scope: scope.idx() as u32,
+                            kind: BITS,
                             words: node.row.words,
                             srcs: mine.clone(),
                         });
@@ -673,6 +1024,10 @@ struct Raw {
     explored: usize,
     work: u64,
     register_words: usize,
+    /// The registers that are one count.
+    counts: usize,
+    #[cfg(test)]
+    kinds: Vec<u8>,
     /// The interned set of each row from 2 on, the sets, and the register
     /// of each node.
     #[cfg(test)]
@@ -810,8 +1165,6 @@ impl Combos {
                 limit: limits.max_outcomes,
             });
         }
-        // One shift per counter, each as wide as a register of its scope.
-        debug_assert!(words as usize <= MAX_REGISTER_WORDS);
         let digits = vec![0; shifts.len()];
         Ok((
             Combos {
@@ -889,6 +1242,7 @@ impl Rows {
             let (mut combos, mut matched) = Combos::first(sym, set, pass, limits)?;
             let mut all = Vec::with_capacity(combos.total);
             loop {
+                sym.note(&combos, matched);
                 all.push((u32::from(if matched { MATCH } else { DEAD }), Vec::new()));
                 within_work(sym.ex, limits)?;
                 match combos.next(sym, set, pass)? {
@@ -926,6 +1280,147 @@ fn within_work(ex: &Explorer, limits: &CompiledLimits) -> Result<(), CompiledRej
         });
     }
     Ok(())
+}
+
+/// Choose how the registers of each counter hold their counts
+/// ([`LEAST`], [`MOST`], or [`BITS`] when neither is exact), and move the
+/// registers and the code of `ops` to the layout that follows: a register
+/// that is one count is one word.  Returns the words of the registers and
+/// how many are one count.
+///
+/// The control does not change: the count kept says what every increment
+/// reports and what the count kept of the next row is, so the same
+/// combinations lead to the same states.
+fn relayout(
+    ex: &Explorer,
+    reg_of: &mut [u32],
+    kinds: &mut [u8],
+    ops: &mut [OpSpec],
+    open_breaks: &HashSet<u32>,
+) -> (usize, usize) {
+    let nodes = &ex.plan.nodes;
+    let scope_of = |n: usize| match nodes[n].scope {
+        Scope::Counter(c) => c.idx() as u32,
+        Scope::Outside => unreachable!("a register is inside a counter"),
+    };
+    let node_at: HashMap<u32, usize> = reg_of
+        .iter()
+        .enumerate()
+        .filter(|&(_, &reg)| reg != NONE)
+        .map(|(n, &reg)| (reg, n))
+        .collect();
+    // The counters of which a row can hold two counts: a register or an
+    // increment with two sources.
+    let mut many: HashSet<u32> = HashSet::new();
+    for op in ops.iter() {
+        for s in &op.shifts {
+            if s.srcs.len() > 1 {
+                many.insert(s.scope);
+            }
+        }
+        for code in &op.combos {
+            let mut pc = 0;
+            while pc < code.len() {
+                let n = code[pc + 2] as usize;
+                if n > 1 {
+                    many.insert(scope_of(node_at[&code[pc]]));
+                }
+                pc += 3 + n;
+            }
+        }
+    }
+    let mut kind_of: HashMap<u32, u8> = HashMap::new();
+    for (n, node) in nodes.iter().enumerate() {
+        if let Op::CounterIncrement { inc, .. } = node.op {
+            let scope = scope_of(n);
+            let kind = match inc {
+                Increment::Saturating { .. } => MOST,
+                Increment::Finite { min, .. } if min <= 1 => LEAST,
+                Increment::Finite { .. }
+                    if !many.contains(&scope) || !open_breaks.contains(&scope) =>
+                {
+                    MOST
+                }
+                Increment::Finite { .. } => BITS,
+            };
+            kind_of.insert(scope, kind);
+        }
+    }
+    // The registers, in the order they had.
+    let mut moved: HashMap<u32, u32> = HashMap::new();
+    let (mut words, mut counts) = (0usize, 0usize);
+    for n in 0..nodes.len() {
+        if reg_of[n] == NONE {
+            continue;
+        }
+        let kind = kind_of[&scope_of(n)];
+        moved.insert(reg_of[n], words as u32);
+        reg_of[n] = words as u32;
+        kinds[n] = kind;
+        if kind == BITS {
+            words += nodes[n].row.words as usize;
+        } else {
+            words += 1;
+            counts += 1;
+        }
+    }
+    for op in ops.iter_mut() {
+        // Where the result of each shift was, and is.
+        let mut conts: HashMap<u32, u32> = HashMap::new();
+        let (mut old, mut new) = (0, 0);
+        for s in &mut op.shifts {
+            conts.insert(old, new);
+            old += s.words;
+            s.kind = kind_of[&s.scope];
+            if s.kind != BITS {
+                s.words = 1;
+            }
+            new += s.words;
+            for src in &mut s.srcs {
+                *src = moved[src];
+            }
+        }
+        for code in &mut op.combos {
+            let mut pc = 0;
+            while pc < code.len() {
+                let n = code[pc + 2] as usize;
+                let kind = kinds[node_at[&code[pc]]];
+                code[pc] = moved[&code[pc]];
+                if kind != BITS {
+                    code[pc + 1] = 1 | u32::from(kind) << KIND_SHIFT;
+                }
+                if kind == LEAST && code[pc + 3..pc + 3 + n].contains(&SEED) {
+                    // A seed is the smallest count there is.
+                    code.splice(pc + 3..pc + 3 + n, [SEED]);
+                    code[pc + 2] = 1;
+                    pc += 4;
+                    continue;
+                }
+                for term in &mut code[pc + 3..pc + 3 + n] {
+                    if *term & CONT != 0 {
+                        *term = CONT | conts[&(*term & !CONT)];
+                    } else if *term & SEED == 0 {
+                        *term = moved[term];
+                    }
+                }
+                pc += 3 + n;
+            }
+        }
+    }
+    (words, counts)
+}
+
+/// Whether the assignments `code` take what a shift lets continue.
+fn takes_shifts(code: &[u32]) -> bool {
+    let mut pc = 0;
+    while pc < code.len() {
+        let n = code[pc + 2] as usize;
+        if code[pc + 3..pc + 3 + n].iter().any(|t| t & CONT != 0) {
+            return true;
+        }
+        pc += 3 + n;
+    }
+    false
 }
 
 /// The nodes a raw set can hold: the targets of the consumers.
@@ -972,12 +1467,6 @@ fn explore(ex: &Explorer, limits: &CompiledLimits) -> Result<Raw, CompiledReject
             register_words += node.row.words as usize;
         }
     }
-    if register_words > limits.max_register_words {
-        return Err(CompiledRejection::TooManyRegisters {
-            words: register_words,
-            limit: limits.max_register_words,
-        });
-    }
 
     let sim = Sim::new(ex, limits.max_sim_work);
     if sim.is_none() {
@@ -1021,6 +1510,7 @@ fn explore(ex: &Explorer, limits: &CompiledLimits) -> Result<Raw, CompiledReject
             let (mut combos, mut matched) = Combos::first(&mut sym, &raw[..a], pass, limits)?;
             found.clear();
             loop {
+                sym.note(&combos, matched);
                 if matched {
                     found.push((None, Vec::new()));
                 } else {
@@ -1061,6 +1551,25 @@ fn explore(ex: &Explorer, limits: &CompiledLimits) -> Result<Raw, CompiledReject
     for (narrow, &wide) in classes.iter_mut().zip(&ex.class_of) {
         *narrow = u8::try_from(wide).expect("at most 256 byte classes");
     }
+    let mut kinds = vec![BITS; nodes.len()];
+    let mut counts = 0;
+    if limits.integers {
+        (register_words, counts) = relayout(
+            ex,
+            &mut sym.reg_of,
+            &mut kinds,
+            &mut out.ops,
+            &sym.open_breaks,
+        );
+    }
+    if register_words > limits.max_register_words {
+        return Err(CompiledRejection::TooManyRegisters {
+            words: register_words,
+            limit: limits.max_register_words,
+        });
+    }
+    #[cfg(not(test))]
+    let _ = kinds;
     Ok(Raw {
         classes,
         k,
@@ -1071,6 +1580,9 @@ fn explore(ex: &Explorer, limits: &CompiledLimits) -> Result<Raw, CompiledReject
         explored: rows.row_of.len(),
         work: ex.work.get(),
         register_words,
+        counts,
+        #[cfg(test)]
+        kinds,
         #[cfg(test)]
         set_of: rows.set_of,
         #[cfg(test)]
@@ -1308,6 +1820,7 @@ fn table(
                 code.extend(&s.srcs);
                 shifts.push(Shift {
                     inc: s.inc,
+                    kind: s.kind,
                     words: s.words as u16,
                     cont: cont as u16,
                     srcs,
@@ -1327,6 +1840,24 @@ fn table(
                 .collect();
             ((first, spec.shifts.len() as u32), combos)
         });
+        // Whatever the shifts report, the same state and assignments, none
+        // of a shift's result: the shifts need not run.
+        let alike = targets.iter().all(|&t| t == targets[0])
+            && spec
+                .combos
+                .iter()
+                .all(|c| *c == spec.combos[0] && !takes_shifts(c));
+        if alike {
+            actions.push(Action {
+                shifts: (0, 0),
+                outs: outs.len() as u32,
+            });
+            outs.push(Out {
+                next: targets[0],
+                code: combos[0],
+            });
+            return id;
+        }
         actions.push(Action {
             shifts: *shift_range,
             outs: outs.len() as u32,
@@ -1380,6 +1911,91 @@ fn table(
         }
     }
     drop(action);
+
+    // Runs: a register state of which the bytes of some classes run one
+    // action that counts a register up and, while its increment reports
+    // the same, keeps the state.
+    let mut run_of = vec![u16::MAX; reg_end - scan_end];
+    let mut runs: Vec<Run> = Vec::new();
+    for index in 0..reg_end - scan_end {
+        let row = &acts[index << shift..(index << shift) + k];
+        let own = ((index + scan_end) << shift) as u32;
+        // (bytes, entry, run) of the best entry.
+        let mut best: Option<(usize, u32, Run)> = None;
+        // Each entry of the row is looked at once: the work is at most
+        // 256 steps an entry of the table.
+        let mut seen: Vec<u32> = Vec::new();
+        for &entry in row {
+            if entry & ACTION == 0 || seen.contains(&entry) {
+                continue;
+            }
+            seen.push(entry);
+            let action = &actions[(entry & !ACTION) as usize];
+            if action.shifts.1 != 1 {
+                continue;
+            }
+            let shift_ = &shifts[action.shifts.0 as usize];
+            // A row whose counts saturate is not looked ahead for: such a
+            // counter is kept as one count unless a test asks for rows.
+            let saturating_row =
+                shift_.kind == BITS && matches!(shift_.inc, Increment::Saturating { .. });
+            if shift_.srcs.1 != 1 || saturating_row {
+                continue;
+            }
+            let reg = code[shift_.srcs.0 as usize];
+            // The combination that continues, breaking or not, keeps the
+            // state and gives the register what continues.
+            let keeps = |breaks: bool| {
+                let local = shift_.local[1 | usize::from(breaks) << 1];
+                if local == u8::MAX {
+                    return false;
+                }
+                let out = &outs[action.outs as usize + usize::from(local)];
+                let assigned = &code[out.code.0 as usize..(out.code.0 + out.code.1) as usize];
+                out.next == own
+                    && assigned.len() == 4
+                    && assigned[0] == reg
+                    && assigned[2] == 1
+                    && assigned[3] == CONT
+            };
+            let (below, above) = (keeps(false), keeps(true));
+            if !below && !above {
+                continue;
+            }
+            let mut leaves = [false; 256];
+            for b in 0..=255u8 {
+                leaves[b as usize] = row[raw.classes[b as usize] as usize] != entry;
+            }
+            let bytes = leaves.iter().filter(|&&l| !l).count();
+            let needles = if bytes == 256 {
+                None
+            } else {
+                let Some(needles) = Needles::new(&leaves) else {
+                    continue;
+                };
+                Some(needles)
+            };
+            if best.as_ref().is_none_or(|b| bytes > b.0) {
+                best = Some((
+                    bytes,
+                    entry,
+                    Run {
+                        needles,
+                        reg,
+                        kind: shift_.kind,
+                        words: shift_.words,
+                        inc: shift_.inc,
+                        below,
+                        above,
+                    },
+                ));
+            }
+        }
+        if let Some((_, _, run)) = best {
+            run_of[index] = runs.len() as u16;
+            runs.push(run);
+        }
+    }
     let needles: Vec<Needles> = order[2..scan_end]
         .iter()
         .map(|&s| needles_of[s].expect("a scan state"))
@@ -1398,10 +2014,28 @@ fn table(
             a,
             sets,
             reg_of: raw.reg_of.clone(),
+            kinds: raw.kinds.clone(),
         }
     });
+    let assigns = |code: &[u32]| {
+        let (mut pc, mut n) = (0, 0);
+        while pc < code.len() {
+            n += 1;
+            pc += 3 + code[pc + 2] as usize;
+        }
+        n
+    };
+    let small = raw.counts == raw.register_words
+        && raw.ops.iter().all(|op| {
+            op.shifts.len() <= SMALL_SHIFTS
+                && op.combos.iter().all(|code| assigns(code) <= SMALL_ASSIGNS)
+        });
     let counted = Counted {
         register_words: raw.register_words,
+        counts: raw.counts,
+        small,
+        run_of: run_of.into_boxed_slice(),
+        runs: runs.into_boxed_slice(),
         acts: acts.into_boxed_slice(),
         certain: certain.into_boxed_slice(),
         final_probes: final_probes.into_boxed_slice(),

@@ -13,7 +13,9 @@
 //! Every case is fed in 16 KiB chunks; the cases of [`CHUNKED`] also in
 //! chunks of 1, 16 and 1500 bytes and whole.  Results are checked against
 //! each other before timing.  Building the table is timed apart, in the
-//! `compiled_control_build` group.
+//! `compiled_control_build` group.  The `compiled_control_counted` group
+//! runs the counted fixtures of `reengage` with the engine selected by
+//! default (`auto`), the grouped NFA and the variant.
 //!
 //! Run with: `cargo bench --bench compiled_control`
 //! One case: `cargo bench --bench compiled_control -- 'word/'`
@@ -234,6 +236,87 @@ fn benchmarks(c: &mut Criterion) {
                         size,
                     ))
                 })
+            });
+        }
+    }
+    group.finish();
+
+    // Counted plans (milestone C5): the re-engagement fixtures of the
+    // counting tiers, with the engine selected by default, the grouped
+    // NFA and the compiled control variant.
+    let mut group = c.benchmark_group("compiled_control_counted");
+    group.sample_size(10);
+    group.warm_up_time(Duration::from_millis(300));
+    group.measurement_time(Duration::from_secs(1));
+    let mut cases: Vec<(&str, &str, Vec<u8>)> = reengage::CASES
+        .iter()
+        .filter(|c| c.tier >= 2)
+        .map(|c| (c.name, c.pattern, (c.haystack)(TEXT_SIZE / c.shrink)))
+        .collect();
+    // A gap entered every 150 bytes and never left by `bar`: with plain
+    // bytes in it, and with bytes that could start `bar` or `foo`.
+    for (name, filler) in [
+        ("gap_entered", &b"x"[..]),
+        ("gap_entered_near", b"xxxxxxbxxxxf"),
+    ] {
+        let mut entered = b"foo".to_vec();
+        entered.extend(filler.iter().copied().cycle().take(147));
+        let input = entered.iter().copied().cycle().take(TEXT_SIZE).collect();
+        cases.push((name, GAP, input));
+    }
+    // The same with a minimum, where a row keeps several counts.
+    for (name, filler) in [
+        ("gap_min_entered", &b"x"[..]),
+        ("gap_min_entered_near", b"xxxxxxbxxxxf"),
+    ] {
+        let mut entered = b"foo".to_vec();
+        entered.extend(filler.iter().copied().cycle().take(147));
+        let input = entered.iter().copied().cycle().take(TEXT_SIZE).collect();
+        cases.push((name, "foo.{10,100}bar", input));
+    }
+    for (name, pattern, input) in &cases {
+        let (name, pattern) = (*name, *pattern);
+        let auto = Regex::new(pattern).expect("fixture compiles");
+        let forced = Regex::with_config(pattern, config(32)).expect("fixture compiles");
+        let admitted = forced.compiled_control_admission();
+        eprintln!(
+            "{}: auto={} compiled control: {}",
+            name,
+            auto.engine(),
+            forced.info().compiled_control.expect("requested")
+        );
+        let chunk = 16 * 1024;
+        let mut memory = MatcherMemory::default();
+        let expected = {
+            let mut m = memory.matcher(&auto);
+            input.chunks(chunk).for_each(|bytes| m.chunk(bytes));
+            m.finish()
+        };
+        group.throughput(Throughput::Bytes(input.len() as u64));
+        group.bench_function(format!("{}/auto", name), |b| {
+            b.iter(|| {
+                let mut m = memory.matcher(&auto);
+                black_box(&input)
+                    .chunks(chunk)
+                    .for_each(|bytes| m.chunk(bytes));
+                black_box(m.finish())
+            })
+        });
+        for (engine_name, engine) in [("grouped", Engine::Grouped), ("compiled", Engine::Compiled)]
+        {
+            if matches!(engine, Engine::Compiled) && admitted.is_err() {
+                continue;
+            }
+            for size in [1, chunk] {
+                assert_eq!(
+                    scan(engine, &mut memory, &forced, input, size),
+                    expected,
+                    "{}",
+                    name
+                );
+            }
+            group.bench_function(format!("{}/{engine_name}", name), |b| {
+                b.iter(|| black_box(scan(engine, &mut memory, &forced, black_box(input), chunk)))
             });
         }
     }

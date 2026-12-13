@@ -1,6 +1,6 @@
 # Compiled control for the grouped NFA
 
-Status: C1 to C4 implemented (section 10), C5 and C6 open. Written 2026-12-12 against `5567cf6`,
+Status: C1 to C5 implemented (section 10), C6 open. Written 2026-12-12 against `5567cf6`,
 revised the same day after reading the literature (section 14) and after
 checking the soundness claims (section 15). An
 experiment plan, not an automatic-selection change. It follows
@@ -401,6 +401,22 @@ others are C5 and each must be shown equal to the first.
 | The single count (one integer) | in no explored transition does a row of the scope receive from two live sources (a raw row, a `Seed`, a `Move`, a `Union` or a `Shift` result each count as one) | this plan, after counter-unambiguity (PLDI 2022), whose exact analysis is NP-hard and is not used; section 15, claim 2 |
 | Circular bitset with the smallest count at or above `min` | always; constant-time shift and range test for wide rows | bit-vector automata, OOPSLA 2023 |
 
+As built (C5, `relayout` in `compiled/counted.rs`), the choice is made
+per counter after the exploration, which does not depend on it: the
+count kept says what every increment reports, so the control is the same
+and only the registers and the code of the actions move.
+
+| Kept | When | In CRS-like terms |
+|---|---|---|
+| The smallest count | finite with `min <= 1`: every incremented count breaks, and the smallest continues the longest (claim 4) | gaps, `.{0,n}` |
+| The largest count | `{min,}` (claim 1) | `x{n,}` |
+| The one count | finite, and no register or increment of the scope has two sources in any explored transition (claim 2) | `#[0-9a-f]{6};` |
+| The largest count | finite, and every explored closure in which a count of the scope breaks reaches `Match` (claim 1, checked on the explored automaton instead of on the plan) | a count that ends the pattern |
+| A row, a bit a count | otherwise | `x[xa]{3}y`, `foo.{10,100}bar` |
+
+A register of one count is one word (the count plus one, 0 for none).
+The circular row was not built: see the C5 results.
+
 The AWS pattern is the second row (its break is the match); `#[0-9a-f]{6};`
 is the third (a new `#` kills the old attempt). `x[xa]{3}y` and `x[xa]{3}$`
 are neither: a byte or an assertion stands between the break and the
@@ -424,6 +440,18 @@ Added only where C3 or C5 measurements justify them.
   and m the largest count in r; the stream shifts r by
   `min(k, min - 1 - m)` at once and then steps normally. Requires
   `min >= 2`. Not in the literature read.
+
+As built (C5): `Run` is wider than above. A register state has a run
+when the bytes of some classes all run one action that has a single
+increment, of one register, and that, while the increment reports the
+same thing, keeps the state and gives the register what continues. The
+stream looks for the next byte outside those classes (the scan states'
+searches; no run when those bytes are not searchable), no further than
+the count allows, and adds the distance to the count. It does so for a
+count below `min` (the plan's case), for a count from `min` on (the
+inside of a gap), and for a row (shifted by the distance, bounded so
+that its smallest and largest counts keep the reports the same). A run
+is tried after a byte that kept the state.
 
 ## 9. Proposed code and API boundaries
 
@@ -457,7 +485,7 @@ Names describe new work, not existing APIs:
 | C2 | Tooling: CLI flag, checkers, proptests, fuzz targets, `info`/`dump` (done: `--compiled-control`, backend `compiled`, a CI fuzz step) | Sweeps and a `fuzz --batch` range clean with the backend listed |
 | C3 | Timing of C1 against Tier 1 (cold and warm) and the grouped NFA; `Scan` if it pays (done: `benches/compiled_control.rs`, results below section 12's criteria) | Decision criteria of section 12 |
 | C4 | Counted scopes: bitset registers, actions, outcomes (step 3), safe merge (done: `compiled/counted.rs`, results below section 12's criteria) | Agrees with the NFA and with the exact rows at every byte |
-| C5 | One-integer registers, `Run`, circular rows, each where measured to pay | Each agrees with the C4 registers; timing against Tier 2 and grouped |
+| C5 | One-integer registers, `Run`, circular rows, each where measured to pay (done: registers of one count and runs; circular rows measured not to pay; results below section 12's criteria) | Each agrees with the C4 registers; timing against Tier 2 and grouped |
 | C6 | Report: coverage, compile cost, table and stream memory, throughput; adoption decision | Any selection change is a separate patch |
 
 C1 to C3 stand on their own: a counter-free result is useful even if the
@@ -760,9 +788,121 @@ limits at their exact values).
 Known cost: a state with registers steps through a slower loop, with no
 scan; the certain probe runs once a chunk.
 
+### C5 results
+
+Three things were built, each after a measurement showed where the time
+went; one was measured and left out.
+
+- **Registers of one count** (section 8). `a.{0,1000}c` keeps one word
+  instead of 16. On CRS with counters kept, 164 registers of the 39
+  plans that have some are one count; their streams take 228 words
+  against 242. The gain in memory is small there because CRS counts are
+  short; the gain in time is that an increment is an addition.
+- **A short way of running actions** when every register of a plan is
+  one count: no temporaries sized by the registers.
+- **Runs** (section 8, "as built").
+- **Not built: circular rows.** They make the shift of a wide row
+  constant-time. No fixture is bound by that: a wide row that only
+  counts up is covered by a run, and elsewhere the cost of a step is the
+  interpretation of the action, not the shift (the profile of a two-word
+  row is flat).
+
+`cargo bench --bench compiled_control -- compiled_control_counted`,
+MiB/s, 16 KiB chunks, default compilation (counters kept at the default
+unroll limit). "Default" is the engine selected without the variant
+(Tier 2, or the grouped NFA for the two-gap and rule patterns).
+
+| Fixture | Default | Grouped | C4 | C5 |
+|---|---|---|---|---|
+| `tier2_gap_once`, `tier3_gap_once`, `tier3_two_gaps_once` (one candidate, then none) | 27,800 to 37,000 | 27,900 to 30,800 | 30,000 to 33,800 | 34,200 to 37,400 |
+| `tier2_gap_text`, `tier3_gaps_text` | 2,732, 1,824 | 1,830 | 3,060 | 3,080 |
+| `tier3_rule_text` | 485 | 484 | 952 | 908 |
+| `tier2_dense_candidates`, `tier3_dense_candidates` | 151, 99 | 99 | 165 | 267 |
+| `tier3_candidate_run` | 140 | 140 | 461 | 459 |
+| `control_tier2_live_counter` (`a.{0,1000}c`, a count live at every byte) | 39 | 7 | 8 | 53 |
+| `control_tier3_live_instances` (`(ab\|c){5,300}x`, rows of five words) | 15 | 15 | 27 | 25 |
+| `gap_entered` (`foo.{0,100}bar`, entered every 150 bytes, plain bytes inside) | 118 | 23 | 50 | 1,654 |
+| `gap_entered_near` (a `b` or an `f` every six bytes inside) | 115 | 22 | 47 | 108 |
+| `gap_min_entered` (`foo.{10,100}bar`, a row) | 117 | 23 | 34 | 651 |
+| `gap_min_entered_near` | 113 | 22 | | 52 |
+| `tier2_word_boundary_gap_once` (`\bfoo.{0,100}bar`) | 2,028 | 23 | 461 | 459 |
+| `tier3_no_prefilter_gap_once`, `tier3_no_prefilter_start` | 1,817, 1,844 | 1,830 | 461 | 459 |
+
+The C4 column of the three `gap_entered` rows was taken with registers
+of one count already in, before the short way and the runs.
+
+Reading:
+
+- The variant is at or above the default engine on every fixture but
+  the three of the last two rows, `gap_entered_near` (108 against 115)
+  and `gap_min_entered_near`.
+- The three fixtures of the last two rows are not about registers: the
+  stream never leaves
+  the start states, and those are not scan states (two of them because
+  the states differ in the previous-byte class, open question 3; the
+  third because the first byte is a class of 36). The default engines
+  search for an inner literal there.
+- `gap_min_entered_near` is the case left behind: a row, and the bytes
+  to look for every six bytes, so most bytes are stepped. A step of a
+  row costs about twice what Tier 2 spends.
+- Against the same gap unrolled (C1b: 506 states, 16 KiB, a stream of 32
+  bytes): 14 states, 1.8 KiB and 40 bytes; 3,080 against 3,058 MiB/s
+  over text and 1,654 against 601 inside the gap. With runs the register
+  form is the better default for a gap; unrolling keeps the advantage
+  only where the bytes inside the gap are dense in candidates (about
+  600 against 108).
+- Runs are rare on CRS as it stands: 10 states of 5,086 with registers.
+  Most counted bodies there are classes whose complement is too large to
+  search for (`[^x]{n}`, `\s{0,10}`): a search for the first byte
+  outside a small class would cover them and does not exist yet.
+
+Counter-free plans after C4 and C5 (same fixtures as C3). While looking
+at these, the loop was found to keep its place in memory since C4 (the
+register loop took it by reference); it now goes by value, which also
+took the dense fixtures above from 163 to 267. Measured against a build
+of the commit before C4 on the same day, both built apart: the ratio to
+warm Tier 1 is 0.87 on the two literal text fixtures (0.85 before C4),
+0.79 on `control_tier1_no_prefilter_text` (0.85) and 0.77 on `churn`
+(0.82). Tier 1 itself, whose code did not change, reads 10 % lower on
+`control_tier1_no_prefilter_text` in the newer build, so part of this
+is the placement of the code and not the loop; it is not explained
+further here.
+
+Checks: section 15, claim 4. Of 22 wrong versions of the rules (which
+count is kept, when; the bounds of a run; what a run requires of the
+action), the tests caught 16 at first and 20 after the patterns they
+pointed to were added (two counts meeting in a row that keeps the
+smallest; a state kept below `min` only; two counts far apart in a
+row).
+
+Review (a second reading, with its own generator and 35 further wrong
+versions): no wrong answer on about 98,000 plans with registers and
+19.6 million inputs, each against the oracle and against the same plan
+with rows only, nor on 60,000 further fuzz seeds in two compilations.
+What it changed:
+
+- The two wrong versions left above had been called unreachable here.
+  Both are reached: an increment does take two rows
+  (`x(?:ab?|x[ab]){2,3}y`), and a state kept from `min` on only is
+  entered with a count below it (`(?:#[^#]{6,}[^#]|[^#]q)x`). The code
+  was right and the tests blind.
+- Ten of its 35 wrong versions passed the tests: the layout after a
+  scope of many counts becomes one count, the smallest count of two
+  rows, and five conditions of a run that only a body with a loop inside
+  exercises. `counts_and_runs_on_corner_patterns` now has the patterns.
+- A state that every byte keeps had no run (no byte to look for was
+  taken as not searchable): `^x.{100,200}$` now runs to the count's
+  bound.
+- Finding the runs looked at an entry once per class that has it; now
+  once per row, at most 256 steps an entry of the table.
+
+CRS build time with counters kept: 0.92 s admitted, 1.30 s rejected
+(C4: 0.90, 1.27); admission unchanged (274, and 275 at the default
+unrolling).
+
 Not decided here: the unroll limit the variant should compile with. At
-the default (32) these gaps stay counted and are admitted with registers since C4; the
-comparison of an unrolled gap with its register form belongs to C5.
+the default (32) these gaps stay counted and are admitted with registers
+since C4; the C5 results compare the two forms of one gap.
 
 ## 13. Open questions
 
@@ -979,6 +1119,32 @@ everything" the comparison fails. Effect on CRS: 85,588 raw states become
 which exceed 65,536 raw states unpruned, complete with 13,071, 46,269,
 34,482 and 42,171, and their minimal sizes equal those found earlier with
 a 1,000,000 cap.
+
+### Claim 4: the smallest count of a row is enough
+
+*Statement.* For a finite counter with `min <= 1`, replacing every row of
+the scope by its smallest count changes no answer.
+
+*Argument.* Every incremented count is at least 1, so it breaks: an
+increment of a nonempty row always reports a break. A count continues
+iff it stays below `max`, so some count continues iff the smallest does,
+and the smallest count of what continues is then the smallest plus one.
+A seed is the count 0 and a union keeps the smaller of two: both
+commute with taking the smallest. So the reports and the smallest counts
+of the next rows are functions of the smallest counts.
+
+*Check (claims 1, 2 and 4 as built).* `check_against_rows`: a plan and
+the same plan with every register kept as a row go through the same
+states on every input, byte by byte and in one chunk, and answer as the
+oracle; on the fixed counted patterns, on registers of several words and
+on random patterns (537 of 1,883 admitted have a register of one count,
+133 of them beside a row). `counted_states_are_the_grouped_rows`: on
+unmerged plans each register of one count is the smallest or the largest
+count of the grouped stream's row after every byte.
+`runs_agree_with_stepping`: a stream fed in one chunk or in random cuts
+has the state and the registers of one fed byte by byte. 22 wrong
+versions of the rules above and of the runs were tried against these
+tests; see the C5 results.
 
 ### Argued, not checked
 
