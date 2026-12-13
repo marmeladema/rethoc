@@ -1970,7 +1970,7 @@ fn table(
             let needles = if bytes == 256 {
                 None
             } else {
-                let Some(needles) = Needles::new(&leaves) else {
+                let Some(needles) = Needles::new_or_all_but(&leaves) else {
                     continue;
                 };
                 Some(needles)
