@@ -30,8 +30,10 @@ pub(crate) enum Prefilter {
     Memchr2(u8, u8),
     /// Exactly three distinct bytes can start a match.
     Memchr3(u8, u8, u8),
-    /// Four to eight distinct start bytes, searched via SIMD shuffle
-    /// lookup tables.
+    /// Four to [`MAX_PREFILTER_BYTES`] start bytes, exactly, searched via
+    /// SIMD shuffle lookup tables: any set of up to eight bytes, and the
+    /// larger sets that fit in a table (letters in both cases, hex
+    /// digits).
     Memclass(MemclassTable),
     /// All start bytes fall in a contiguous range `[lo, hi]` (inclusive).
     /// Used when there are more than 8 distinct start bytes but they fit
@@ -178,12 +180,6 @@ impl Prefilter {
 
 /// Compute a prefilter from the NFA start state.
 ///
-/// Walks epsilon transitions from `start` to collect all bytes accepted
-/// by reachable consuming states.  Follows `Split`, `CounterInstance` and
-/// `CounterIncrement` (all epsilon states; the last is only reachable
-/// when a counter body can match empty).  Bails on `Assert` (needs
-/// runtime context — left for a future improvement).
-///
 /// Returns `Prefilter::None` when no consuming states are reachable
 /// (e.g. assertions block all paths) or when the byte set is too large
 /// for any prefilter variant.  The caller is responsible for checking
@@ -195,6 +191,58 @@ pub(crate) fn compute_prefilter(
     classes: &[crate::ByteClassBits],
     byte_tables: &[ByteMap],
 ) -> Prefilter {
+    start_bytes(start, states, classes, byte_tables).map_or(Prefilter::None, |set| select(&set))
+}
+
+/// The most byte values a class-table prefilter may accept.  Above it a
+/// candidate is too common for skipping to pay: each one leaves the
+/// scan loop for a search that stops at once or soon after.
+///
+/// A count, not a frequency: how common a byte is depends on the input,
+/// which is unknown here.  On uniformly random input, a class of 32
+/// values scans 1.8 times as fast as no prefilter on Tier 1 and 1.25
+/// times on Tier 2; Tier 1 breaks even near 56 values (Tier 2 still
+/// gains at 64).  32 leaves that margin for input where the class is
+/// more common than its share of byte values.
+const MAX_PREFILTER_BYTES: usize = 32;
+
+/// Choose the search for a set of start bytes.
+///
+/// One to three bytes use memchr.  A set of more than 8 bytes within 16
+/// consecutive values uses the range search, which accepts the whole
+/// range: a superset, which is sound, at a lower cost per vector than a
+/// class table.  Any other set of at most [`MAX_PREFILTER_BYTES`] uses a
+/// class table when it fits in one.
+pub(crate) fn select(start_bytes: &[bool; 256]) -> Prefilter {
+    let bytes: Vec<u8> = (0..=255u8).filter(|&b| start_bytes[b as usize]).collect();
+    match *bytes.as_slice() {
+        [] => Prefilter::None,
+        [a] => Prefilter::Memchr1(a),
+        [a, b] => Prefilter::Memchr2(a, b),
+        [a, b, c] => Prefilter::Memchr3(a, b, c),
+        [lo, .., hi] if bytes.len() > 8 && hi - lo < 16 => Prefilter::Range(lo, hi),
+        _ if bytes.len() <= MAX_PREFILTER_BYTES => {
+            MemclassTable::from_set(start_bytes).map_or(Prefilter::None, Prefilter::Memclass)
+        }
+        _ => Prefilter::None,
+    }
+}
+
+/// The bytes that can start a match, or `None` if they cannot be known
+/// without running context.
+///
+/// Walks epsilon transitions from `start` to collect all bytes accepted
+/// by reachable consuming states.  Follows `Split`, `CounterInstance` and
+/// `CounterIncrement` (all epsilon states; the last is only reachable
+/// when a counter body can match empty).  Bails on `Assert` (needs
+/// runtime context — left for a future improvement).  Also `None` when
+/// no consuming state is reachable.
+pub(crate) fn start_bytes(
+    start: StateIdx,
+    states: &[State],
+    classes: &[crate::ByteClassBits],
+    byte_tables: &[ByteMap],
+) -> Option<[bool; 256]> {
     let mut start_bytes = [false; 256];
     let mut stack = vec![start];
     let mut visited = vec![false; states.len()];
@@ -261,7 +309,7 @@ pub(crate) fn compute_prefilter(
             // can't process (start_closure is empty when asserts
             // are present).
             State::Assert { .. } => {
-                return Prefilter::None;
+                return None;
             }
             // A CounterIncrement is only reachable here, without consuming
             // a byte, when its body can match empty.  The match can then go
@@ -277,27 +325,7 @@ pub(crate) fn compute_prefilter(
         }
     }
 
-    if !found_any {
-        return Prefilter::None;
-    }
-
-    let bytes: Vec<u8> = (0..=255u8).filter(|&b| start_bytes[b as usize]).collect();
-    match bytes.len() {
-        0 => Prefilter::None,
-        1 => Prefilter::Memchr1(bytes[0]),
-        2 => Prefilter::Memchr2(bytes[0], bytes[1]),
-        3 => Prefilter::Memchr3(bytes[0], bytes[1], bytes[2]),
-        4..=8 => Prefilter::Memclass(MemclassTable::new(&bytes)),
-        _ => {
-            let lo = bytes[0];
-            let hi = bytes[bytes.len() - 1];
-            if hi - lo < 16 {
-                Prefilter::Range(lo, hi)
-            } else {
-                Prefilter::None
-            }
-        }
-    }
+    found_any.then_some(start_bytes)
 }
 
 #[cfg(test)]
@@ -431,6 +459,80 @@ mod tests {
             }
             other => panic!("expected Memclass, got {:?}", other),
         }
+    }
+
+    /// The prefilter's accepted bytes, exactly.
+    fn accepted(prefilter: Prefilter) -> Vec<u8> {
+        (0..=255u8).filter(|&b| prefilter.accepts(b)).collect()
+    }
+
+    #[test]
+    fn test_case_insensitive_alternation_gets_a_class() {
+        // Ten start bytes spread over 0x44..=0x70: neither eight bytes
+        // nor a short range, but two table bits, one per case pair row.
+        let pf = prefilter_for("(?i)(get|post|put|delete|head|options|patch) ");
+        assert!(matches!(pf, Prefilter::Memclass(_)), "got {pf:?}");
+        let mut expected = b"dDgGhHoOpP".to_vec();
+        expected.sort_unstable();
+        assert_eq!(accepted(pf), expected);
+    }
+
+    #[test]
+    fn test_sixteen_bytes_in_two_rows_get_a_class() {
+        let pf = prefilter_for("(?i)[a-h]x");
+        assert!(matches!(pf, Prefilter::Memclass(_)), "got {pf:?}");
+        assert_eq!(accepted(pf).len(), 16);
+    }
+
+    #[test]
+    fn test_short_dense_range_keeps_the_range_search() {
+        // Sixteen consecutive values: the cheaper range search.
+        assert!(matches!(
+            prefilter_for("[a-p]x"),
+            Prefilter::Range(b'a', b'p')
+        ));
+    }
+
+    #[test]
+    fn test_thirty_two_bytes_get_a_class() {
+        let pf = prefilter_for("(?i)[a-p]x");
+        assert!(matches!(pf, Prefilter::Memclass(_)), "got {pf:?}");
+        assert_eq!(accepted(pf).len(), 32);
+        let pf = prefilter_for(r"[\x20-\x3f]x");
+        assert!(matches!(pf, Prefilter::Memclass(_)), "got {pf:?}");
+        assert_eq!(accepted(pf).len(), 32);
+    }
+
+    #[test]
+    fn test_more_than_thirty_two_bytes_no_prefilter() {
+        // Thirty-three values, contiguous or not, even when a table fits.
+        assert!(matches!(prefilter_for(r"[\x20-\x40]x"), Prefilter::None));
+        assert!(matches!(prefilter_for("(?i)[a-p]x|qx"), Prefilter::None));
+        assert!(matches!(prefilter_for(r"\wx"), Prefilter::None));
+    }
+
+    #[test]
+    fn test_select_keeps_the_former_choices() {
+        // Every set the former selection gave a prefilter keeps it.
+        let set_of = |bytes: &[u8]| {
+            let mut set = [false; 256];
+            for &b in bytes {
+                set[b as usize] = true;
+            }
+            set
+        };
+        let cases: &[&[u8]] = &[b"a", b"ab", b"abc", b"aAbBcCdD", b"\x00\x0f\xf0\xff"];
+        for &bytes in cases {
+            let set = set_of(bytes);
+            assert_eq!(accepted(select(&set)), {
+                let mut v = bytes.to_vec();
+                v.sort_unstable();
+                v
+            });
+        }
+        // Nine bytes within sixteen values: the range, a superset.
+        let set = set_of(&[0x40, 0x42, 0x44, 0x46, 0x48, 0x4A, 0x4C, 0x4E, 0x4F]);
+        assert!(matches!(select(&set), Prefilter::Range(0x40, 0x4F)));
     }
 
     #[test]
