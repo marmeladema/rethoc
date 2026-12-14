@@ -1790,10 +1790,32 @@ fn the_plan_displays_its_table() {
 #[test]
 #[ignore = "a report over the CRS corpus: run on request, in release"]
 fn crs_report() {
+    corpus_report("owasp-crs", &[1024, 4096, 16_384, 65_536]);
+}
+
+/// [`crs_report`] over the ET Open corpus, at the default limit and one
+/// above it.
+#[test]
+#[ignore = "a report over the ET Open corpus: run on request, in release"]
+fn et_report() {
+    corpus_report("et-open", &[CompiledLimits::DEFAULT.max_raw_states, 65_536]);
+}
+
+/// [`crs_report`] over the Snort Community corpus.
+#[test]
+#[ignore = "a report over the Snort Community corpus: run on request, in release"]
+fn snort_report() {
+    corpus_report(
+        "snort-community",
+        &[CompiledLimits::DEFAULT.max_raw_states, 65_536],
+    );
+}
+
+fn corpus_report(corpus: &str, caps: &[usize]) {
     use std::time::Instant;
 
-    let patterns = super::compiled_control_tests::crs_patterns();
-    println!("{} unique patterns", patterns.len());
+    let patterns = super::compiled_control_tests::corpus_patterns(corpus);
+    println!("{corpus}: {} unique patterns", patterns.len());
     for (name, unroll) in [
         ("default", crate::DEFAULT_MAX_UNROLL_STATES),
         ("counters", 0),
@@ -1814,8 +1836,9 @@ fn crs_report() {
             .collect();
         let failed = regexes.iter().filter(|r| r.is_none()).count();
         println!("\n== {name} compilation ({failed} do not compile) ==");
-        for (cap, sim) in [1024usize, 4096, 16_384, 65_536]
-            .into_iter()
+        for (cap, sim) in caps
+            .iter()
+            .copied()
             .flat_map(|cap| [(cap, CompiledLimits::DEFAULT.max_sim_work), (cap, 0)])
         {
             let limits = CompiledLimits {
