@@ -641,17 +641,27 @@ fn subsumption_keeps_the_minimal_automaton() {
 
 /// The unique patterns of the CRS corpus (`corpus/owasp-crs`).
 pub(super) fn crs_patterns() -> Vec<String> {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../corpus/owasp-crs/patterns.jsonl"
+    corpus_patterns("owasp-crs")
+}
+
+/// The unique patterns of the corpus in `corpus/<name>`: those that have
+/// an equivalent in the dialect (the others have no `pattern`).
+pub(super) fn corpus_patterns(name: &str) -> Vec<String> {
+    let path = format!(
+        "{}/../corpus/{name}/patterns.jsonl",
+        env!("CARGO_MANIFEST_DIR")
     );
-    let text = std::fs::read_to_string(path).expect("the CRS corpus");
+    let text = std::fs::read_to_string(path).expect("the corpus");
+    let mut seen = std::collections::HashSet::new();
     let mut patterns: Vec<String> = Vec::new();
     for line in text.lines() {
         let key = "\"pattern\": \"";
-        let start = line.find(key).expect("a pattern field") + key.len();
-        let pattern = json_string(&line[start..]);
-        if !patterns.contains(&pattern) {
+        let Some(start) = line.find(key) else {
+            assert!(line.contains("\"pattern\": null"), "a pattern field");
+            continue;
+        };
+        let pattern = json_string(&line[start + key.len()..]);
+        if seen.insert(pattern.clone()) {
             patterns.push(pattern);
         }
     }
