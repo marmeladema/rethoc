@@ -1,28 +1,35 @@
 //! SIMD-accelerated byte-class membership search.
 //!
 //! `memclass(table, haystack)` finds the index of the first byte in
-//! `haystack` that belongs to a precomputed set of up to 8 bytes.
-//! `memclass_inv` finds the first byte that does NOT belong to the set:
-//! the same kernel with the match mask inverted.
+//! `haystack` that belongs to a precomputed byte set.  `memclass_inv`
+//! finds the first byte that does NOT belong to the set: the same kernel
+//! with the match mask inverted.
 //!
 //! **Core technique**: split each byte into two 4-bit nibbles, use
 //! SIMD shuffle (`vtbl`/`vpshufb`) to look up each nibble in a
 //! precomputed 16-entry table, AND the results.  A byte matches iff
 //! both its low and high nibble lookups share a common bit.
 //!
+//! Each of the 8 bits stands for a rectangle of the 16×16 nibble grid
+//! (a set of high nibbles times a set of low nibbles), so a table holds
+//! any set that is a union of at most 8 such rectangles: any 8 bytes,
+//! but also `[0-9]` in one bit, `[0-9A-Fa-f]` in two, and an ASCII
+//! letter together with its other case in one, since the two differ
+//! only in the high nibble.
+//!
 //! The lookup tables are built once at regex compile time and stored
 //! on the [`MemclassTable`] struct.  The per-vector cost is constant
 //! (2 shuffles + 1 AND + mask extraction) regardless of how many
-//! bytes are in the class (up to 8).
+//! bytes are in the class.
 //!
 //! Provides SSE2/AVX2 paths on x86_64, NEON on aarch64, and a scalar
 //! fallback for other targets or short haystacks.
 
 /// Precomputed lookup tables for SIMD byte-class membership testing.
 ///
-/// Each target byte is assigned a unique bit position (0–7).  The
-/// low-nibble table maps `byte & 0xF` to the OR of bit positions of
-/// all target bytes with that low nibble.  The high-nibble table does
+/// Each of the 8 bit positions stands for a set of high nibbles times a
+/// set of low nibbles.  The low-nibble table maps `byte & 0xF` to the
+/// bits whose low-nibble set contains it, and the high-nibble table does
 /// the same for `byte >> 4`.  A byte is a member iff
 /// `lo_table[b & 0xF] & hi_table[b >> 4] != 0`.
 #[derive(Clone, Copy, Debug)]
@@ -36,23 +43,45 @@ pub struct MemclassTable {
 impl MemclassTable {
     /// Build lookup tables for the given set of target bytes.
     ///
+    /// Any 8 distinct bytes fit, and many larger sets do; see
+    /// [`MemclassTable::from_set`].
+    ///
     /// # Panics
     ///
-    /// Panics if `bytes` is empty or contains more than 8 distinct values.
+    /// Panics if `bytes` is empty or its set does not fit in a table.
     pub fn new(bytes: &[u8]) -> Self {
         assert!(!bytes.is_empty(), "memclass: need at least 1 byte");
-        assert!(bytes.len() <= 8, "memclass: at most 8 bytes supported");
-
-        let mut lo = [0u8; 16];
-        let mut hi = [0u8; 16];
-
-        for (i, &b) in bytes.iter().enumerate() {
-            let bit = 1u8 << i;
-            lo[(b & 0x0F) as usize] |= bit;
-            hi[(b >> 4) as usize] |= bit;
+        let mut set = [false; 256];
+        for &b in bytes {
+            set[b as usize] = true;
         }
+        Self::from_set(&set).expect("memclass: the set does not fit in a table")
+    }
 
-        Self { lo, hi }
+    /// Build lookup tables that accept exactly the bytes `b` with
+    /// `set[b]`, or `None` if the set does not fit in a table.
+    ///
+    /// View the set as a 16×16 grid, one row per high nibble and one
+    /// column per low nibble.  Rows with the same columns share a bit,
+    /// and so do columns with the same rows; whichever grouping needs
+    /// fewer bits is used.  The set fits when that is at most 8: always
+    /// for 8 bytes or fewer, and for many larger sets, such as letters
+    /// in both cases or `[0-9A-Fa-f]`.  An empty set gives a table that
+    /// accepts nothing.
+    pub fn from_set(set: &[bool; 256]) -> Option<Self> {
+        let mut rows = [0u16; 16];
+        let mut cols = [0u16; 16];
+        for (b, _) in set.iter().enumerate().filter(|&(_, &member)| member) {
+            rows[b >> 4] |= 1 << (b & 0x0F);
+            cols[b & 0x0F] |= 1 << (b >> 4);
+        }
+        let by_rows = group_lines(&rows).map(|(bits, hi, lo)| (bits, Self { lo, hi }));
+        let by_cols = group_lines(&cols).map(|(bits, lo, hi)| (bits, Self { lo, hi }));
+        [by_rows, by_cols]
+            .into_iter()
+            .flatten()
+            .min_by_key(|&(bits, _)| bits)
+            .map(|(_, table)| table)
     }
 
     /// Scalar membership test for a single byte.
@@ -60,6 +89,41 @@ impl MemclassTable {
     pub fn contains(&self, b: u8) -> bool {
         self.lo[(b & 0x0F) as usize] & self.hi[(b >> 4) as usize] != 0
     }
+}
+
+/// Give one bit to each distinct non-empty line of a 16×16 grid, `lines`
+/// being the rows or the columns as masks of the crossing lines.
+///
+/// Returns the number of bits used, the table indexed by line (the bit of
+/// its group) and the table indexed by crossing line (the bits of the
+/// groups that contain it), or `None` if more than 8 bits are needed.
+/// A position is in the grid iff the two tables share a bit for it: each
+/// line has one bit, and that bit's crossing lines are exactly the line's.
+fn group_lines(lines: &[u16; 16]) -> Option<(u32, [u8; 16], [u8; 16])> {
+    let mut masks = [0u16; 8];
+    let mut used = 0;
+    let mut by_line = [0u8; 16];
+    for (line, &mask) in lines.iter().enumerate().filter(|&(_, &mask)| mask != 0) {
+        let bit = match masks[..used].iter().position(|&m| m == mask) {
+            Some(bit) => bit,
+            None if used == masks.len() => return None,
+            None => {
+                masks[used] = mask;
+                used += 1;
+                used - 1
+            }
+        };
+        by_line[line] = 1 << bit;
+    }
+    let mut by_cross = [0u8; 16];
+    for (bit, &mask) in masks[..used].iter().enumerate() {
+        for (cross, slot) in by_cross.iter_mut().enumerate() {
+            if mask & (1 << cross) != 0 {
+                *slot |= 1 << bit;
+            }
+        }
+    }
+    Some((used as u32, by_line, by_cross))
 }
 
 /// Find the first byte in `haystack` that belongs to the class defined
@@ -511,7 +575,105 @@ mod tests {
     #[test]
     #[should_panic]
     fn test_table_too_many_panics() {
-        MemclassTable::new(&[1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        // A diagonal of nine bytes: nine distinct rows and nine distinct
+        // columns, so neither grouping fits in eight bits.
+        MemclassTable::new(&[0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
+    }
+
+    // ── MemclassTable::from_set ──
+
+    fn set_of(bytes: impl IntoIterator<Item = u8>) -> [bool; 256] {
+        let mut set = [false; 256];
+        for b in bytes {
+            set[b as usize] = true;
+        }
+        set
+    }
+
+    /// The table accepts exactly the set, and returns the bits it uses.
+    fn exact_bits(set: &[bool; 256]) -> u32 {
+        let t = MemclassTable::from_set(set).expect("the set fits");
+        for b in 0..=255u8 {
+            assert_eq!(t.contains(b), set[b as usize], "byte 0x{b:02X}");
+        }
+        t.lo.iter().fold(0, |bits, &x| bits | x).count_ones()
+    }
+
+    #[test]
+    fn test_from_set_named_classes() {
+        let digits = set_of(b'0'..=b'9');
+        let hex = set_of((b'0'..=b'9').chain(b'a'..=b'f').chain(b'A'..=b'F'));
+        let letters = set_of((b'a'..=b'z').chain(b'A'..=b'Z'));
+        let word = set_of(
+            (b'0'..=b'9')
+                .chain(b'a'..=b'z')
+                .chain(b'A'..=b'Z')
+                .chain(*b"_"),
+        );
+        let space = set_of([b'\t', b'\n', 0x0B, 0x0C, b'\r', b' ']);
+        let methods = set_of(b"gGpPdDhHoO".iter().copied());
+        assert_eq!(exact_bits(&digits), 1);
+        assert_eq!(exact_bits(&hex), 2);
+        assert_eq!(exact_bits(&letters), 2);
+        assert_eq!(exact_bits(&word), 4);
+        assert_eq!(exact_bits(&space), 2);
+        assert_eq!(exact_bits(&methods), 2);
+    }
+
+    #[test]
+    fn test_from_set_case_pair_is_one_bit() {
+        for lower in b'a'..=b'z' {
+            assert_eq!(exact_bits(&set_of([lower, lower ^ 0x20])), 1);
+        }
+    }
+
+    #[test]
+    fn test_from_set_groups_columns_when_rows_do_not_fit() {
+        // Four low nibbles, and every high nibble 1..=15 holding the low
+        // nibbles of its own bits: fifteen distinct rows, four columns.
+        let set = set_of((1..16u8).flat_map(|h| {
+            (0..4u8)
+                .filter(move |&l| h & (1 << l) != 0)
+                .map(move |l| h << 4 | l)
+        }));
+        assert_eq!(exact_bits(&set), 4);
+    }
+
+    #[test]
+    fn test_from_set_empty_and_full() {
+        let empty = [false; 256];
+        let t = MemclassTable::from_set(&empty).expect("the empty set fits");
+        assert!((0..=255u8).all(|b| !t.contains(b)));
+        assert_eq!(exact_bits(&[true; 256]), 1);
+    }
+
+    #[test]
+    fn test_from_set_random_sets() {
+        // Every set of at most 8 bytes fits; any set that fits is exact.
+        let mut state: u32 = 0x1234_5678;
+        let mut next = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 16) as u8
+        };
+        let mut fitted_large = 0;
+        for round in 0..20_000 {
+            let len = 1 + round % 40;
+            let set = set_of((0..len).map(|_| next()));
+            let size = set.iter().filter(|&&m| m).count();
+            match MemclassTable::from_set(&set) {
+                Some(t) => {
+                    for b in 0..=255u8 {
+                        assert_eq!(t.contains(b), set[b as usize], "round {round}");
+                    }
+                    fitted_large += usize::from(size > 8);
+                }
+                None => assert!(size > 8, "round {round}: {size} bytes must fit"),
+            }
+        }
+        assert!(
+            fitted_large > 0,
+            "some random set of more than 8 bytes fits"
+        );
     }
 
     // ── memclass search ──
