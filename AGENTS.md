@@ -401,6 +401,12 @@ instruction count can be several per cent slower on the clock.
 `docs/hot-loop-kernels.md` is the recipe for giving a hot loop a
 specialised kernel, with the Tier 2 live run as the worked example.
 
+`.cargo/config.toml` pins code alignment (functions to the cache line,
+jump targets to the front-end window) for `x86_64-unknown-linux-gnu` and
+`aarch64-apple-darwin`, so A/B timings do not move with unrelated layout
+shifts. Compare only builds that both have it; a `RUSTFLAGS` environment
+variable replaces it.
+
 The Criterion cases used for Tier 2 wall-clock comparisons (the bytewise
 ones are cross-tier controls in the assertion suite):
 
