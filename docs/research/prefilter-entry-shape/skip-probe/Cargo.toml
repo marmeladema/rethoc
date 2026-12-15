@@ -1,0 +1,15 @@
+[package]
+name = "skip-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+rethoc-engine = { path = "../../../../rethoc-engine" }
+
+[profile.release]
+debug = true
+codegen-units = 1
+lto = "fat"

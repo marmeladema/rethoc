@@ -54,6 +54,10 @@ name = "memclass"
 harness = false
 
 [[bench]]
+name = "prefilter_skip"
+harness = false
+
+[[bench]]
 name = "tier1_assertions"
 harness = false
 

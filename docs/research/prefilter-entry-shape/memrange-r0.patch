@@ -1,0 +1,37 @@
+--- a/rethoc-engine/src/memrange.rs
++++ b/rethoc-engine/src/memrange.rs
+@@ -95,30 +95,13 @@
+     // does leave it out of line under a plain `#[inline]`.
+     #[inline(always)]
+     pub(super) fn memrange<const INVERT: bool>(lo: u8, hi: u8, haystack: &[u8]) -> Option<usize> {
+-        // Short skips are common when a range is used as a start prefilter.
+-        // Check the first vector before dispatching to the long scan.
+-        let Some((first, rest)) = haystack.split_first_chunk::<SSE2_WIDTH>() else {
+-            return memrange_fallback::<INVERT>(lo, hi, haystack);
+-        };
+-        let no_hit = no_hit_sse2::<INVERT>();
+-        // SAFETY: SSE2 is baseline on x86_64. The array holds a full vector
+-        // and loadu does not require it to be aligned.
+-        let bits = unsafe {
+-            let chunk = _mm_loadu_si128(first.as_ptr().cast());
+-            test_sse2(chunk, _mm_set1_epi8(lo as i8), _mm_set1_epi8(hi as i8))
+-        };
+-        if bits != no_hit {
+-            return Some((bits ^ no_hit).trailing_zeros() as usize);
+-        }
+-
+-        let offset = if rest.len() >= AVX2_WIDTH && is_x86_feature_detected!("avx2") {
++        if haystack.len() >= AVX2_WIDTH && is_x86_feature_detected!("avx2") {
+             // SAFETY: AVX2 detected at runtime.
+-            unsafe { memrange_avx2::<INVERT>(lo, hi, rest) }
++            unsafe { memrange_avx2::<INVERT>(lo, hi, haystack) }
+         } else {
+             // SAFETY: SSE2 is baseline on x86_64.
+-            unsafe { memrange_sse2::<INVERT>(lo, hi, rest) }
+-        };
+-        offset.map(|i| SSE2_WIDTH + i)
++            unsafe { memrange_sse2::<INVERT>(lo, hi, haystack) }
++        }
+     }
+ 
+     // -- SSE2 (16 bytes per iteration) --
