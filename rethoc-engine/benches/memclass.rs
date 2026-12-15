@@ -212,12 +212,35 @@ fn bench_inv_match_at_end(c: &mut Criterion) {
     group.finish();
 }
 
+// ---------------------------------------------------------------------------
+// One call on an input shorter than a few vectors, no match: the cost per
+// call on line-sized input (under 16 bytes, one assembled vector).
+// ---------------------------------------------------------------------------
+
+fn bench_short(c: &mut Criterion) {
+    let table = MemclassTable::new(b"aAbB");
+    let hay = make_haystack(64);
+    let inv = make_haystack_inv(64);
+    let mut group = c.benchmark_group("memclass/short");
+    for len in [1, 4, 8, 12, 15, 16, 17, 24, 31, 32, 48, 64] {
+        group.throughput(Throughput::Bytes(len as u64));
+        group.bench_with_input(BenchmarkId::new("simd", len), &hay[..len], |b, hay| {
+            b.iter(|| assert_eq!(memclass(&table, hay), None))
+        });
+        group.bench_with_input(BenchmarkId::new("inv_simd", len), &inv[..len], |b, hay| {
+            b.iter(|| assert_eq!(memclass_inv(&table, hay), None))
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_no_match,
     bench_match_at_end,
     bench_vs_memchr3,
     bench_inv_no_match,
-    bench_inv_match_at_end
+    bench_inv_match_at_end,
+    bench_short
 );
 criterion_main!(benches);

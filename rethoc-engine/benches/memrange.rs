@@ -185,6 +185,29 @@ fn bench_inv_sizes(c: &mut Criterion) {
     group.finish();
 }
 
+// ---------------------------------------------------------------------------
+// Benchmark: one call on an input shorter than a few vectors, no match: the
+// cost per call on line-sized input (under 16 bytes, one assembled vector).
+// ---------------------------------------------------------------------------
+
+const SHORT_LENGTHS: [usize; 12] = [1, 4, 8, 12, 15, 16, 17, 24, 31, 32, 48, 64];
+
+fn bench_short(c: &mut Criterion) {
+    let hay = make_haystack(64, b'A', None);
+    let inv = make_haystack_inv(64, None);
+    let mut group = c.benchmark_group("memrange/short");
+    for len in SHORT_LENGTHS {
+        group.throughput(Throughput::Bytes(len as u64));
+        group.bench_with_input(BenchmarkId::new("simd", len), &hay[..len], |b, hay| {
+            b.iter(|| memrange_simd(black_box(b'0'), black_box(b'9'), black_box(hay)))
+        });
+        group.bench_with_input(BenchmarkId::new("inv_simd", len), &inv[..len], |b, hay| {
+            b.iter(|| memrange_inv_simd(black_box(b'0'), black_box(b'9'), black_box(hay)))
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_no_match,
@@ -194,6 +217,7 @@ criterion_group!(
     bench_inv_no_match,
     bench_inv_match_at_end,
     bench_inv_match_early,
-    bench_inv_sizes
+    bench_inv_sizes,
+    bench_short
 );
 criterion_main!(benches);
