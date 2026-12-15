@@ -190,6 +190,7 @@ fn memclass_fallback<const INVERT: bool>(table: &MemclassTable, haystack: &[u8])
 #[cfg(target_arch = "x86_64")]
 mod imp {
     use super::{MemclassTable, memclass_fallback};
+    use crate::simd_load::{PARTIAL_MIN, load_partial};
     use core::arch::x86_64::*;
 
     #[inline]
@@ -197,6 +198,11 @@ mod imp {
         table: &MemclassTable,
         haystack: &[u8],
     ) -> Option<usize> {
+        if haystack.len() < SSE2_WIDTH {
+            // SAFETY: SSE2 is baseline on x86_64; SSSE3 is assumed as for
+            // `memclass_sse2` below.
+            return unsafe { memclass_short::<INVERT>(table, haystack) };
+        }
         if is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 detected at runtime.
             unsafe { memclass_avx2::<INVERT>(table, haystack) }
@@ -217,7 +223,8 @@ mod imp {
     ) -> Option<usize> {
         let len = haystack.len();
         if len < SSE2_WIDTH {
-            return memclass_fallback::<INVERT>(table, haystack);
+            // SAFETY: SSE2/SSSE3 are enabled on this function.
+            return unsafe { memclass_short::<INVERT>(table, haystack) };
         }
 
         // SAFETY: SSE2/SSSE3 are enabled on this function; the tables are 16 bytes and every haystack load stays within `haystack` (len >= 16).
@@ -259,6 +266,41 @@ mod imp {
             }
 
             None
+        }
+    }
+
+    /// A haystack shorter than a vector: a byte loop below
+    /// [`PARTIAL_MIN`], otherwise one vector whose lanes past the end are
+    /// zero.  Those lanes could be members (or, inverted, not), so only the
+    /// haystack's lanes count.
+    ///
+    /// Out of line: inlined, it grows `memclass_sse2` past the size at
+    /// which LLVM stops inlining that into `memclass_avx2`, and every
+    /// 16 to 31 byte search then pays a call.  The dispatcher reaches it
+    /// directly, so a short search still makes a single call.
+    #[target_feature(enable = "sse2", enable = "ssse3")]
+    #[inline(never)]
+    unsafe fn memclass_short<const INVERT: bool>(
+        table: &MemclassTable,
+        haystack: &[u8],
+    ) -> Option<usize> {
+        let len = haystack.len();
+        debug_assert!(len < SSE2_WIDTH);
+        if len < PARTIAL_MIN {
+            return memclass_fallback::<INVERT>(table, haystack);
+        }
+        // SAFETY: SSE2/SSSE3 are enabled on this function; the tables are 16 bytes and load_partial reads only within `haystack`.
+        unsafe {
+            let v_lo_table = _mm_loadu_si128(table.lo.as_ptr() as *const __m128i);
+            let v_hi_table = _mm_loadu_si128(table.hi.as_ptr() as *const __m128i);
+            let bits = test_sse2(
+                load_partial(haystack),
+                v_lo_table,
+                v_hi_table,
+                _mm_set1_epi8(0x0F),
+            );
+            let hits = (bits ^ no_hit_sse2::<INVERT>()) & ((1 << len) - 1);
+            (hits != 0).then(|| hits.trailing_zeros() as usize)
         }
     }
 
@@ -525,6 +567,51 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Inputs shorter than a vector are searched in one vector whose lanes
+    /// past the end are zero: those lanes must never be reported, though
+    /// 0x00 may be a member, and is not one for an inverted search.
+    #[test]
+    fn test_short_inputs_every_length_and_offset() {
+        let buf: Vec<u8> = (0..64u32).map(|i| (i * 37 + 11) as u8).collect();
+        let tables = [
+            MemclassTable::new(&[0x00]),
+            MemclassTable::new(&[0x00, 0x30, 0x7F, 0xFF]),
+            MemclassTable::new(b"0123456789"),
+            MemclassTable::new(&[0x41]),
+        ];
+        for table in &tables {
+            for start in 0..16 {
+                for len in 0..=48 {
+                    let hay = &buf[start..start + len];
+                    assert_eq!(memclass(table, hay), memclass_scalar(table, hay), "{hay:?}");
+                    assert_eq!(
+                        memclass_inv(table, hay),
+                        memclass_inv_scalar(table, hay),
+                        "inv {hay:?}"
+                    );
+                }
+            }
+        }
+        let zero = MemclassTable::new(&[0x00]);
+        let x = MemclassTable::new(b"x");
+        let digits = MemclassTable::new(b"0123456789");
+        for len in 0..=48 {
+            let quiet = vec![b'x'; len];
+            assert_eq!(memclass(&zero, &quiet), None, "zero lanes, len {len}");
+            assert_eq!(
+                memclass_inv(&x, &quiet),
+                None,
+                "inverted zero lanes, len {len}"
+            );
+            for at in 0..len {
+                let mut hay = quiet.clone();
+                hay[at] = b'5';
+                assert_eq!(memclass(&digits, &hay), Some(at), "len {len} at {at}");
+                assert_eq!(memclass_inv(&x, &hay), Some(at), "inv len {len} at {at}");
+            }
+        }
+    }
 
     // ── MemclassTable construction ──
 

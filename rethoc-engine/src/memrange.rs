@@ -86,6 +86,7 @@ pub fn memrange_inv_scalar(lo: u8, hi: u8, haystack: &[u8]) -> Option<usize> {
 #[cfg(target_arch = "x86_64")]
 mod imp {
     use super::memrange_fallback;
+    use crate::simd_load::{PARTIAL_MIN, load_partial};
     use core::arch::x86_64::*;
 
     // Always inlined: the first-vector check then sits in the caller's
@@ -98,7 +99,8 @@ mod imp {
         // Short skips are common when a range is used as a start prefilter.
         // Check the first vector before dispatching to the long scan.
         let Some((first, rest)) = haystack.split_first_chunk::<SSE2_WIDTH>() else {
-            return memrange_fallback::<INVERT>(lo, hi, haystack);
+            // SAFETY: SSE2 is baseline on x86_64.
+            return unsafe { memrange_sse2::<INVERT>(lo, hi, haystack) };
         };
         let no_hit = no_hit_sse2::<INVERT>();
         // SAFETY: SSE2 is baseline on x86_64. The array holds a full vector
@@ -128,8 +130,23 @@ mod imp {
     #[target_feature(enable = "sse2")]
     unsafe fn memrange_sse2<const INVERT: bool>(lo: u8, hi: u8, haystack: &[u8]) -> Option<usize> {
         let len = haystack.len();
-        if len < SSE2_WIDTH {
+        if len < PARTIAL_MIN {
             return memrange_fallback::<INVERT>(lo, hi, haystack);
+        }
+        if len < SSE2_WIDTH {
+            // One vector holds the whole haystack, the lanes past its end
+            // zero: they could be in range (or, inverted, out of it), so
+            // only the haystack's lanes count.
+            // SAFETY: SSE2 is enabled on this function; register-only.
+            let bits = unsafe {
+                test_sse2(
+                    load_partial(haystack),
+                    _mm_set1_epi8(lo as i8),
+                    _mm_set1_epi8(hi as i8),
+                )
+            };
+            let hits = (bits ^ no_hit_sse2::<INVERT>()) & ((1 << len) - 1);
+            return (hits != 0).then(|| hits.trailing_zeros() as usize);
         }
 
         // SAFETY: SSE2 is enabled on this function; every load stays within `haystack` (len >= 16): the first and last loads cover [0, 16) and [len-16, len), aligned loads stay below `aligned_end`.
@@ -392,7 +409,58 @@ mod imp {
 // ---------------------------------------------------------------------------
 #[cfg(test)]
 mod tests {
-    use super::{memrange, memrange_inv};
+    use super::{memrange, memrange_inv, memrange_inv_scalar, memrange_scalar};
+
+    /// Inputs shorter than a vector are searched in one vector whose lanes
+    /// past the end are zero: those lanes must never be reported, though
+    /// zero is in range for `lo == 0` and out of it for an inverted search.
+    #[test]
+    fn short_inputs_every_length_and_offset() {
+        let buf: Vec<u8> = (0..64u32).map(|i| (i * 37 + 11) as u8).collect();
+        for (lo, hi) in [
+            (0, 0),
+            (0, 10),
+            (200, 255),
+            (b'0', b'9'),
+            (0, 255),
+            (1, 255),
+        ] {
+            for start in 0..16 {
+                for len in 0..=48 {
+                    let hay = &buf[start..start + len];
+                    assert_eq!(
+                        memrange(lo, hi, hay),
+                        memrange_scalar(lo, hi, hay),
+                        "{lo}..={hi} {hay:?}"
+                    );
+                    assert_eq!(
+                        memrange_inv(lo, hi, hay),
+                        memrange_inv_scalar(lo, hi, hay),
+                        "inv {lo}..={hi} {hay:?}"
+                    );
+                }
+            }
+        }
+        for len in 0..=48 {
+            let quiet = vec![b'x'; len];
+            assert_eq!(memrange(0, 0, &quiet), None, "zero lanes, len {len}");
+            assert_eq!(
+                memrange_inv(b'x', b'x', &quiet),
+                None,
+                "inverted zero lanes, len {len}"
+            );
+            for at in 0..len {
+                let mut hay = quiet.clone();
+                hay[at] = b'5';
+                assert_eq!(memrange(b'0', b'9', &hay), Some(at), "len {len} at {at}");
+                assert_eq!(
+                    memrange_inv(b'x', b'x', &hay),
+                    Some(at),
+                    "inv len {len} at {at}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn empty_haystack() {
