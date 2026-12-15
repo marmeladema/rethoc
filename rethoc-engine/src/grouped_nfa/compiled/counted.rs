@@ -59,7 +59,7 @@ use super::super::{Increment, Op, Row, Scope, Succ};
 use super::has;
 use super::{
     CompiledLimits, CompiledPlan, CompiledRejection, DEAD, Explorer, Interner, MATCH, Needles, Sim,
-    minimise_from, ones, scans_of, set,
+    minimise_from, ones, scan_arrays, scans_of, set,
 };
 use crate::StateIdx;
 
@@ -1774,9 +1774,9 @@ fn table(
         state >= 2 && !is_reg[state]
     });
     let mut order: Vec<usize> = vec![MATCH as usize, DEAD as usize];
-    order.extend((2..states).filter(|&s| matches!(needles_of[s], Some((_, false)))));
+    order.extend((2..states).filter(|&s| matches!(needles_of[s], Some((_, None)))));
     let lone_end = order.len();
-    order.extend((2..states).filter(|&s| matches!(needles_of[s], Some((_, true)))));
+    order.extend((2..states).filter(|&s| matches!(needles_of[s], Some((_, Some(_))))));
     let scan_end = order.len();
     order.extend((2..states).filter(|&s| is_reg[s]));
     let reg_end = order.len();
@@ -1993,10 +1993,7 @@ fn table(
             runs.push(run);
         }
     }
-    let needles: Vec<Needles> = order[2..scan_end]
-        .iter()
-        .map(|&s| needles_of[s].expect("a scan state").0)
-        .collect();
+    let (needles, pairs) = scan_arrays(&order[2..scan_end], &needles_of);
     #[cfg(test)]
     let layout = (!limits.merge).then(|| {
         let a = raw.sets.key - 1;
@@ -2052,7 +2049,8 @@ fn table(
         scan_end: scan_end as u16,
         lone_end: lone_end as u16,
         reg_end: reg_end as u16,
-        needles: needles.into_boxed_slice(),
+        needles,
+        pairs,
         start: (target(raw.start) >> shift) as u16,
         raw_states: raw.explored,
         work: raw.work,

@@ -49,7 +49,9 @@
 //! eight), it looks for these bytes instead of stepping: the idle stretches of a pattern
 //! that starts with a literal cost what a prefilter does.  A scan may be
 //! shared by a few states that every byte but a few keeps the stream
-//! among ([`scans_of`]): the start states of `\bfoo`.
+//! among ([`scans_of`]): the start states of `\bfoo`.  Where such a byte
+//! turns out not to leave them (an `f` after a word byte), the scan goes
+//! on for the pairs of bytes that do ([`Pairs`]).
 //!
 //! With counted scopes the states are the sets of active raw rows all the
 //! same, but the rows of the nodes inside a scope are not part of the
@@ -66,7 +68,8 @@ use super::analysis::Rejection;
 use super::exact::accepts;
 use super::{GroupedNfaPlan, Op, Scope, Succ};
 use crate::memclass::{MemclassTable, memclass, memclass_inv};
-use crate::memrange::{memrange, memrange_inv};
+use crate::memclass_pair::{MemclassPairTable, memclass_pair};
+use crate::memrange::{memrange, memrange_inv, memrange_pair};
 use crate::{AssertEval, AssertKind, ByteClassBits, ByteMap, Regex, State, StateIdx};
 
 /// A scan needs at least this many bytes ahead.
@@ -96,6 +99,17 @@ const SCAN_PAUSE: usize = 128;
 const SCAN_PAUSE_MOST: usize = 4096;
 /// The most states that share one scan ([`scans_of`]).
 const SCAN_GROUP: usize = 4;
+#[cfg(test)]
+thread_local! {
+    /// Pair scans run on this thread ([`CompiledPlan::pair_scan`]).  Tests
+    /// tell that a run made some by the difference across it: other tests
+    /// run on other threads, and a test may run several streams.
+    pub(crate) static PAIR_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+/// Bytes a set of a pair scan may gain when it is searched for as the
+/// range around it ([`PairSearch::Ranges`]): the extra pairs only stop the
+/// search more often.
+const PAIR_RANGE_SLACK: usize = 2;
 
 /// The state of a stream that has matched: every byte keeps it.
 const MATCH: u16 = 0;
@@ -279,6 +293,9 @@ pub(crate) struct CompiledPlan {
     /// For each scan state, the bytes it looks for: all those that leave
     /// it, or that leave the states it shares its scan with.
     needles: Box<[Needles]>,
+    /// For each scan state from `lone_end` on, the pairs of bytes on
+    /// which the stream may leave the states that share the scan.
+    pairs: Box<[Pairs]>,
     /// State of a fresh stream.
     start: u16,
     /// Raw states explored (a statistic of the construction).
@@ -304,6 +321,17 @@ impl CompiledPlan {
     /// Of the scan states, those that share their scan with other states.
     pub(crate) fn shared_scan_states(&self) -> usize {
         usize::from(self.scan_end - self.lone_end)
+    }
+
+    /// Of the shared scans, those whose pairs are looked for as two
+    /// ranges, and those looked for with a class table ([`PairSearch`]).
+    pub(crate) fn pair_searches(&self) -> (usize, usize) {
+        let ranges = self
+            .pairs
+            .iter()
+            .filter(|p| matches!(p.search, PairSearch::Ranges(..)))
+            .count();
+        (ranges, self.pairs.len() - ranges)
     }
 
     /// Byte classes.
@@ -364,6 +392,7 @@ impl CompiledPlan {
             + self.table_bytes()
             + self.finals.len() * size_of::<u64>()
             + self.needles.len() * size_of::<Needles>()
+            + self.pairs.len() * size_of::<Pairs>()
     }
 
     /// Bytes of one stream: the struct and its registers.
@@ -374,11 +403,13 @@ impl CompiledPlan {
     /// Panics unless every scan is what the stream takes it for: from a
     /// scan state, every byte that is not looked for leads to the same
     /// state from every state reached without one (that state itself,
-    /// for a scan that is not shared).
+    /// for a scan that is not shared); and a shared scan's pairs have
+    /// every pair on which the stream may leave those states.
     #[cfg(test)]
     pub(crate) fn check_scans(&self) {
         assert!(2 <= self.lone_end && self.lone_end <= self.scan_end);
         assert!(self.scan_end <= self.reg_end);
+        assert_eq!(self.pairs.len(), usize::from(self.scan_end - self.lone_end));
         let to = |state: usize, b: u8| {
             (self.next[(state << self.shift) + self.classes[b as usize] as usize] >> self.shift)
                 as usize
@@ -412,6 +443,74 @@ impl CompiledPlan {
             }
             assert_eq!(shared, reached.len() > 1, "state {state}: {reached:?}");
             assert!(reached.len() <= SCAN_GROUP, "state {state}: {reached:?}");
+            let Some(pairs) = state
+                .checked_sub(usize::from(self.lone_end))
+                .map(|i| &self.pairs[i])
+            else {
+                continue;
+            };
+            for b in 0..=255u8 {
+                assert_eq!(pairs.has(b), needles.has(b), "state {state}: {b:#04x}");
+                if !needles.has(b) {
+                    continue;
+                }
+                for a in 0..=255u8 {
+                    // After a byte looked for, the state is not known:
+                    // the pair must be found.  After another, the state
+                    // is the one that byte leads to from any of them.
+                    let kept = !needles.has(a) && reached.contains(&to(to(state, a), b));
+                    assert!(
+                        kept || pairs.search.contains(a, b),
+                        "state {state}: pair {a:#04x} {b:#04x} not looked for"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Whether the stream, in one of the states that share the scan of
+    /// `at` (shifted), may leave them on `b` after `before`: whether the
+    /// scan's pairs ([`Pairs`]) have the pair.
+    #[inline(always)]
+    fn pair_leaves(&self, at: u32, before: u8, b: u8) -> bool {
+        self.pairs[(at >> self.shift) as usize - usize::from(self.lone_end)]
+            .search
+            .contains(before, b)
+    }
+
+    /// The rest of the shared scan of `at` (shifted), whose search
+    /// stopped at `rest[found]`, a byte that does not leave the states
+    /// after `rest[found - 1]`: the pairs that may are looked for from
+    /// that byte on ([`Pairs`]).  The state and the offset the stream
+    /// goes on from.  Out of line: it runs only after a stop that did not
+    /// pay, and the loop does not carry it.
+    #[inline(never)]
+    fn pair_scan(&self, at: u32, rest: &[u8], found: usize) -> (u32, usize) {
+        #[cfg(test)]
+        PAIR_SCANS.with(|n| n.set(n.get() + 1));
+        let pairs = &self.pairs[(at >> self.shift) as usize - usize::from(self.lone_end)];
+        // From any of the states, a byte not looked for leads where it
+        // leads from `at`.
+        let step = |b: u8| self.next[at as usize + self.classes[b as usize] as usize];
+        // `rest[found - 1]` is not looked for, and the pair it begins is
+        // not one of them: the search finds a later one.
+        let from = found - 1;
+        match pairs.search.find(&rest[from..]) {
+            // The last byte is not looked for, or it would begin a pair.
+            None => (step(rest[rest.len() - 1]), rest.len()),
+            Some(k) => {
+                let k = from + k;
+                if pairs.has(rest[k]) {
+                    // A byte looked for, after one that is not (or the
+                    // pair of the two would have been found first): the
+                    // stream is in the state that one leads to.
+                    (step(rest[k - 1]), k)
+                } else {
+                    // A byte not looked for: the stream goes on from it
+                    // in any of the states.
+                    (at, k)
+                }
+            }
         }
     }
 
@@ -437,6 +536,7 @@ impl CompiledPlan {
                 .iter()
                 .zip(&other.needles)
                 .all(|(a, b)| a.to_string() == b.to_string())
+            && self.pairs == other.pairs
     }
 
     /// Step from the register state `at` (shifted, as the table holds
@@ -501,6 +601,8 @@ impl fmt::Debug for CompiledPlan {
             .field("byte_classes", &self.stride)
             .field("scan_states", &self.scan_states())
             .field("shared_scan_states", &self.shared_scan_states())
+            .field("range_pair_searches", &self.pair_searches().0)
+            .field("class_pair_searches", &self.pair_searches().1)
             .field("register_states", &self.register_states())
             .field("register_words", &self.register_words())
             .field("count_registers", &self.count_registers())
@@ -566,8 +668,11 @@ impl fmt::Display for CompiledPlan {
             }
             if let Some(needles) = s.checked_sub(2).and_then(|i| self.needles.get(i)) {
                 write!(f, " scan for {needles}")?;
-                if s >= usize::from(self.lone_end) {
-                    write!(f, " with other states")?;
+                if let Some(pairs) = s
+                    .checked_sub(usize::from(self.lone_end))
+                    .map(|i| &self.pairs[i])
+                {
+                    write!(f, " with other states, then pairs {}", pairs.search)?;
                 }
             }
             writeln!(f)?;
@@ -699,16 +804,212 @@ impl Needles {
     }
 }
 
+/// What a shared scan looks for once a byte it stopped at has turned
+/// out not to leave the states that share it ([`scans_of`]).
+///
+/// Before a byte that the scan does not look for, the stream is in the
+/// state that byte leads to from any of the states, so whether a byte
+/// looked for leaves them is told by the byte before it, unless that one
+/// is looked for too.  The pairs are those that may leave: a byte looked
+/// for after one that is too, or after one whose state it leads out of
+/// the states.  A superset does as well: a pair too many only stops the
+/// search where it need not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Pairs {
+    search: PairSearch,
+    /// Bit `b`: the scan looks for byte `b` (exactly the bytes of its
+    /// [`Needles`]).
+    needles: [u64; 4],
+}
+
+impl Pairs {
+    /// Whether the scan looks for `b`.
+    #[inline]
+    fn has(&self, b: u8) -> bool {
+        self.needles[usize::from(b >> 6)] >> (b & 63) & 1 != 0
+    }
+}
+
+/// How the pairs of a shared scan are looked for ([`Pairs`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PairSearch {
+    /// A byte of the first range followed by one of the second
+    /// (`memrange_pair`).
+    Ranges(u8, u8, u8, u8),
+    /// Any class of pairs (`memclass_pair`).
+    Class {
+        table: MemclassPairTable,
+        /// Whether the table takes more pairs than those it was built
+        /// for, to fit its buckets.
+        widened: bool,
+    },
+}
+
+impl PairSearch {
+    /// For the pairs of `products`, byte sets each followed by another:
+    /// two ranges when one product covers them and each of its sets is a
+    /// range but for at most [`PAIR_RANGE_SLACK`] bytes, a class table
+    /// otherwise.
+    fn new(products: &[([bool; 256], [bool; 256])]) -> Self {
+        let hull = |set: &[bool; 256]| {
+            let lo = set.iter().position(|&b| b)?;
+            let hi = set.iter().rposition(|&b| b)?;
+            let count = set.iter().filter(|&&b| b).count();
+            (hi - lo + 1 - count <= PAIR_RANGE_SLACK).then_some((lo as u8, hi as u8))
+        };
+        let first = products[0].0;
+        if products.iter().all(|(a, _)| *a == first) {
+            let second = products.iter().fold([false; 256], |acc, (_, b)| {
+                std::array::from_fn(|i| acc[i] | b[i])
+            });
+            if let (Some((lo, hi)), Some((next_lo, next_hi))) = (hull(&first), hull(&second)) {
+                return Self::Ranges(lo, hi, next_lo, next_hi);
+            }
+        }
+        let table = MemclassPairTable::from_products(products);
+        let widened = !table.is_exact(products);
+        Self::Class { table, widened }
+    }
+
+    /// Whether the search stops at the pair `(a, b)`.
+    #[inline]
+    fn contains(&self, a: u8, b: u8) -> bool {
+        match *self {
+            Self::Ranges(lo, hi, next_lo, next_hi) => {
+                (lo..=hi).contains(&a) && (next_lo..=next_hi).contains(&b)
+            }
+            Self::Class { ref table, .. } => table.contains(a, b),
+        }
+    }
+
+    /// The first index of `haystack` that begins a pair, or the last one
+    /// if its byte can begin one.
+    #[inline]
+    fn find(&self, haystack: &[u8]) -> Option<usize> {
+        match *self {
+            Self::Ranges(lo, hi, next_lo, next_hi) => {
+                memrange_pair(lo, hi, next_lo, next_hi, haystack)
+            }
+            Self::Class { ref table, .. } => memclass_pair(table, haystack),
+        }
+    }
+}
+
+impl fmt::Display for PairSearch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ranges(lo, hi, next_lo, next_hi) => {
+                write!(f, "[{lo:02x}-{hi:02x}][{next_lo:02x}-{next_hi:02x}]")
+            }
+            // The pairs the table takes, as the bytes that may come first
+            // before each set of second bytes.
+            Self::Class { table, widened } => {
+                write!(f, "by class table")?;
+                let mut products: Vec<([bool; 256], [bool; 256])> = Vec::new();
+                for b in 0..=255u8 {
+                    let firsts = std::array::from_fn(|a| table.contains(a as u8, b));
+                    if !firsts.contains(&true) {
+                        continue;
+                    }
+                    match products.iter_mut().find(|(first, _)| *first == firsts) {
+                        Some((_, second)) => second[usize::from(b)] = true,
+                        None => {
+                            let mut second = [false; 256];
+                            second[usize::from(b)] = true;
+                            products.push((firsts, second));
+                        }
+                    }
+                }
+                for (first, second) in &products {
+                    write!(f, " [{}][{}]", ByteSet(first), ByteSet(second))?;
+                }
+                if *widened {
+                    write!(f, " (widened)")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// A set of bytes as its ranges, in hex: `30-39 5f`.
+struct ByteSet<'a>(&'a [bool; 256]);
+
+impl fmt::Display for ByteSet<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut b = 0;
+        let mut sep = "";
+        while b < 256 {
+            if !self.0[b] {
+                b += 1;
+                continue;
+            }
+            let lo = b;
+            while b + 1 < 256 && self.0[b + 1] {
+                b += 1;
+            }
+            if lo == b {
+                write!(f, "{sep}{lo:02x}")?;
+            } else {
+                write!(f, "{sep}{lo:02x}-{b:02x}")?;
+            }
+            sep = " ";
+            b += 1;
+        }
+        Ok(())
+    }
+}
+
+/// The pairs of the scan that `state` shares with `others` ([`Pairs`]),
+/// `to` being its successors and `leaving` the classes looked for, as
+/// [`scan_of`] has them.
+fn pairs_of(
+    state: usize,
+    others: &[usize],
+    to: &[usize],
+    leaving: &[bool],
+    classes: &[u8; 256],
+    successor: &dyn Fn(usize, usize) -> usize,
+) -> Pairs {
+    let among = |t: usize| t == state || others.contains(&t);
+    let bytes = |of: &dyn Fn(usize) -> bool| -> [bool; 256] {
+        std::array::from_fn(|b| of(classes[b] as usize))
+    };
+    // For each class looked for, the bytes that it may leave the states
+    // after: those looked for, and those whose state it leads out.
+    let products: Vec<([bool; 256], [bool; 256])> = (0..leaving.len())
+        .filter(|&b| leaving[b])
+        .map(|b| {
+            let first = bytes(&|p| leaving[p] || !among(successor(to[p], b)));
+            (first, bytes(&|c| c == b))
+        })
+        .collect();
+    let mut needles = [0u64; 4];
+    for b in 0..256 {
+        if leaving[classes[b] as usize] {
+            needles[b / 64] |= 1 << (b % 64);
+        }
+    }
+    Pairs {
+        search: PairSearch::new(&products),
+        needles,
+    }
+}
+
 /// A scan as [`scans_of`] finds it: the bytes looked for, and the other
 /// states that share it.
 struct Scan {
     leaves: [bool; 256],
     needles: Needles,
     others: Vec<usize>,
+    /// The successors of the state and the classes looked for, by class:
+    /// what [`pairs_of`] needs, for a shared scan that is kept.
+    to: Vec<usize>,
+    leaving: Vec<bool>,
 }
 
-/// The scan of each state that has one: the bytes to look for, and
-/// whether the scan is shared with other states.
+/// The scan of each state that has one: the bytes to look for, and for
+/// a scan shared with other states, its pairs ([`Pairs`]).
 ///
 /// A state has a scan of its own when every byte but a few that can be
 /// looked for keeps it.  Failing that, it may share one with up to
@@ -737,7 +1038,7 @@ fn scans_of(
     classes: &[u8; 256],
     successor: &dyn Fn(usize, usize) -> usize,
     plain: &dyn Fn(usize) -> bool,
-) -> Vec<Option<(Needles, bool)>> {
+) -> Vec<Option<(Needles, Option<Pairs>)>> {
     // The bytes of each class: the search goes by class.
     let mut sizes = vec![
         0usize;
@@ -762,7 +1063,8 @@ fn scans_of(
         |a: &Scan, b: &Scan| a.leaves != b.leaves && (0..256).all(|i| !a.leaves[i] || b.leaves[i]);
     found
         .iter()
-        .map(|scan| {
+        .enumerate()
+        .map(|(state, scan)| {
             let scan = scan.as_ref()?;
             let passed = scan.others.iter().any(|&other| {
                 found[other].as_ref().is_some_and(|o| {
@@ -773,7 +1075,21 @@ fn scans_of(
                     }
                 })
             });
-            (!passed).then_some((scan.needles, !scan.others.is_empty()))
+            // The pairs only of the shared scans kept: their tables are
+            // most of the work.
+            (!passed).then(|| {
+                let pairs = (!scan.others.is_empty()).then(|| {
+                    pairs_of(
+                        state,
+                        &scan.others,
+                        &scan.to,
+                        &scan.leaving,
+                        classes,
+                        successor,
+                    )
+                });
+                (scan.needles, pairs)
+            })
         })
         .collect()
 }
@@ -840,10 +1156,28 @@ fn scan_of(
                 leaves,
                 needles,
                 others,
+                to,
+                leaving,
             });
         }
     }
     None
+}
+
+/// The needles of the scan states `states`, in order, and the pairs of
+/// those of them whose scan is shared, which come after the others.
+fn scan_arrays(
+    states: &[usize],
+    scans: &[Option<(Needles, Option<Pairs>)>],
+) -> (Box<[Needles]>, Box<[Pairs]>) {
+    let scans: Vec<&(Needles, Option<Pairs>)> = states
+        .iter()
+        .map(|&s| scans[s].as_ref().expect("a scan state"))
+        .collect();
+    (
+        scans.iter().map(|scan| scan.0).collect(),
+        scans.iter().filter_map(|scan| scan.1).collect(),
+    )
 }
 
 /// The needles of the scan state `state` of `plan`. Cold, so that the
@@ -2053,9 +2387,9 @@ fn table(
     );
     let mut id_of = vec![0u16; blocks];
     let mut order: Vec<usize> = vec![MATCH as usize, DEAD as usize];
-    order.extend((2..blocks).filter(|&s| matches!(needles_of[s], Some((_, false)))));
+    order.extend((2..blocks).filter(|&s| matches!(needles_of[s], Some((_, None)))));
     let lone_end = order.len() as u16;
-    order.extend((2..blocks).filter(|&s| matches!(needles_of[s], Some((_, true)))));
+    order.extend((2..blocks).filter(|&s| matches!(needles_of[s], Some((_, Some(_))))));
     let scan_end = order.len() as u16;
     order.extend((2..blocks).filter(|&s| needles_of[s].is_none()));
     for (id, &state) in order.iter().enumerate() {
@@ -2071,10 +2405,7 @@ fn table(
             set(&mut finals, id as u32);
         }
     }
-    let needles: Vec<Needles> = order[2..scan_end as usize]
-        .iter()
-        .map(|&s| needles_of[s].expect("a scan state").0)
-        .collect();
+    let (needles, pairs) = scan_arrays(&order[2..scan_end as usize], &needles_of);
     let plan = CompiledPlan {
         classes: raw.classes,
         stride: k,
@@ -2084,7 +2415,8 @@ fn table(
         scan_end,
         lone_end,
         reg_end: scan_end,
-        needles: needles.into_boxed_slice(),
+        needles,
+        pairs,
         start: id_of[start as usize],
         raw_states: raw.explored,
         work: raw.work,
@@ -2269,11 +2601,17 @@ impl CompiledStream {
                         close = SCAN_CLOSE_OTHER;
                     }
                     let rest = &input[i..];
-                    let found = needles.find(rest).unwrap_or(rest.len());
+                    let mut found = needles.find(rest).unwrap_or(rest.len());
                     if SHARED && at >= lone_end && found > 0 {
                         // A scan shared by several states: the last byte
-                        // passed says which of them this is.
-                        at = next[at as usize + classes[rest[found - 1] as usize] as usize];
+                        // passed says which of them this is, and with the
+                        // byte found whether the stream may leave them.
+                        let before = rest[found - 1];
+                        if found < rest.len() && !plan.pair_leaves(at, before, rest[found]) {
+                            (at, found) = plan.pair_scan(at, rest, found);
+                        } else {
+                            at = next[at as usize + classes[before as usize] as usize];
+                        }
                     }
                     near = if found < close { near + 1 } else { 0 };
                     i += found;

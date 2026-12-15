@@ -107,6 +107,41 @@ impl MemclassPairTable {
     pub fn contains_first(&self, a: u8) -> bool {
         self.first(a) != 0
     }
+
+    /// Whether the table takes no pair but those of `products`, the ones
+    /// it was built from: false when [`from_products`](Self::from_products)
+    /// widened the class to fit its buckets.
+    pub fn is_exact(&self, products: &[([bool; 256], [bool; 256])]) -> bool {
+        // The first bytes of the pairs of the products, by second byte.
+        let mut firsts = [[0u64; 4]; 256];
+        for (first, second) in products {
+            let mut bits = [0u64; 4];
+            for a in (0..256).filter(|&a| first[a]) {
+                bits[a / 64] |= 1 << (a % 64);
+            }
+            for b in (0..256).filter(|&b| second[b]) {
+                for (w, bits) in firsts[b].iter_mut().zip(bits) {
+                    *w |= bits;
+                }
+            }
+        }
+        // Those of the table depend on the buckets of the second byte only.
+        let mut taken: [Option<[u64; 4]>; 256] = [None; 256];
+        (0..=255u8).all(|b| {
+            let buckets = self.second(b);
+            let taken = taken[usize::from(buckets)].get_or_insert_with(|| {
+                let mut bits = [0u64; 4];
+                for a in (0..=255u8).filter(|&a| self.first(a) & buckets != 0) {
+                    bits[usize::from(a / 64)] |= 1 << (a % 64);
+                }
+                bits
+            });
+            taken
+                .iter()
+                .zip(firsts[usize::from(b)])
+                .all(|(taken, wanted)| taken & !wanted == 0)
+        })
+    }
 }
 
 fn union(a: [bool; 256], b: [bool; 256]) -> [bool; 256] {
@@ -479,6 +514,7 @@ mod tests {
                 "missed first byte {a:#04x}"
             );
         }
+        assert_eq!(table.is_exact(products), exact, "is_exact");
         (count, exact)
     }
 

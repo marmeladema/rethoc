@@ -455,6 +455,29 @@ Added only where C3 or C5 measurements justify them.
   has a scan of its own for no more bytes, or a shared one for a proper
   subset of its bytes. The number of bytes stands for how often a
   search stops; nothing better is known when the table is built.
+
+  Then *pairs*: a byte of E does not always leave the states that
+  share a scan (`.` after a letter in `\d+\.\d+`: the start state keeps
+  it; `f` after a word byte in `\bfoo`). Before a byte outside E the
+  stream is in the state that byte leads to from any of them, so
+  whether a byte of E leaves them is told by the byte before it, unless
+  that one is in E too. The pairs P of a shared scan are E × E and, for
+  each b of E, the bytes p outside E such that b leads out of the
+  states from p's state, followed by b. When the search stops at b and
+  the pair that b ends is not in P, the stream searches on for a pair
+  of P, from the byte before b: `memrange_pair` when P is a range
+  followed by a range but for at most two bytes in each (`\d+\.\d+`:
+  `.` to `9`, then `.`), `memclass_pair` otherwise (Hyperscan's double
+  shufti). A superset of P only stops the search more often. At a pair
+  whose first byte is outside E, the stream goes on from that byte in
+  the scan state (any of the states leads where it does on it); at one
+  whose first byte is in E, from that byte too, in the state the byte
+  before leads to: that one is outside E, or the pair of the two would
+  have been found first. The search for E comes first because it is
+  the faster where its bytes are rare (on this machine, 39 GiB/s for
+  `memchr` against 21 for `memrange_pair` and 13 for `memclass_pair`
+  over 1 MiB with no stop); the pairs take over after a stop that does
+  not leave the states.
 - **Run.** A state whose only live register is the row r of a one-node
   body, and a set X of byte classes on which the transition is the single
   operation `Shift(r, r)` returning to the same state when the outcome is
@@ -1069,7 +1092,8 @@ What it changed:
   another state the stream pauses: 391, the table's speed
   (`scans_alternate`). The 884 is not got back: the choice between the
   two scans is made when the table is built, by the number of bytes,
-  and this input is the one where it is wrong.
+  and this input is the one where it is wrong. (Pair scans, below, get
+  it back and more.)
 - **A scan called shared with no state to share it.** Trying one more
   state could only add its disagreements to the bytes looked for, and
   the larger set could happen to be one that is looked for when the
@@ -1083,6 +1107,89 @@ What it changed:
   `scan_states_agree_on_long_inputs` (it had one pattern).
 - The comments that still described a scan state as one that every byte
   but a few keeps.
+
+### Pair scan results
+
+Pairs for shared scans (section 8, "Scan", the paragraph on pairs),
+with the two-byte searches of `memrange.rs` and `memclass_pair.rs`.
+What led there: on `scans_alternate` the stream took turns between the
+shared scan for `.` and the start state's scan for digits, each a few
+bytes long, and no rule fixed when the table is built can choose
+between them (on the random text of `control_tier1_no_prefilter_text`
+the shared scan is the right one). Per MiB, the shared scan for `.`
+stops at 150,000 dots on `1aaaa.a` and 14,800 on that text; the pairs
+(a digit or a dot, then a dot) occur 0 and 2,300 times. A run-time
+fallback was tried first (leave shared scans out for 4 KiB when they
+stop paying): it got `scans_alternate` back to about 850 MiB/s, but moved
+other fixtures by up to 15 % through code placement, and the pairs make
+it needless.
+
+MiB/s, 16 KiB chunks; "Before" is the variant at the commit before,
+"Default" the engine selected by default (Tier 1 warm, or `auto`).
+
+| Fixture | Default | Before | Pairs |
+|---|---|---|---|
+| `scans_alternate` (`\d+\.\d+` over `1aaaa.a`) | 1,077 | 392 | 18,815 |
+| `nonword` (`\Bfoo\B` over ` foo ! foo `) | 461 | 571 | 12,951 |
+| `control_tier1_no_prefilter_text` | 842 | 1,806 | 4,762 |
+| `word_text` (`\bfoobar\b`) | 461 | 3,137 | 5,887 |
+| `word_gap_text` (`\bfoo.{0,100}bar`) | 500 | 2,901 | 5,749 |
+| `word_gap_entered` | 232 | 68 | 67 |
+| `tier2_word_boundary_gap_once` | 2,030 | 35,900 | 35,200 |
+
+- `nonword`'s shared scan for `f` stopped at every `f`; each follows a
+  space there, so none leaves the states. The pairs (a word byte or
+  `f`, then `f`) never occur in it.
+- The fixtures where the scan's bytes are rare keep the speed of
+  `memchr` (`tier2_word_boundary_gap_once`, the `_once` fixtures): the
+  search for the bytes comes first, and the pairs only after a stop
+  that did not leave. Replacing it by the pair search would cost them
+  a half (`memrange_pair`, 21 GiB/s against 39 for `memchr` on this
+  host) to two thirds (`memclass_pair`, 13 GiB/s).
+- With the default layout, five fixtures without a false stop moved
+  by 5 to 12 % (`word_gap_entered`, `word_gap_entered_near`,
+  `gap_min_entered_near`, `tier2_anchored_gap_once`, `literal_sparse`);
+  built with every function and loop aligned to 64 and 32 bytes (`-C
+  llvm-args=-align-all-functions=6 -align-all-nofallthru-blocks=5`, both
+  sides), they are within 2 % (`literal_sparse` 13 % faster), and the
+  gains above stay. Every other fixture is within about 2 %.
+- Build: the pairs of a shared scan are built only once it is kept
+  (building them for every candidate cost 11 to 38 % of the CRS build
+  time). CRS build time of the admitted patterns, at the raw caps of
+  `crs_report`: 2 to 8 % above before at caps 1,024 and 4,096, 2 to 3 %
+  at 16,384 and 65,536 (0.923 s against 0.904 s at 65,536 without
+  pruning); admission and scan states unchanged.
+
+Checks: every plan built in a test is checked for its pairs (each pair
+on which the stream may leave the states is looked for; the bytes the
+pairs take as looked for are exactly the scan's). `pair_scans_agree`
+runs periodic inputs whose bytes looked for mostly do not leave, with a
+match planted at the start, the middle, across a chunk boundary or at
+the end, or none, whole and in chunks of 1, 17, 1,500 and 16 KiB, unrolled and
+with counters kept (one with registers beside a search for two ranges),
+and checks for each run in chunks long enough to scan that pair
+searches ran, or that none did where the filler stops the scan only
+where it leaves. Its matches carry the byte that decides them, so the
+state a pair scan leaves the stream in never decides them:
+`pair_scans_rebuild_the_state` has inputs that would match from the
+state the scan started in, at the end of a chunk without a pair and at
+a pair that begins with a byte looked for, for two ranges and for a
+class table. Of 7 wrong versions of the construction and of the stream,
+the tests catch 6; the seventh (searching from the byte found instead
+of the one before) changes nothing, the pair of those two bytes being
+known not to stop the search. The two the review tried (no step on the
+last byte of a chunk without a pair; none on the byte before a pair
+that begins with a byte looked for), which only older tests caught,
+`pair_scans_rebuild_the_state` catches, each case the one it is for.
+
+The review of the change found no wrong result. It measured what the
+fuzzer reaches: of seeds 0 to 15,000 of `rethoc fuzz
+--compiled-control`, 82 stop in a shared scan and 18 run a pair search
+(89 in all), the inputs being shorter than about 128 bytes and a scan
+needing 16 bytes ahead (`SCAN_MIN`). Its own probe, 60,000 random
+patterns of `\b`, `\d` and `\.` over inputs of 16 to 616 bytes from a
+few bytes, whole and in chunks of 1, 17 and up to 40, built 6,789 plans
+with shared scans, of which 5,724 ran pair scans, without a mismatch.
 
 ## 13. Open questions
 
