@@ -375,7 +375,7 @@ configuration, and setting it skips the default one.
 Callgrind benches (`flamegraph`, `pathological_profile`,
 `reengage_profile`, `tier1_assertions_profile`, `tier2_profile`) need `valgrind` and
 `gungraun-runner` at the version of the `gungraun` dev-dependency.
-Criterion benches include `memrange`, `memclass`, `pathological`,
+Criterion benches include `memrange`, `memclass`, `pair_search`, `pathological`,
 `reengage`, `tier1_assertions`, `tier2` and `compiled_control` (the
 experimental variant against Tier 1 and the grouped NFA). Each bench's
 header describes it.

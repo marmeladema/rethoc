@@ -69,19 +69,21 @@ impl MemclassTable {
     /// in both cases or `[0-9A-Fa-f]`.  An empty set gives a table that
     /// accepts nothing.
     pub fn from_set(set: &[bool; 256]) -> Option<Self> {
-        let mut rows = [0u16; 16];
-        let mut cols = [0u16; 16];
-        for (b, _) in set.iter().enumerate().filter(|&(_, &member)| member) {
-            rows[b >> 4] |= 1 << (b & 0x0F);
-            cols[b & 0x0F] |= 1 << (b >> 4);
+        let rectangles = rectangles(set);
+        if rectangles.len() > 8 {
+            return None;
         }
-        let by_rows = group_lines(&rows).map(|(bits, hi, lo)| (bits, Self { lo, hi }));
-        let by_cols = group_lines(&cols).map(|(bits, lo, hi)| (bits, Self { lo, hi }));
-        [by_rows, by_cols]
-            .into_iter()
-            .flatten()
-            .min_by_key(|&(bits, _)| bits)
-            .map(|(_, table)| table)
+        let mut table = Self {
+            lo: [0; 16],
+            hi: [0; 16],
+        };
+        for (bit, &(hi, lo)) in rectangles.iter().enumerate() {
+            for nibble in 0..16 {
+                table.hi[nibble] |= u8::from(hi >> nibble & 1 != 0) << bit;
+                table.lo[nibble] |= u8::from(lo >> nibble & 1 != 0) << bit;
+            }
+        }
+        Some(table)
     }
 
     /// Scalar membership test for a single byte.
@@ -91,39 +93,42 @@ impl MemclassTable {
     }
 }
 
-/// Give one bit to each distinct non-empty line of a 16×16 grid, `lines`
-/// being the rows or the columns as masks of the crossing lines.
+/// The set as few nibble rectangles as grouping lines gives: each is a
+/// set of high nibbles times a set of low nibbles, as `(high, low)` masks,
+/// and together they are exactly `set`.
 ///
-/// Returns the number of bits used, the table indexed by line (the bit of
-/// its group) and the table indexed by crossing line (the bits of the
-/// groups that contain it), or `None` if more than 8 bits are needed.
-/// A position is in the grid iff the two tables share a bit for it: each
-/// line has one bit, and that bit's crossing lines are exactly the line's.
-fn group_lines(lines: &[u16; 16]) -> Option<(u32, [u8; 16], [u8; 16])> {
-    let mut masks = [0u16; 8];
-    let mut used = 0;
-    let mut by_line = [0u8; 16];
-    for (line, &mask) in lines.iter().enumerate().filter(|&(_, &mask)| mask != 0) {
-        let bit = match masks[..used].iter().position(|&m| m == mask) {
-            Some(bit) => bit,
-            None if used == masks.len() => return None,
-            None => {
-                masks[used] = mask;
-                used += 1;
-                used - 1
-            }
-        };
-        by_line[line] = 1 << bit;
+/// View the set as a 16×16 grid, one row per high nibble and one column
+/// per low nibble.  Rows with the same columns make one rectangle, and so
+/// do columns with the same rows; whichever grouping gives fewer is used,
+/// rows on a tie.  Rectangles come in the order of their first line.
+/// The class tables give each rectangle a bit: [`MemclassTable`] one per
+/// set, [`crate::memclass_pair::MemclassPairTable`] one per pair of
+/// rectangles.
+pub(crate) fn rectangles(set: &[bool; 256]) -> Vec<(u16, u16)> {
+    let mut rows = [0u16; 16];
+    let mut cols = [0u16; 16];
+    for (b, _) in set.iter().enumerate().filter(|&(_, &member)| member) {
+        rows[b >> 4] |= 1 << (b & 0x0F);
+        cols[b & 0x0F] |= 1 << (b >> 4);
     }
-    let mut by_cross = [0u8; 16];
-    for (bit, &mask) in masks[..used].iter().enumerate() {
-        for (cross, slot) in by_cross.iter_mut().enumerate() {
-            if mask & (1 << cross) != 0 {
-                *slot |= 1 << bit;
+    // (lines, crossing lines) for each distinct non-empty line.
+    let group = |lines: &[u16; 16]| {
+        let mut groups: Vec<(u16, u16)> = Vec::new();
+        for (line, &mask) in lines.iter().enumerate().filter(|&(_, &mask)| mask != 0) {
+            match groups.iter_mut().find(|group| group.1 == mask) {
+                Some(group) => group.0 |= 1 << line,
+                None => groups.push((1 << line, mask)),
             }
         }
+        groups
+    };
+    let by_rows = group(&rows);
+    let by_cols = group(&cols);
+    if by_cols.len() < by_rows.len() {
+        by_cols.into_iter().map(|(lo, hi)| (hi, lo)).collect()
+    } else {
+        by_rows
     }
-    Some((used as u32, by_line, by_cross))
 }
 
 /// Find the first byte in `haystack` that belongs to the class defined

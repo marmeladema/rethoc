@@ -66,6 +66,7 @@ mod grouped_nfa;
 mod hir_optimize;
 mod info;
 pub mod memclass;
+pub mod memclass_pair;
 mod memrange;
 mod prefilter;
 mod simd_load;
