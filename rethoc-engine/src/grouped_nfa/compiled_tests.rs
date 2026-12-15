@@ -486,6 +486,151 @@ fn scan_states_agree_on_long_inputs() {
     assert!(both >= 1, "{both} plans have a shared scan and registers");
 }
 
+/// Pair scans run on this thread so far ([`PAIR_SCANS`]): a run made
+/// some when this grows across it.
+///
+/// [`PAIR_SCANS`]: super::compiled::PAIR_SCANS
+fn pair_scans() -> usize {
+    super::compiled::PAIR_SCANS.with(std::cell::Cell::get)
+}
+
+/// Shared scans that stop at a byte that does not leave their states go
+/// on for the pairs that may ([`Pairs`](super::compiled)): periodic
+/// inputs where the bytes looked for come often but seldom after the
+/// bytes that make them leave, with a match planted at the start, in the
+/// middle, near the end and across chunk boundaries, and inputs where
+/// the bytes looked for come in runs.
+#[test]
+fn pair_scans_agree() {
+    // The pattern, the period of the filler, the bytes planted in it, and
+    // whether the filler stops the scan where its states are not left
+    // (where it does not, there is no pair scan to run).
+    let cases: &[(&str, &[u8], &[u8], bool)] = &[
+        (r"\d+\.\d+", b"1aaaa.a", b"12.3", true),
+        (r"\d+\.\d+", b"1a..a.", b"0.0", true),
+        (r"\d+\.\d+", b"1.a", b"9.9", false),
+        (r"\d+\.\d+\.\d+", b"1aaaa.a1.aa", b"1.2.3", true),
+        (r"\d+\.\d+:\d+", b"1aa.a1.:", b"1.2:3", true),
+        // Registers beside a pair search for two ranges, counters kept.
+        (r"\d+\.\d{2,40}", b"1aaaa.a", b"12.34", true),
+        (r"\bfoo", b"af.ff", b" foo", true),
+        (r"\Bfoo\B", b" fooaf", b"afoob", true),
+        (r"\bfoobar\b", b"xfoobar foobarx", b" foobar ", true),
+        (r"\bfoo.{0,9}bar", b"af fo.b", b" foo bar", true),
+        (r"\bfoo.{0,9}bar", b"af foo xxxxxxxxxx", b" foo bar", true),
+        (r"\ba$", b"bab ab", b" a", true),
+    ];
+    let (mut shared, mut counted_ranges) = (0, 0);
+    for (&(pattern, period, planted, stops), counted) in
+        cases.iter().flat_map(|c| [(c, false), (c, true)])
+    {
+        let re = if counted {
+            compile_with(pattern, counters())
+        } else {
+            compile(pattern)
+        };
+        let plan = re
+            .compiled_plan()
+            .unwrap_or_else(|e| panic!("`{pattern}`: {e}"));
+        shared += usize::from(plan.shared_scan_states() > 0);
+        counted_ranges += usize::from(plan.register_states() > 0 && plan.pair_searches().0 > 0);
+        let oracle = oracle(pattern);
+        let filler: Vec<u8> = period.iter().copied().cycle().take(20_000).collect();
+        for at in [None, Some(0), Some(700), Some(16 * 1024 - 2), Some(19_990)] {
+            let mut input = filler.clone();
+            if let Some(at) = at {
+                input.splice(at..at, planted.iter().copied());
+            }
+            let expected = oracle.is_match(&input);
+            for chunk in [input.len(), 1, 17, 1500, 16 * 1024] {
+                let before = pair_scans();
+                let mut s = CompiledStream::new(&re).unwrap();
+                for part in input.chunks(chunk) {
+                    s.chunk(&re, part);
+                }
+                let label = format!(
+                    "`{pattern}` (counters kept: {counted}) chunk {chunk}, match planted at {at:?}"
+                );
+                assert_eq!(s.finish(&re), expected, "{label}");
+                // Chunks long enough to scan, before the planted match.
+                if chunk >= 1500 && at.is_none_or(|at| at > 0) {
+                    assert_eq!(pair_scans() > before, stops, "{label}: pair scans");
+                }
+            }
+        }
+    }
+    assert!(shared >= 22, "{shared} plans have a shared scan");
+    assert!(
+        counted_ranges >= 1,
+        "{counted_ranges} plans have registers and a pair search for ranges"
+    );
+}
+
+/// The state a pair scan leaves the stream in, where the match depends
+/// on it.  At the end of a chunk without a pair, the state the last byte
+/// leads to, not the one the scan started in; at a pair that begins with
+/// a byte looked for, the state the byte before leads to.  None of the
+/// inputs matches, but each would from the state the scan started in.
+#[test]
+fn pair_scans_rebuild_the_state() {
+    let filler = |n: usize| b"aaaa.a".repeat(n);
+    let cases: Vec<(&str, Vec<Vec<u8>>)> = vec![
+        // The second chunk starts after a digit, and its scan for `.` in
+        // the state after one; it ends after `a`, in the start state.
+        (
+            r"\d+\.\d+",
+            vec![
+                b"x1".to_vec(),
+                [filler(50), b"aa".to_vec()].concat(),
+                b".5".to_vec(),
+            ],
+        ),
+        (
+            r"\d+\.\d{2,40}",
+            vec![
+                b"x1".to_vec(),
+                [filler(50), b"aa".to_vec()].concat(),
+                b".55".to_vec(),
+            ],
+        ),
+        // The pair `..` after `a`, found by a scan that started after a
+        // digit.
+        (
+            r"\d+\.\.\d",
+            vec![
+                b"x1".to_vec(),
+                [filler(50), b"a..5".to_vec(), filler(10)].concat(),
+            ],
+        ),
+        // The pair `ff` after `a`, found by a scan that started where `\b`
+        // holds before `f`.
+        (
+            r"\bff",
+            vec![[b"af".repeat(100), b"aff".to_vec(), b"af".repeat(10)].concat()],
+        ),
+    ];
+    for ((pattern, chunks), counted) in cases.iter().flat_map(|c| [(c, false), (c, true)]) {
+        let re = if counted {
+            compile_with(pattern, counters())
+        } else {
+            compile(pattern)
+        };
+        let input = chunks.concat();
+        assert!(
+            !oracle(pattern).is_match(&input),
+            "`{pattern}` should not match"
+        );
+        let before = pair_scans();
+        let mut s = CompiledStream::new(&re).unwrap();
+        for part in chunks {
+            s.chunk(&re, part);
+        }
+        let label = format!("`{pattern}` (counters kept: {counted})");
+        assert!(!s.finish(&re), "{label} should not match");
+        assert!(pair_scans() > before, "{label}: no pair scan ran");
+    }
+}
+
 /// Which states share a scan: those that differ in the class of the
 /// previous byte, and a state with the one it falls back to when that
 /// one looks for more bytes; not a state whose fallback scans for no
@@ -526,11 +671,45 @@ fn scans_are_shared_where_that_stops_less_often() {
         let shown = plan.to_string();
         assert_eq!(shown.matches(" scan for ").count(), scans, "{shown}");
         assert_eq!(
-            shown.matches(" with other states\n").count(),
+            shown.matches(" with other states, then pairs ").count(),
             shared,
             "{shown}"
         );
     }
+    // The pairs of the state after a digit: a digit or a dot, then the
+    // dot, as the range from the dot to `9` (`/` too) followed by it.
+    let plan = compile(r"\d+\.\d+").compiled_plan().unwrap().to_string();
+    assert!(
+        plan.contains("scan for [2e] with other states, then pairs [2e-39][2e-2e]\n"),
+        "{plan}"
+    );
+    // Those of the two start states of `\bfoo`, as a class table: a byte
+    // not in a word, or `f`, then `f`.  With `\d+\.x` besides, the table
+    // has more than it was built for.
+    let re = compile(r"\bfoo");
+    let plan = re.compiled_plan().unwrap();
+    let shown = plan.to_string();
+    assert_eq!(
+        shown
+            .matches(" then pairs by class table [00-2f 3a-40 5b-5e 60 66 7b-ff][66]\n")
+            .count(),
+        2,
+        "{shown}"
+    );
+    assert_eq!(plan.pair_searches(), (0, 2));
+    let shown = format!("{plan:?}");
+    assert!(
+        shown.contains("range_pair_searches: 0, class_pair_searches: 2"),
+        "{shown}"
+    );
+    let shown = compile(r"\bfoo|\d+\.x")
+        .compiled_plan()
+        .unwrap()
+        .to_string();
+    assert!(
+        shown.contains("[2e 30-39 66][2e] [00-2f 3a-40 5b-5e 60 66 7a-ff][66] (widened)\n"),
+        "{shown}"
+    );
 }
 
 /// `says_after` keeps one table per kind, indexed by the kind.
