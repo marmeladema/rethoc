@@ -68,6 +68,7 @@ mod info;
 pub mod memclass;
 mod memrange;
 mod prefilter;
+mod simd_load;
 
 use dfa::{
     DfaMatcher, DfaMemory, Tier1DfaCache, Tier2Analysis, Tier2DfaCache, Tier2DfaMatcher,
