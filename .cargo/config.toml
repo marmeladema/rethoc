@@ -4,3 +4,18 @@
 # more address space than any `ulimit -v` allows.
 [target.'cfg(all(unix, not(sanitize = "address")))']
 runner = "scripts/capped"
+
+# Pin code alignment so unrelated changes do not shift hot loops across
+# fetch / uop-cache windows, which keeps A/B timings comparable. Functions
+# get the cache line; jump targets get the front-end window. nofallthru
+# aligns only blocks with no fall-through predecessor, so the padding NOPs
+# never execute. Values are log2. A RUSTFLAGS environment variable (e.g.
+# cargo fuzz) replaces these settings.
+
+# Haswell: 64 B functions (cache line), 32 B jump targets (uop cache window).
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "llvm-args=-align-all-functions=6 -align-all-nofallthru-blocks=5"]
+
+# Apple M3: 128 B functions (cache line), 64 B jump targets.
+[target.aarch64-apple-darwin]
+rustflags = ["-C", "llvm-args=-align-all-functions=7 -align-all-nofallthru-blocks=6"]
