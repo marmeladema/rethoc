@@ -2492,13 +2492,17 @@ impl CompiledStream {
     /// [`RegexConfig::compiled_control`](crate::RegexConfig::compiled_control)
     /// and admitted.
     pub fn new(regex: &Regex) -> Result<Self, CompiledControlError> {
-        let plan = regex.compiled_plan()?;
-        Ok(Self {
-            regex_id: regex.id,
+        Ok(Self::with_plan(regex.id, regex.compiled_plan()?))
+    }
+
+    /// A fresh stream on `plan`, the plan of the regex of id `regex_id`.
+    fn with_plan(regex_id: u64, plan: &CompiledPlan) -> Self {
+        Self {
+            regex_id,
             state: plan.start,
             finished: false,
             registers: vec![0; plan.register_words()].into_boxed_slice(),
-        })
+        }
     }
 
     /// Return to the state of a fresh stream.
@@ -2517,12 +2521,7 @@ impl CompiledStream {
     /// A fresh stream on `plan`, whatever regex it is of (tests).
     #[cfg(test)]
     pub(crate) fn on(plan: &CompiledPlan) -> Self {
-        Self {
-            regex_id: 0,
-            state: plan.start,
-            finished: false,
-            registers: vec![0; plan.register_words()].into_boxed_slice(),
-        }
+        Self::with_plan(0, plan)
     }
 
     #[inline]
@@ -2725,27 +2724,37 @@ impl fmt::Display for CompiledStream {
     }
 }
 
-/// A compiled control stream with the regex it runs with: what
+/// A compiled control stream bound to the regex it runs with: what
 /// [`AnyMatcher`](crate::AnyMatcher) holds for this variant.  Made by
 /// [`MatcherMemory::matcher_compiled`](crate::MatcherMemory::matcher_compiled).
 pub struct CompiledMatcher<'a> {
-    pub(crate) regex: &'a Regex,
-    pub(crate) stream: CompiledStream,
+    /// The plan of the regex, looked up once instead of at every chunk.
+    plan: &'a CompiledPlan,
+    stream: CompiledStream,
 }
 
-impl CompiledMatcher<'_> {
+impl<'a> CompiledMatcher<'a> {
+    /// A matcher on a fresh stream for `regex`.
+    pub(crate) fn new(regex: &'a Regex) -> Result<Self, CompiledControlError> {
+        let plan = regex.compiled_plan()?;
+        Ok(Self {
+            plan,
+            stream: CompiledStream::with_plan(regex.id, plan),
+        })
+    }
+
     /// Feed the next bytes of the input.
     // Out of line: `AnyMatcher::chunk` stays a thin dispatcher (see there).
     #[inline(never)]
     pub fn chunk(&mut self, input: &[u8]) {
-        self.stream.chunk(self.regex, input);
+        self.stream.chunk_on(self.plan, input);
     }
 
     /// Signal end of input and return the final result.
     // Out of line: `AnyMatcher::finish` stays a thin dispatcher (see there).
     #[inline(never)]
     pub fn finish(mut self) -> bool {
-        self.stream.finish(self.regex)
+        self.stream.finish_on(self.plan)
     }
 
     /// Whether the input so far matches whatever follows
