@@ -3500,6 +3500,74 @@ impl RegexBuilder {
     // ByteTable dispatch tables.
     // -----------------------------------------------------------------------
 
+    /// For every state, whether it is a byte chain: a `Byte` state without
+    /// `out_exit`, or a `Split` both of whose sides are byte chains with no
+    /// byte in common.  These are the states [`Self::collect_byte_leaves`]
+    /// accepts, on the states as they are now.
+    ///
+    /// One iterative pass, each state once, with the set of bytes of each
+    /// chain: walking every `Split` chain from every `Split` instead costs
+    /// time quadratic in the length of an alternation, and as much
+    /// recursion (Bug 86).  A `Split` reached again while its sides are
+    /// being decided is on a cycle and is not a chain, like a state the
+    /// walk does not accept.
+    fn byte_chains(&self) -> Vec<bool> {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Mark {
+            Unvisited,
+            Open,
+            Done,
+        }
+        let states = self.states.as_slice();
+        let n = self.states.len();
+        let mut mark = vec![Mark::Unvisited; n];
+        let mut chain = vec![false; n];
+        let mut bytes = vec![[0u64; 4]; n];
+        let mut stack: Vec<StateIdx> = Vec::new();
+        for root in 0..n {
+            if mark[root] != Mark::Unvisited {
+                continue;
+            }
+            stack.push(StateIdx(root as u32));
+            while let Some(&idx) = stack.last() {
+                let i = idx.idx();
+                match states[idx] {
+                    State::Split { out, out1 } if mark[i] == Mark::Unvisited => {
+                        // Decide both sides first; `out` on top.
+                        mark[i] = Mark::Open;
+                        for side in [out1, out] {
+                            if mark[side.idx()] == Mark::Unvisited {
+                                stack.push(side);
+                            }
+                        }
+                        continue;
+                    }
+                    State::Split { out, out1 } if mark[i] == Mark::Open => {
+                        let (l, r) = (out.idx(), out1.idx());
+                        if mark[l] == Mark::Done && mark[r] == Mark::Done && chain[l] && chain[r] {
+                            let (a, b) = (bytes[l], bytes[r]);
+                            if (0..4).all(|w| a[w] & b[w] == 0) {
+                                chain[i] = true;
+                                bytes[i] = std::array::from_fn(|w| a[w] | b[w]);
+                            }
+                        }
+                    }
+                    State::Byte { byte, out_exit, .. }
+                        if mark[i] == Mark::Unvisited && out_exit == StateIdx::NONE =>
+                    {
+                        chain[i] = true;
+                        bytes[i][usize::from(byte >> 6)] |= 1 << (byte & 63);
+                    }
+                    _ => {}
+                }
+                // Decided now, or earlier through another path.
+                mark[i] = Mark::Done;
+                stack.pop();
+            }
+        }
+        chain
+    }
+
     /// Try to collect all `Byte` leaf states reachable from `idx` through
     /// a pure `Split` chain.  Returns `None` if any leaf is not a `Byte`
     /// state (e.g. `ByteClassCustom`, `CounterInstance`, etc.) or if two leaves
@@ -3536,6 +3604,11 @@ impl RegexBuilder {
     /// [`State::ByteTable`] and mark interior states as dead (`Match`
     /// sentinels — they become unreachable).
     fn optimize_byte_tables(&mut self) {
+        // Decided on the states before any table: a state that is not a
+        // byte chain here is not one later either, since a table is not a
+        // `Byte` leaf.  The others are collected again below, on the
+        // states as they are then, a walk of at most 256 leaves.
+        let chains = self.byte_chains();
         let mut leaves = Vec::new();
         // Process in reverse order so that outer Splits (higher indices,
         // created later by the left-fold in hir2postfix) are processed
@@ -3543,7 +3616,7 @@ impl RegexBuilder {
         // single ByteTable.
         for raw in (0..self.states.len()).rev() {
             let idx = StateIdx(raw as u32);
-            if !matches!(self.states.as_slice()[idx], State::Split { .. }) {
+            if !matches!(self.states.as_slice()[idx], State::Split { .. }) || !chains[raw] {
                 continue;
             }
             leaves.clear();
@@ -5161,6 +5234,37 @@ mod tests {
             .iter()
             .filter(|s| matches!(s, State::ByteTable { .. }))
             .count()
+    }
+
+    /// Bug 86: the pass walked the `Split` chain below every `Split`, left
+    /// side first, recursing once per branch of an alternation: 20,000
+    /// branches overflowed a 512 KiB stack, and 100,000 took minutes.  It
+    /// now decides every state in one iterative pass.
+    #[test]
+    fn test_byte_tables_of_a_wide_alternation_on_a_small_stack() {
+        let pattern = (0..20_000)
+            .map(|i| format!("x{i:06}y"))
+            .collect::<Vec<_>>()
+            .join("|");
+        std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                let config = RegexConfig {
+                    max_estimated_states: 1 << 20,
+                    ..Default::default()
+                };
+                let re =
+                    Regex::with_config(&pattern, config).expect("compiles under the raised limit");
+                let mut mem = MatcherMemory::default();
+                for (input, expected) in [(&b"x012345y"[..], true), (b"x020000y", false)] {
+                    let mut m = mem.matcher(&re);
+                    m.chunk(input);
+                    assert_eq!(m.finish(), expected, "{input:?}");
+                }
+            })
+            .expect("spawn the test thread")
+            .join()
+            .expect("the test thread succeeds");
     }
 
     #[test]
