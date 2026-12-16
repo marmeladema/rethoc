@@ -2,6 +2,8 @@
 //! limits and an independent minimiser, and match results against the
 //! `regex` crate and the exact grouped stream.
 
+use std::collections::BTreeSet;
+
 use super::compiled::{
     CompiledControlError, CompiledLimits, CompiledRejection, CompiledStream, build, explore,
     minimise,
@@ -432,19 +434,25 @@ fn scan_states_agree_on_long_inputs() {
             "((?:ASIA|AKIA|AROA|AIDA)([A-Z0-7]{16}))",
             &[b"ASIKROD0123abcxyz", b"AKIASD", b"abcxyz"],
         ),
-        // One scan state and no other that needs more than a table step,
-        // for each search the loop of such a plan builds in: two bytes,
-        // three, a class and a range (one byte above).
-        (r"(?i)ab", &[b"xyzaAbB", b"aA", b"xyz"]),
-        (r"[xyz]\d", &[b"abcxyz09", b"x0", b"abc"]),
-        (r"ab|cd|ef|gh", &[b"zyxabcdefgh", b"aceg", b"zyx"]),
+        // One scan state of its own, for each search the loop of such a
+        // plan builds in: two bytes, three, a class and a range (one byte
+        // above), with register states beside it when counted (but for
+        // the first range).
+        (r"(?i)ab\d{2}", &[b"xyzaAbB01", b"aAb0", b"xyz"]),
+        (r"[xyz]\d{2}", &[b"abcxyz09", b"x0", b"abc"]),
+        (
+            r"(?:ab|cd|ef|gh)\d{2}",
+            &[b"zyxabcdefgh01", b"aceg0", b"zyx"],
+        ),
         (r"[a-z]{3}\d", &[b"0123abz9", b"a0", b"012"]),
+        (r"[a-z]\d{2}", &[b"0123abz9", b"a0", b"012"]),
     ];
     // Unrolled and with counters kept: the second has register states
     // beside the scans.
     let (mut scanned, mut shared, mut both) = (0, 0, 0);
-    // The searches built into the loop of a plan with one scan state.
-    let mut only = std::collections::BTreeSet::new();
+    // The searches built into the loop of a plan with one scan state,
+    // without register states and with.
+    let (mut only, mut only_counted) = (BTreeSet::new(), BTreeSet::new());
     for (&(pattern, alphabets), counted) in cases.iter().flat_map(|c| [(c, false), (c, true)]) {
         let re = if counted {
             compile_with(pattern, counters())
@@ -457,7 +465,11 @@ fn scan_states_agree_on_long_inputs() {
         scanned += usize::from(plan.scan_states() > 0);
         shared += usize::from(plan.shared_scan_states() > 0);
         both += usize::from(plan.shared_scan_states() > 0 && plan.register_states() > 0);
-        only.extend(plan.only_scan_search());
+        if plan.register_states() > 0 {
+            only_counted.extend(plan.only_scan_search());
+        } else {
+            only.extend(plan.only_scan_search());
+        }
         let oracle = oracle(pattern);
         let mut rng = Rng(0x5eed ^ pattern.len() as u64);
         for alphabet in alphabets {
@@ -494,11 +506,95 @@ fn scan_states_agree_on_long_inputs() {
     assert!(scanned >= 30, "{scanned} plans have a scan state");
     assert!(shared >= 18, "{shared} plans have a shared scan");
     assert!(both >= 1, "{both} plans have a shared scan and registers");
+    let all = ["memchr", "memchr2", "memchr3", "memclass", "memrange"].into();
     assert_eq!(
-        only,
-        ["memchr", "memchr2", "memchr3", "memclass", "memrange"].into(),
+        only, all,
         "searches built into the loop of a plan with one scan state"
     );
+    assert_eq!(
+        only_counted, all,
+        "the same, with register states beside the scan state"
+    );
+}
+
+/// The search built into the loop of a plan with one scan state finds
+/// each of its bytes: one match, starting with that byte, planted after
+/// filler without any, at the start of a chunk or at its end, near and
+/// far, after a byte that leads nowhere or not.
+#[test]
+fn built_in_searches_find_each_of_their_bytes() {
+    type Planted = fn(u8) -> Vec<u8>;
+    // The pattern, whether unrolled, counted or both, and the match that
+    // starts with a byte looked for.
+    let cases: &[(&str, &[bool], Planted)] = &[
+        (r"f\d{2}", &[false, true], |b| vec![b, b'0', b'1']),
+        (r"(?i)ab\d{2}", &[false, true], |b| {
+            vec![b, b'b', b'0', b'1']
+        }),
+        (r"[xyz]\d{2}", &[false, true], |b| vec![b, b'0', b'1']),
+        (r"(?:ab|cd|ef|gh)\d{2}", &[false, true], |b| {
+            vec![b, b + 1, b'0', b'1']
+        }),
+        (r"[a-z]{3}\d", &[false], |b| vec![b, b, b, b'0']),
+        (r"[a-z]\d{2}", &[true], |b| vec![b, b'0', b'1']),
+    ];
+    let (mut only, mut only_counted) = (BTreeSet::new(), BTreeSet::new());
+    for &(pattern, builds, planted) in cases {
+        let oracle = oracle(pattern);
+        for &counted in builds {
+            let re = if counted {
+                compile_with(pattern, counters())
+            } else {
+                compile(pattern)
+            };
+            let plan = re
+                .compiled_plan()
+                .unwrap_or_else(|e| panic!("`{pattern}`: {e}"));
+            let search = plan
+                .only_scan_search()
+                .unwrap_or_else(|| panic!("`{pattern}` (counted: {counted}): one scan state"));
+            assert_eq!(plan.register_states() > 0, counted, "`{pattern}`");
+            if counted {
+                &mut only_counted
+            } else {
+                &mut only
+            }
+            .insert(search);
+            for b in plan.only_scan_bytes() {
+                for before in [0, 1, 15, 16, 17, 63, 64, 255, 256, 300, 4100] {
+                    // Without a byte looked for before the match, and with
+                    // one that leads nowhere.
+                    for lead in [&[][..], &[b, b'-']] {
+                        let mut input = lead.to_vec();
+                        input.resize(lead.len() + before, b'-');
+                        let at = input.len();
+                        input.extend(planted(b));
+                        input.extend([b'-'; 20]);
+                        let label = format!(
+                            "`{pattern}` (counted: {counted}) {:?} after {before} bytes, \
+                             lead {lead:?}",
+                            b as char
+                        );
+                        let expected = oracle.is_match(&input);
+                        assert!(expected, "{label}: no match planted");
+                        // The match's first byte last in a chunk, then
+                        // first.
+                        for split in [at + 1, at] {
+                            let (head, tail) = input.split_at(split);
+                            run_chunks(&re, &oracle, &[head, tail], expected, &label);
+                        }
+                        for chunk in [input.len(), 16, 17, 100] {
+                            let parts: Vec<&[u8]> = input.chunks(chunk).collect();
+                            run_chunks(&re, &oracle, &parts, expected, &label);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let all = ["memchr", "memchr2", "memchr3", "memclass", "memrange"].into();
+    assert_eq!(only, all, "searches without register states");
+    assert_eq!(only_counted, all, "searches with register states");
 }
 
 /// Pair scans run on this thread so far ([`PAIR_SCANS`]): a run made

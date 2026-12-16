@@ -479,11 +479,10 @@ Added only where C3 or C5 measurements justify them.
   over 1 MiB with no stop); the pairs take over after a stop that does
   not leave the states.
 
-  A plan whose only state that needs more than a table step is one
-  scan state, not shared, runs a loop of its own for each kind of
-  search, with the search built in as Tier 1 builds in its prefilter's:
-  no needles to look up, no dispatch on their kind (section 12, "One
-  scan state").
+  A plan with one scan state, not shared, runs a loop of its own for
+  each kind of search, with register states or without, with the
+  search built in as Tier 1 builds in its prefilter's: no needles to
+  look up, no dispatch on their kind (section 12, "One scan state").
 - **Run.** A state whose only live register is the row r of a one-node
   body, and a set X of byte classes on which the transition is the single
   operation `Shift(r, r)` returning to the same state when the outcome is
@@ -1264,8 +1263,11 @@ delimiter of a `[^/]*` after an anchored prefix.
 
 For these plans the loop has the search built in, one instance for each
 kind (`memchr`, `memchr2`, `memchr3`, `memrange`, `memclass`). It
-neither looks up needles nor dispatches on their kind, and its pauses
-are those of the general loop. The general loops are unchanged, the
+neither looks up needles nor dispatches on their kind. It pauses as the
+general loop does but for the first scan of each call, which the
+general loop takes for a scan of another state (`SCAN_CLOSE_OTHER`, 8
+bytes) and this one for a scan of the same (`SCAN_CLOSE`, 4): speed
+only, one step at most a chunk. The general loops are unchanged, the
 same machine code. (A first version, with the needles looked up in a
 function of its own, placed the blocks after the searches in another
 order: a plan with two scan states for a byte each, `query_text`, was
@@ -1290,10 +1292,11 @@ On the bench, against the general loop:
   bytes looked for are frequent and the scans pause (`literal_dense`,
   `lf`, `end` in 16 KiB chunks), unchanged.
 - **Other plans:** unchanged. Their loops are the same machine code,
-  and only a plan without register states and shared scans tests at
-  each call for one scan state: one comparison (`no_prefilter` and
-  `word` in 1- and 16-byte chunks, 0 %). Tested before the tests for
-  register states and shared scans, it cost those two 3 to 6 % there.
+  and only a plan without shared scans tests at each call for one scan
+  state (without register states here, with them too since the next
+  paragraph): one comparison (`no_prefilter` and `word` in 1- and
+  16-byte chunks, 0 %). Tested before the tests for register states
+  and shared scans, it cost those two 3 to 6 % there.
   `query_text`, two
   scan states of their own over text, runs the general loop of that
   kind: unchanged, and 3.7 times as fast as Tier 1, which steps
@@ -1308,6 +1311,23 @@ What remains at 16 KiB is about the pause's bookkeeping: the loop of
 Tier 1's shape without pauses ran at 863,000 cycles a MiB, this one at
 891,000, Tier 1 at 876,000. At 16 bytes it is the call: `chunk_in` is
 out of line, with its frame and saved registers.
+
+**With register states.** A plan with one scan state of its own and
+register states beside it runs the loop of the register states with the
+same built-in searches. Such plans are 1.5, 3.9 and 16.3 % of those
+admitted in CRS, ET Open and Snort; in Snort mostly line rules such as
+`(?ims)^HELP\s[^\n]{500}`, which wait for `\n`. Against the general loop
+with register states (`compiled_control_counted`, which now also feeds
+`tier2_gap_text` in 16-byte chunks):
+
+- **Over text, where the stream mostly scans:** 11 % faster in 16 KiB
+  chunks (`tier2_gap_text`, `tier3_gaps_text`), 6 % with `memclass`
+  (`tier3_rule_text`), 17 % in 16-byte chunks (`tier2_gap_text`). Over
+  Tier 2, the default engine there: 0.79 in 16 KiB chunks (was 0.90),
+  1.09 in 16-byte chunks (was 1.32).
+- **Where the time goes to the register states, to pauses or to one
+  `memchr` without a hit** (`gap_entered`, dense candidates, `*_once`):
+  unchanged.
 
 ## 13. Open questions
 

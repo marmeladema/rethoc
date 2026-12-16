@@ -51,10 +51,9 @@
 //! shared by a few states that every byte but a few keeps the stream
 //! among ([`scans_of`]): the start states of `\bfoo`.  Where such a byte
 //! turns out not to leave them (an `f` after a word byte), the scan goes
-//! on for the pairs of bytes that do ([`Pairs`]).  A plan whose only state
-//! that needs more than a table step is one scan state, not shared, runs
-//! a loop with that state's search built in ([`OnlyScan`]), as Tier 1
-//! builds in its prefilter's.
+//! on for the pairs of bytes that do ([`Pairs`]).  A plan with one scan
+//! state, not shared, runs a loop with that state's search built in
+//! ([`OnlyScan`]), as Tier 1 builds in its prefilter's.
 //!
 //! With counted scopes the states are the sets of active raw rows all the
 //! same, but the rows of the nodes inside a scope are not part of the
@@ -326,15 +325,13 @@ impl CompiledPlan {
         usize::from(self.scan_end - self.lone_end)
     }
 
-    /// The needles of the plan's one scan state, when it is the only
-    /// state that needs more than a table step: no other scan state, its
-    /// scan not shared, no register state.  (`scan_end` lies between
-    /// `lone_end` and `reg_end`, so is 3 too.)
+    /// The needles of the plan's one scan state, when it has no other
+    /// and its scan is not shared.  It may have register states.
     #[inline(always)]
     fn only_scan(&self) -> Option<&Needles> {
         // `first` and not `[0]`: no panic to prepare for in the caller,
         // which is the entry of every chunk.
-        if self.lone_end == 3 && self.reg_end == 3 {
+        if self.lone_end == 3 && self.scan_end == 3 {
             self.needles.first()
         } else {
             None
@@ -351,6 +348,14 @@ impl CompiledPlan {
             Needles::Range(..) => "memrange",
             Needles::Class(..) => "memclass",
             Needles::NotRange(..) | Needles::NotClass(..) => "not a scan state's",
+        })
+    }
+
+    /// The bytes [`only_scan`](Self::only_scan) looks for (tests).
+    #[cfg(test)]
+    pub(crate) fn only_scan_bytes(&self) -> Vec<u8> {
+        self.only_scan().map_or_else(Vec::new, |needles| {
+            (0..=255).filter(|&b| needles.has(b)).collect()
         })
     }
 
@@ -1242,11 +1247,11 @@ impl ScanSearch for AnyScan {
     }
 }
 
-/// The scan state of a plan that has no other state that needs more than
-/// a table step ([`CompiledPlan::only_scan`]): its search, built into the
-/// loop as Tier 1 builds in its prefilter's.  The loop then neither looks
-/// up needles nor branches on their kind, and as there is no other scan
-/// state, no scan is one of another state than the last.
+/// The one scan state of a plan, not shared ([`CompiledPlan::only_scan`]):
+/// its search, built into the loop as Tier 1 builds in its prefilter's.
+/// The loop then neither looks up needles nor branches on their kind, and
+/// as there is no other scan state, no scan is one of another state than
+/// the last.
 #[derive(Clone, Copy)]
 struct OnlyScan<F>(F);
 
@@ -2603,48 +2608,56 @@ impl CompiledStream {
         // The tests for register states and for shared scans are hoisted
         // out of the loop: a plan without them runs a loop that does not
         // know of them.  So is the search of a plan with one scan state,
-        // tested for only where there can be one.
+        // tested for only where there can be one: not with shared scans.
         match (
             plan.reg_end != plan.scan_end,
             plan.lone_end != plan.scan_end,
         ) {
             (false, false) => match plan.only_scan() {
-                Some(needles) => self.chunk_only_scan(plan, input, needles),
+                Some(needles) => self.chunk_only_scan::<false>(plan, input, needles),
                 None => self.chunk_in::<false, false, _>(plan, input, AnyScan),
             },
             (false, true) => self.chunk_in::<false, true, _>(plan, input, AnyScan),
-            (true, false) => self.chunk_in::<true, false, _>(plan, input, AnyScan),
+            (true, false) => match plan.only_scan() {
+                Some(needles) => self.chunk_only_scan::<true>(plan, input, needles),
+                None => self.chunk_in::<true, false, _>(plan, input, AnyScan),
+            },
             (true, true) => self.chunk_in::<true, true, _>(plan, input, AnyScan),
         }
     }
 
-    /// [`chunk_on`](Self::chunk_on) for a plan whose only state that needs
-    /// more than a table step is the scan state that looks for `needles`
-    /// ([`OnlyScan`]).
+    /// [`chunk_on`](Self::chunk_on) for a plan whose one scan state, not
+    /// shared, looks for `needles` ([`OnlyScan`]), with register states
+    /// (`COUNTED`) or without.
     #[inline(always)]
-    fn chunk_only_scan(&mut self, plan: &CompiledPlan, input: &[u8], needles: &Needles) {
+    fn chunk_only_scan<const COUNTED: bool>(
+        &mut self,
+        plan: &CompiledPlan,
+        input: &[u8],
+        needles: &Needles,
+    ) {
         match *needles {
-            Needles::Bytes([1, a, ..]) => self.chunk_in::<false, false, _>(
+            Needles::Bytes([1, a, ..]) => self.chunk_in::<COUNTED, false, _>(
                 plan,
                 input,
                 OnlyScan(move |h: &[u8]| memchr::memchr(a, h)),
             ),
-            Needles::Bytes([2, a, b, _]) => self.chunk_in::<false, false, _>(
+            Needles::Bytes([2, a, b, _]) => self.chunk_in::<COUNTED, false, _>(
                 plan,
                 input,
                 OnlyScan(move |h: &[u8]| memchr::memchr2(a, b, h)),
             ),
-            Needles::Bytes([_, a, b, c]) => self.chunk_in::<false, false, _>(
+            Needles::Bytes([_, a, b, c]) => self.chunk_in::<COUNTED, false, _>(
                 plan,
                 input,
                 OnlyScan(move |h: &[u8]| memchr::memchr3(a, b, c, h)),
             ),
-            Needles::Range(lo, hi) => self.chunk_in::<false, false, _>(
+            Needles::Range(lo, hi) => self.chunk_in::<COUNTED, false, _>(
                 plan,
                 input,
                 OnlyScan(move |h: &[u8]| memrange(lo, hi, h)),
             ),
-            Needles::Class(ref table, ..) => self.chunk_in::<false, false, _>(
+            Needles::Class(ref table, ..) => self.chunk_in::<COUNTED, false, _>(
                 plan,
                 input,
                 OnlyScan(move |h: &[u8]| memclass(table, h)),
@@ -2652,7 +2665,7 @@ impl CompiledStream {
             // Never the needles of a scan state, whose bytes are looked
             // for as they are: the loop that looks needles up takes any.
             Needles::NotRange(..) | Needles::NotClass(..) => {
-                self.chunk_in::<false, false, _>(plan, input, AnyScan);
+                self.chunk_in::<COUNTED, false, _>(plan, input, AnyScan);
             }
         }
     }

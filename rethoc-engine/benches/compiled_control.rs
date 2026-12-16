@@ -15,7 +15,9 @@
 //! each other before timing.  Building the table is timed apart, in the
 //! `compiled_control_build` group.  The `compiled_control_counted` group
 //! runs the counted fixtures of `reengage` with the engine selected by
-//! default (`auto`), the grouped NFA and the variant.
+//! default (`auto`), the grouped NFA and the variant, in 16 KiB chunks;
+//! the cases of [`CHUNKED_COUNTED`] also in 16-byte chunks, with `auto`
+//! and the variant.
 //!
 //! Run with: `cargo bench --bench compiled_control`
 //! One case: `cargo bench --bench compiled_control -- 'word/'`
@@ -41,6 +43,13 @@ const TEXT_SIZE: usize = 1024 * 1024;
 
 /// Cases timed at every chunk size.
 const CHUNKED: &[&str] = &["literal_sparse", "no_prefilter", "word", "aws_key_text"];
+
+/// Lengths of the streams of the `compiled_control_short` group.
+const SHORT: [usize; 2] = [64, 1500];
+
+/// Counted cases also timed in 16-byte chunks, where the cost of a call
+/// shows: a gap over text, with a scan state beside the register states.
+const CHUNKED_COUNTED: &[&str] = &["tier2_gap_text"];
 
 /// The key pattern the plan starts from: a long unrolled run.
 const AWS_KEY: &str = "((?:ASIA|AKIA|AROA|AIDA)([A-Z0-7]{16}))";
@@ -111,12 +120,22 @@ fn fixtures() -> Vec<Fixture> {
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         let mut memory = MatcherMemory::default();
         let expected = scan(Engine::Tier1, &mut memory, &regex, &input, 16 * 1024);
-        for engine in [Engine::Grouped, Engine::Compiled] {
-            for chunk in [1, 16 * 1024] {
+        // Every engine in chunks of every size timed, and on the prefixes
+        // of the short streams.
+        for engine in [Engine::Tier1, Engine::Grouped, Engine::Compiled] {
+            for chunk in [1, 16, 1500, 16 * 1024, usize::MAX] {
                 assert_eq!(
                     scan(engine, &mut memory, &regex, &input, chunk),
                     expected,
-                    "{name}"
+                    "{name} in chunks of {chunk}"
+                );
+            }
+            for size in SHORT {
+                let prefix = &input[..size];
+                assert_eq!(
+                    scan(engine, &mut memory, &regex, prefix, size),
+                    scan(Engine::Tier1, &mut memory, &regex, prefix, size),
+                    "{name} on {size} bytes"
                 );
             }
         }
@@ -150,8 +169,9 @@ fn fixtures() -> Vec<Fixture> {
     // states of a word boundary, over text.  (The stream's loop comes in
     // four kinds, with register states or without and with shared scans
     // or without; `control_tier1_no_prefilter_text` is of this kind too.
-    // A plan with neither whose only special state is one scan state has
-    // a loop of its own, with the search built in: the literal fixtures.)
+    // A plan with one scan state, not shared, runs the loop of its kind
+    // with the search built in, without register states or with: the
+    // literal fixtures here, `tier2_gap_text` among the counted ones.)
     let text = (reengage::Case::named("control_tier1_literal_text").haystack)(TEXT_SIZE);
     add("word_text", WORD, 32, text);
     // Two scan states, neither shared, without registers, over text: the
@@ -249,7 +269,7 @@ fn benchmarks(c: &mut Criterion) {
     group.warm_up_time(Duration::from_millis(300));
     group.measurement_time(Duration::from_secs(1));
     for f in &fixtures {
-        for size in [64usize, 1500] {
+        for size in SHORT {
             let input = &f.input[..size];
             group.throughput(Throughput::Bytes(size as u64));
             for (engine_name, engine) in [
@@ -347,31 +367,45 @@ fn benchmarks(c: &mut Criterion) {
             m.finish()
         };
         group.throughput(Throughput::Bytes(input.len() as u64));
-        group.bench_function(format!("{}/auto", name), |b| {
-            b.iter(|| {
-                let mut m = memory.matcher(&auto);
-                black_box(&input)
-                    .chunks(chunk)
-                    .for_each(|bytes| m.chunk(bytes));
-                black_box(m.finish())
-            })
-        });
+        // The 16 KiB cases keep their names without a size.
+        let mut sizes = vec![("", chunk)];
+        if CHUNKED_COUNTED.contains(&name) {
+            sizes.push(("16/", 16));
+        }
+        for &(label, size) in &sizes {
+            let mut m = memory.matcher(&auto);
+            input.chunks(size).for_each(|bytes| m.chunk(bytes));
+            assert_eq!(m.finish(), expected, "{name} in chunks of {size}");
+            group.bench_function(format!("{name}/{label}auto"), |b| {
+                b.iter(|| {
+                    let mut m = memory.matcher(&auto);
+                    black_box(&input)
+                        .chunks(size)
+                        .for_each(|bytes| m.chunk(bytes));
+                    black_box(m.finish())
+                })
+            });
+        }
         for (engine_name, engine) in [("grouped", Engine::Grouped), ("compiled", Engine::Compiled)]
         {
             if matches!(engine, Engine::Compiled) && admitted.is_err() {
                 continue;
             }
-            for size in [1, chunk] {
+            for size in std::iter::once(1).chain(sizes.iter().map(|&(_, size)| size)) {
                 assert_eq!(
                     scan(engine, &mut memory, &forced, input, size),
                     expected,
-                    "{}",
-                    name
+                    "{name} in chunks of {size}"
                 );
             }
-            group.bench_function(format!("{}/{engine_name}", name), |b| {
-                b.iter(|| black_box(scan(engine, &mut memory, &forced, black_box(input), chunk)))
-            });
+            for &(label, size) in &sizes {
+                if size != chunk && matches!(engine, Engine::Grouped) {
+                    continue;
+                }
+                group.bench_function(format!("{name}/{label}{engine_name}"), |b| {
+                    b.iter(|| black_box(scan(engine, &mut memory, &forced, black_box(input), size)))
+                });
+            }
         }
     }
     group.finish();
