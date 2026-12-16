@@ -51,7 +51,10 @@
 //! shared by a few states that every byte but a few keeps the stream
 //! among ([`scans_of`]): the start states of `\bfoo`.  Where such a byte
 //! turns out not to leave them (an `f` after a word byte), the scan goes
-//! on for the pairs of bytes that do ([`Pairs`]).
+//! on for the pairs of bytes that do ([`Pairs`]).  A plan whose only state
+//! that needs more than a table step is one scan state, not shared, runs
+//! a loop with that state's search built in ([`OnlyScan`]), as Tier 1
+//! builds in its prefilter's.
 //!
 //! With counted scopes the states are the sets of active raw rows all the
 //! same, but the rows of the nodes inside a scope are not part of the
@@ -321,6 +324,34 @@ impl CompiledPlan {
     /// Of the scan states, those that share their scan with other states.
     pub(crate) fn shared_scan_states(&self) -> usize {
         usize::from(self.scan_end - self.lone_end)
+    }
+
+    /// The needles of the plan's one scan state, when it is the only
+    /// state that needs more than a table step: no other scan state, its
+    /// scan not shared, no register state.  (`scan_end` lies between
+    /// `lone_end` and `reg_end`, so is 3 too.)
+    #[inline(always)]
+    fn only_scan(&self) -> Option<&Needles> {
+        // `first` and not `[0]`: no panic to prepare for in the caller,
+        // which is the entry of every chunk.
+        if self.lone_end == 3 && self.reg_end == 3 {
+            self.needles.first()
+        } else {
+            None
+        }
+    }
+
+    /// The search of [`only_scan`](Self::only_scan), by name (tests).
+    #[cfg(test)]
+    pub(crate) fn only_scan_search(&self) -> Option<&'static str> {
+        self.only_scan().map(|needles| match needles {
+            Needles::Bytes([1, ..]) => "memchr",
+            Needles::Bytes([2, ..]) => "memchr2",
+            Needles::Bytes(_) => "memchr3",
+            Needles::Range(..) => "memrange",
+            Needles::Class(..) => "memclass",
+            Needles::NotRange(..) | Needles::NotClass(..) => "not a scan state's",
+        })
     }
 
     /// Of the shared scans, those whose pairs are looked for as two
@@ -1187,6 +1218,43 @@ fn scan_arrays(
 #[inline(never)]
 fn needles_of(plan: &CompiledPlan, state: usize) -> &Needles {
     &plan.needles[state - 2]
+}
+
+/// How the loop of the scan states ([`CompiledStream::chunk_in`]) looks
+/// for the bytes that the scan state it is in waits for: with that
+/// state's needles ([`AnyScan`]), or with a search built into the loop
+/// ([`OnlyScan`]).
+trait ScanSearch: Copy {
+    /// The first of the bytes in `rest`, with a search built in; `None`
+    /// to look up the needles of the state.
+    fn built_in(self, rest: &[u8]) -> Option<Option<usize>>;
+}
+
+/// Any scan state of the plan: its needles, looked up when it is not the
+/// one searched last.
+#[derive(Clone, Copy)]
+struct AnyScan;
+
+impl ScanSearch for AnyScan {
+    #[inline(always)]
+    fn built_in(self, _: &[u8]) -> Option<Option<usize>> {
+        None
+    }
+}
+
+/// The scan state of a plan that has no other state that needs more than
+/// a table step ([`CompiledPlan::only_scan`]): its search, built into the
+/// loop as Tier 1 builds in its prefilter's.  The loop then neither looks
+/// up needles nor branches on their kind, and as there is no other scan
+/// state, no scan is one of another state than the last.
+#[derive(Clone, Copy)]
+struct OnlyScan<F>(F);
+
+impl<F: Fn(&[u8]) -> Option<usize> + Copy> ScanSearch for OnlyScan<F> {
+    #[inline(always)]
+    fn built_in(self, rest: &[u8]) -> Option<Option<usize>> {
+        Some((self.0)(rest))
+    }
 }
 
 impl fmt::Display for Needles {
@@ -2534,28 +2602,73 @@ impl CompiledStream {
         }
         // The tests for register states and for shared scans are hoisted
         // out of the loop: a plan without them runs a loop that does not
-        // know of them.
+        // know of them.  So is the search of a plan with one scan state,
+        // tested for only where there can be one.
         match (
             plan.reg_end != plan.scan_end,
             plan.lone_end != plan.scan_end,
         ) {
-            (false, false) => self.chunk_in::<false, false>(plan, input),
-            (false, true) => self.chunk_in::<false, true>(plan, input),
-            (true, false) => self.chunk_in::<true, false>(plan, input),
-            (true, true) => self.chunk_in::<true, true>(plan, input),
+            (false, false) => match plan.only_scan() {
+                Some(needles) => self.chunk_only_scan(plan, input, needles),
+                None => self.chunk_in::<false, false, _>(plan, input, AnyScan),
+            },
+            (false, true) => self.chunk_in::<false, true, _>(plan, input, AnyScan),
+            (true, false) => self.chunk_in::<true, false, _>(plan, input, AnyScan),
+            (true, true) => self.chunk_in::<true, true, _>(plan, input, AnyScan),
+        }
+    }
+
+    /// [`chunk_on`](Self::chunk_on) for a plan whose only state that needs
+    /// more than a table step is the scan state that looks for `needles`
+    /// ([`OnlyScan`]).
+    #[inline(always)]
+    fn chunk_only_scan(&mut self, plan: &CompiledPlan, input: &[u8], needles: &Needles) {
+        match *needles {
+            Needles::Bytes([1, a, ..]) => self.chunk_in::<false, false, _>(
+                plan,
+                input,
+                OnlyScan(move |h: &[u8]| memchr::memchr(a, h)),
+            ),
+            Needles::Bytes([2, a, b, _]) => self.chunk_in::<false, false, _>(
+                plan,
+                input,
+                OnlyScan(move |h: &[u8]| memchr::memchr2(a, b, h)),
+            ),
+            Needles::Bytes([_, a, b, c]) => self.chunk_in::<false, false, _>(
+                plan,
+                input,
+                OnlyScan(move |h: &[u8]| memchr::memchr3(a, b, c, h)),
+            ),
+            Needles::Range(lo, hi) => self.chunk_in::<false, false, _>(
+                plan,
+                input,
+                OnlyScan(move |h: &[u8]| memrange(lo, hi, h)),
+            ),
+            Needles::Class(ref table, ..) => self.chunk_in::<false, false, _>(
+                plan,
+                input,
+                OnlyScan(move |h: &[u8]| memclass(table, h)),
+            ),
+            // Never the needles of a scan state, whose bytes are looked
+            // for as they are: the loop that looks needles up takes any.
+            Needles::NotRange(..) | Needles::NotClass(..) => {
+                self.chunk_in::<false, false, _>(plan, input, AnyScan);
+            }
         }
     }
 
     /// [`chunk_on`](Self::chunk_on) for a plan with register states
-    /// (`COUNTED`) or without, with shared scans (`SHARED`) or without.
+    /// (`COUNTED`) or without, with shared scans (`SHARED`) or without,
+    /// and the scan states' bytes looked for by `search`.
     // Each a function of its own: inlined into one caller, the loops
     // share its registers, and the one without register states is slower
     // for the others' sake.
     #[inline(never)]
-    fn chunk_in<const COUNTED: bool, const SHARED: bool>(
+    fn chunk_in<const COUNTED: bool, const SHARED: bool, S: ScanSearch>(
         &mut self,
         plan: &CompiledPlan,
         input: &[u8],
+        search: S,
     ) {
         let (next, classes, shift) = (&*plan.next, &plan.classes, plan.shift);
         // States as the table holds them: shifted to their row's index.
@@ -2594,13 +2707,24 @@ impl CompiledStream {
                     // A scan state: before one of its bytes the stream
                     // only moves among the states that share the scan.
                     let mut close = SCAN_CLOSE;
-                    if at != scanned {
-                        scanned = at;
-                        needles = needles_of(plan, (at >> shift) as usize);
-                        close = SCAN_CLOSE_OTHER;
-                    }
                     let rest = &input[i..];
-                    let mut found = needles.find(rest).unwrap_or(rest.len());
+                    // The needles are looked up here, not in `AnyScan`:
+                    // written there, the same steps came out with the
+                    // blocks after the searches in another order, and a
+                    // plan with two scan states for a byte each was 3 %
+                    // slower.
+                    let found = match search.built_in(rest) {
+                        Some(found) => found,
+                        None => {
+                            if at != scanned {
+                                scanned = at;
+                                needles = needles_of(plan, (at >> shift) as usize);
+                                close = SCAN_CLOSE_OTHER;
+                            }
+                            needles.find(rest)
+                        }
+                    };
+                    let mut found = found.unwrap_or(rest.len());
                     if SHARED && at >= lone_end && found > 0 {
                         // A scan shared by several states: the last byte
                         // passed says which of them this is, and with the

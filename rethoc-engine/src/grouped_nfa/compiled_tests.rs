@@ -432,10 +432,19 @@ fn scan_states_agree_on_long_inputs() {
             "((?:ASIA|AKIA|AROA|AIDA)([A-Z0-7]{16}))",
             &[b"ASIKROD0123abcxyz", b"AKIASD", b"abcxyz"],
         ),
+        // One scan state and no other that needs more than a table step,
+        // for each search the loop of such a plan builds in: two bytes,
+        // three, a class and a range (one byte above).
+        (r"(?i)ab", &[b"xyzaAbB", b"aA", b"xyz"]),
+        (r"[xyz]\d", &[b"abcxyz09", b"x0", b"abc"]),
+        (r"ab|cd|ef|gh", &[b"zyxabcdefgh", b"aceg", b"zyx"]),
+        (r"[a-z]{3}\d", &[b"0123abz9", b"a0", b"012"]),
     ];
     // Unrolled and with counters kept: the second has register states
     // beside the scans.
     let (mut scanned, mut shared, mut both) = (0, 0, 0);
+    // The searches built into the loop of a plan with one scan state.
+    let mut only = std::collections::BTreeSet::new();
     for (&(pattern, alphabets), counted) in cases.iter().flat_map(|c| [(c, false), (c, true)]) {
         let re = if counted {
             compile_with(pattern, counters())
@@ -448,6 +457,7 @@ fn scan_states_agree_on_long_inputs() {
         scanned += usize::from(plan.scan_states() > 0);
         shared += usize::from(plan.shared_scan_states() > 0);
         both += usize::from(plan.shared_scan_states() > 0 && plan.register_states() > 0);
+        only.extend(plan.only_scan_search());
         let oracle = oracle(pattern);
         let mut rng = Rng(0x5eed ^ pattern.len() as u64);
         for alphabet in alphabets {
@@ -484,6 +494,11 @@ fn scan_states_agree_on_long_inputs() {
     assert!(scanned >= 30, "{scanned} plans have a scan state");
     assert!(shared >= 18, "{shared} plans have a shared scan");
     assert!(both >= 1, "{both} plans have a shared scan and registers");
+    assert_eq!(
+        only,
+        ["memchr", "memchr2", "memchr3", "memclass", "memrange"].into(),
+        "searches built into the loop of a plan with one scan state"
+    );
 }
 
 /// Pair scans run on this thread so far ([`PAIR_SCANS`]): a run made

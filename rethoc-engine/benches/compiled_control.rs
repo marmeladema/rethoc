@@ -51,6 +51,10 @@ const GAP: &str = "foo.{0,100}bar";
 /// A literal between word boundaries: its start states share a scan.
 const WORD: &str = r"\bfoobar\b";
 
+/// A parameter of a query: two scan states of their own, the start
+/// state's for `?`, then one for the `&` after it.
+const QUERY: &str = r"\?[^&]*&admin=";
+
 /// [`GAP`] after a word boundary: shared scans and registers.
 const WORD_GAP: &str = r"\bfoo.{0,100}bar";
 
@@ -145,10 +149,15 @@ fn fixtures() -> Vec<Fixture> {
     // Scans shared by several states, without registers: the two start
     // states of a word boundary, over text.  (The stream's loop comes in
     // four kinds, with register states or without and with shared scans
-    // or without; `control_tier1_no_prefilter_text` is of this kind too,
-    // the literal fixtures of the kind with neither.)
+    // or without; `control_tier1_no_prefilter_text` is of this kind too.
+    // A plan with neither whose only special state is one scan state has
+    // a loop of its own, with the search built in: the literal fixtures.)
     let text = (reengage::Case::named("control_tier1_literal_text").haystack)(TEXT_SIZE);
     add("word_text", WORD, 32, text);
+    // Two scan states, neither shared, without registers, over text: the
+    // loop of the kind with neither, its two searches taking turns.
+    let text = (reengage::Case::named("control_tier1_literal_text").haystack)(TEXT_SIZE);
+    add("query_text", QUERY, 32, text);
     // Two inputs that the rules for pausing a scan must not get wrong.
     // Lines of one width near the length of a pause: the byte looked for
     // comes right after each pause, and the next is a line away.
