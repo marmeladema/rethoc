@@ -94,8 +94,8 @@ enum TraceFrame {
 }
 
 /// Work item for the iterative `$`-gate epsilon trace
-/// (`trace_end_iterative`).  Same structure as `TraceFrame` but without
-/// `closure_result` or assertion context (simpler sub-graph).
+/// (`trace_end_iterative`).  Same structure as `TraceFrame`; the trace
+/// collects no consuming states (they block at end of input).
 enum TraceEndFrame {
     Visit(StateIdx),
     Unmark(usize),
@@ -590,7 +590,8 @@ impl Tier4DfaCache {
                             AssertKind::End => {
                                 // `$` gate: trace separately for
                                 // match-at-end paths.
-                                let sub_ops = self.trace_end_iterative(out, states);
+                                let sub_ops =
+                                    self.trace_end_iterative(out, states, at_start, prev_byte);
                                 if !sub_ops.is_empty() {
                                     is_match_at_end = true;
                                     self.closure_ops.extend(sub_ops);
@@ -732,9 +733,20 @@ impl Tier4DfaCache {
     /// Uses the same stack-based mark/unmark cycle detection as the
     /// main closure — see [`epsilon_closure_with_program`] for details.
     ///
+    /// The gate is evaluated at the position of the closure, so
+    /// `at_start` and `prev_byte` are that position's: a start assertion
+    /// after `$` passes at the end of an empty haystack (`^`) or after a
+    /// final `\n` (`(?m:^)`).
+    ///
     /// Returns the sub-program with `EmitMatch` rewritten to
     /// `EmitMatchAtEnd`.  Returns an empty vec if no Match is reachable.
-    fn trace_end_iterative(&mut self, start: StateIdx, states: &[State]) -> Vec<CounterOp> {
+    fn trace_end_iterative(
+        &mut self,
+        start: StateIdx,
+        states: &[State],
+        at_start: bool,
+        prev_byte: Option<u8>,
+    ) -> Vec<CounterOp> {
         for v in self.closure_end_visited.iter_mut() {
             *v = false;
         }
@@ -768,9 +780,23 @@ impl Tier4DfaCache {
                             self.closure_end_work.push(TraceEndFrame::Visit(out));
                         }
                         State::Assert { kind, out } => {
-                            // Inside a `$` gate, `$` itself is trivially
-                            // true.  `^` / `(?m:^)` cannot pass here.
-                            if kind == AssertKind::End {
+                            // Evaluated at the end of input, at the
+                            // closure's position: `$` passes, the start
+                            // assertions depend on what is behind it.
+                            let pass = match kind {
+                                AssertKind::End | AssertKind::Start | AssertKind::StartLF => {
+                                    kind.eval(at_start, true, prev_byte, None) == AssertEval::Pass
+                                }
+                                _ => {
+                                    debug_assert!(
+                                        false,
+                                        "unsupported assertion in tier 4 pattern: {:?}",
+                                        kind
+                                    );
+                                    false
+                                }
+                            };
+                            if pass {
                                 self.closure_end_work.push(TraceEndFrame::Unmark(i));
                                 self.closure_end_work.push(TraceEndFrame::Visit(out));
                             } else {

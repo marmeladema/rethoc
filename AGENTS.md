@@ -58,7 +58,7 @@ ineligible tier.
   with no assertion that looks ahead inside. **Known to be unsound**, to
   be redesigned rather than patched: `^` / `(?m:^)` inside a body
   (Bug 69, "What is left"), seeds when another counter breaks (the
-  `tier3-assert` sweep). Do not add eligibility rules to hide a Tier 3
+  `tier3-assert` sweep), a start assertion after `$` (Bug 83). Do not add eligibility rules to hide a Tier 3
   defect; record it (see below).
 - **4** — counter programs, nested repetitions.
 
