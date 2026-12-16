@@ -478,6 +478,12 @@ Added only where C3 or C5 measurements justify them.
   `memchr` against 21 for `memrange_pair` and 13 for `memclass_pair`
   over 1 MiB with no stop); the pairs take over after a stop that does
   not leave the states.
+
+  A plan whose only state that needs more than a table step is one
+  scan state, not shared, runs a loop of its own for each kind of
+  search, with the search built in as Tier 1 builds in its prefilter's:
+  no needles to look up, no dispatch on their kind (section 12, "One
+  scan state").
 - **Run.** A state whose only live register is the row r of a one-node
   body, and a set X of byte classes on which the transition is the single
   operation `Shift(r, r)` returning to the same state when the outcome is
@@ -1244,6 +1250,64 @@ loop. Whatever the form of the first value (bounds of the loop, or
 differently and keeps the place of a search on the stack across the
 call. The instructions are the same, and long chunks get 2 % slower
 (2 to 5 % on the text fixtures).
+
+### One scan state
+
+The plans whose only state that needs more than a table step is one
+scan state, not shared, are 31 to 40 % of those admitted at default
+compilation: 84 of 275 in CRS, 1,664 of 5,354 in ET Open, 249 of 624
+in Snort. In about four of five the scan is the start state's, waiting
+for the first byte of a match, and Tier 1 has a prefilter for the same
+bytes: `\.exe$`, `(?i)select`, `aws_key_text`. In the others it is a
+later state's, where Tier 1 has none: the `\n` after `(?m)^`, the
+delimiter of a `[^/]*` after an anchored prefix.
+
+For these plans the loop has the search built in, one instance for each
+kind (`memchr`, `memchr2`, `memchr3`, `memrange`, `memclass`). It
+neither looks up needles nor dispatches on their kind, and its pauses
+are those of the general loop. The general loops are unchanged, the
+same machine code. (A first version, with the needles looked up in a
+function of its own, placed the blocks after the searches in another
+order: a plan with two scan states for a byte each, `query_text`, was
+3 % slower.)
+
+Compiled control over Tier 1 warm on `aws_key_text` (cycles, perf
+probe):
+
+| Chunks | Before | One scan state |
+|---|---|---|
+| 16 KiB | 1.14 | 1.02 |
+| 16 bytes | 1.88 | 1.58 |
+| short stream, 64 bytes | 1.37 | 1.19 |
+
+On the bench, against the general loop:
+
+- **Fixtures of this shape:** 10 to 12 % faster in 16 KiB chunks
+  (`aws_key_text`, `control_tier1_literal_text`, `gap_text`, and
+  `lines_132`, whose scan is a later state's); 15 and 20 % in 16-byte
+  chunks (`aws_key_text`, `literal_sparse`); short streams 5 to 17 %
+  faster (`lf`, `end` and `endlf` 9 to 11 % at 64 bytes). Where the
+  bytes looked for are frequent and the scans pause (`literal_dense`,
+  `lf`, `end` in 16 KiB chunks), unchanged.
+- **Other plans:** unchanged. Their loops are the same machine code,
+  and only a plan without register states and shared scans tests at
+  each call for one scan state: one comparison (`no_prefilter` and
+  `word` in 1- and 16-byte chunks, 0 %). Tested before the tests for
+  register states and shared scans, it cost those two 3 to 6 % there.
+  `query_text`, two
+  scan states of their own over text, runs the general loop of that
+  kind: unchanged, and 3.7 times as fast as Tier 1, which steps
+  through the `[^&]*`.
+- **1-byte chunks:** 17 % slower on this shape, the dispatch on the
+  kind of search at every call (about 6 cycles of 35).
+- **`literal_sparse` in 16 KiB chunks and whole:** 1.5 and 4.4 % slower,
+  one `memchr` a chunk at 50 GB/s; the same loop measured 3.4 % faster
+  there in an earlier run.
+
+What remains at 16 KiB is about the pause's bookkeeping: the loop of
+Tier 1's shape without pauses ran at 863,000 cycles a MiB, this one at
+891,000, Tier 1 at 876,000. At 16 bytes it is the call: `chunk_in` is
+out of line, with its frame and saved registers.
 
 ## 13. Open questions
 
