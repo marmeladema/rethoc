@@ -42,7 +42,13 @@ const ASSERTION_SIZE: usize = 256 * 1024;
 const TEXT_SIZE: usize = 1024 * 1024;
 
 /// Cases timed at every chunk size.
-const CHUNKED: &[&str] = &["literal_sparse", "no_prefilter", "word", "aws_key_text"];
+const CHUNKED: &[&str] = &[
+    "literal_sparse",
+    "no_prefilter",
+    "word",
+    "aws_key_text",
+    "keywords_text",
+];
 
 /// Lengths of the streams of the `compiled_control_short` group.
 const SHORT: [usize; 2] = [64, 1500];
@@ -63,6 +69,11 @@ const WORD: &str = r"\bfoobar\b";
 /// A parameter of a query: two scan states of their own, the start
 /// state's for `?`, then one for the `&` after it.
 const QUERY: &str = r"\?[^&]*&admin=";
+
+/// Keywords, as CRS lists them: their first bytes are too many for a scan
+/// state to look for, so none scans.  The suffix keeps them from matching
+/// the text.
+const KEYWORDS: &str = "(?i)(?:get|post|head|options|connect|copy|delete|trace|patch)xyz";
 
 /// [`GAP`] after a word boundary: shared scans and registers.
 const WORD_GAP: &str = r"\bfoo.{0,100}bar";
@@ -178,6 +189,10 @@ fn fixtures() -> Vec<Fixture> {
     // loop of the kind with neither, its two searches taking turns.
     let text = (reengage::Case::named("control_tier1_literal_text").haystack)(TEXT_SIZE);
     add("query_text", QUERY, 32, text);
+    // No scan state, without registers, over text: every byte a table
+    // step.  (Tier 1 has a `memclass` prefilter for the first bytes.)
+    let text = (reengage::Case::named("control_tier1_literal_text").haystack)(TEXT_SIZE);
+    add("keywords_text", KEYWORDS, 32, text);
     // Two inputs that the rules for pausing a scan must not get wrong.
     // Lines of one width near the length of a pause: the byte looked for
     // comes right after each pause, and the next is a line away.
