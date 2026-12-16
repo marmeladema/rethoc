@@ -1,9 +1,10 @@
 # Loops without zero-width laps
 
-Status: proposed, not implemented. Written 2026-12-16 against `21d835a`.
-Step 1 (section 4) is the change to implement. Section 5 decides about
-the loops it leaves: reject them at engine level, or implement the full
-rule of sections 6 to 11.
+Status: step 1 (section 4) implemented; the decision of section 5 is
+open. Written 2026-12-16 against `21d835a`. Section 5 decides about the
+loops step 1 leaves: reject them at engine level, or implement the full
+rule of sections 6 to 11. The Tier 4 bug of section 12 is still open: it
+was not made a blocker for step 1.
 Verification record: [zero-width repeats](verification/zero-width-repeats.md),
 with both prototypes and the harnesses that measured them.
 
@@ -317,8 +318,10 @@ syntactic: `\b|\B` holds everywhere but is not detected, and
 `(?:\b|\B|a)+` becomes `(?:a+|\b|\B)`, still exact.
 
 Build the result with `collapse_repetition`, so nested quantifiers still
-collapse (`(?:(?:ab)+)*` to `(?:ab)*`), and `dedup_branches`; copy the
-greedy flag.
+collapse (`(?:(?:ab)+)*` to `(?:ab)*`); copy the greedy flag. `P+ | Z`
+needs no deduplication: the branches of `Z` are distinct branches of the
+optimized body, and none equals `P+`, which consumes. An enclosing
+alternation takes its branches into its chain like any other.
 
 | Written | Step 1 |
 |---|---|
@@ -392,22 +395,38 @@ grammar fuzz never produced such a pair.
 
 ### 4.4 Where
 
-`hir_optimize.rs`, `optimize_node`, `HirKind::Repetition` branch (line
-97): `without_zero_width_laps(rep.min, rep.max, rep.greedy, sub)` in place
-of `collapse_repetition(...)`, falling back to `collapse_repetition` when
-the rule does not apply. The module documentation lists it as
-transformation 6. It reuses `is_zero_width`, `matches_empty_everywhere`,
-`dedup_branches` and `collapse_repetition`, and adds:
+`hir_optimize.rs`, `HirOptimizer::rewrite_node`, `HirKind::Repetition`
+branch: `without_zero_width_laps(rep.min, rep.max, rep.greedy, sub)` in
+place of `collapse_repetition(...)`, falling back to `collapse_repetition`
+when the rule does not apply. `zero_width_laps` decides that by reference
+(`Some(Z holds everywhere)` when it applies); `HirOptimizer::analyze`
+calls it too, so that a loop the rule rewrites is never found optimal and
+moved as written (`test_analysis_agrees_with_full_rewrite`, with loops in
+`RULE_PATTERNS` and the zero-width grammar). The module documentation lists
+it as transformation 6. It reuses `is_zero_width`,
+`matches_empty_everywhere` and `collapse_repetition`, and adds:
 
 `has_zero_width_path`: `Empty`, `Look`: true. `Literal`: only if empty.
 `Class`: false (an empty class never matches and has no zero-width path).
 `Capture`: its sub. `Concat`: all parts. `Alternation`: any. `Repetition`:
-`min == 0` or its sub. This is exactly "`z` is not none" (3.1). Do not use
-`properties().minimum_len() == Some(0)`: regex-syntax gives `None` for a
-repetition of a never-matching class even with `min == 0`, which has a
-zero-width path in the NFA. Called on the body and its branches at each
-unbounded repetition, it costs `O(depth × size)` under regex-syntax's nest
-limit (250).
+`min == 0` or its sub. This is exactly "`z` is not none" (3.1).
+`properties().minimum_len() == Some(0)` alone is not enough: regex-syntax
+gives `None` for a repetition of a never-matching class even with
+`min == 0`, which has a zero-width path in the NFA. But `None` only comes
+from a never-matching class below, through every kind of node, and where
+the length is `Some` it is 0 exactly when such a path exists. So the
+implementation reads the cached length and walks only where it is `None`:
+O(1) per call, except below a never-matching class, where the walk costs
+`O(depth × size)` under regex-syntax's nest limit (250). A test checks it
+against the plain walk on every node of a grammar with never-matching
+classes.
+
+`P+ | Z` is an alternation that only the rule exposes: in a loop of loops
+(`(?:Z_2|b|(?:Z_1|a)+)+`), each level takes the branches of the `Z`s
+below it into its chain again, `O(size × depth)`, the cost the alternation
+chains of `HirOptimizer` leave for any alternation a rule exposes. 80
+levels of 1,000-member zero-width runs (a 1.4 MB pattern) take 135 ms,
+against 66 ms to optimize the result again, where the rule does not fire.
 
 The prototype (`small-rule.patch` in the record) is 70 lines. Its
 `SMALL_RULE` toggle exists for the harnesses only: do not copy it.
@@ -461,10 +480,14 @@ test's alphabet) and the same engines as the original today (record).
   `test_zero_width_rewrites_match_the_oracle` (the regex crate on the
   pattern and its optimized form) and `test_zero_width_rewrites_on_every_engine`
   (`lib.rs:17195`, every engine). Add wraps that reach the rule:
-  `(?:{}|a)*`, `(?:{}|a)+`, `(?:{}|a?)+`, `(?:{}|a){2,}`,
-  `(?:{}|a{0,2}|b)*`. regex-syntax prints a repetition of a repetition
-  without a group (`(?:a{1,2})*` as `a{1,2}*`, `(?:X+)?` as the lazy
-  `X+?`), so the oracle test must wrap it before parsing the printed form.
+  `(?:{}|a)*`, `(?:{}|a)+`, `(?:{}|a?)+`, `(?:{}|a{0,2})+`, `(?:{}|a){2,}`,
+  `(?:{}|a{0,2}|b)*`, each next to a basic item or an atom (the full
+  pairwise product of the other wraps would triple the tests' time).
+  regex-syntax prints a repetition of a repetition without a group
+  (`(?:a{1,2})*` as `a{1,2}*`); the regex crate reads that stacked form as
+  meant. Only `?` after a repetition would be misread (`(?:X+)?` printed
+  as the lazy `X+?`), and step 1 makes no such form: `?` over its loop
+  collapses to `*`.
 - No engine lost: the rule has no switch, so there is no permanent A/B
   test. Run the record's A/B harness on the implementation with a local,
   uncommitted toggle, both seeds, and compare with the record.
