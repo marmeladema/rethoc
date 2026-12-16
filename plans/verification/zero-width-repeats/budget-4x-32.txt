@@ -1,0 +1,64 @@
+3000 generated; NFA changed by the rewrite: default 348, counters kept 580, counters kept + decomposed 580
+tier 0 of every changed build agrees with the regex crate; other engines: 41841072 runs (whole and split in two)
+  default: zero-width cycle rejections 373 -> 35; NFA states over changed patterns 231584 -> 243360
+  counters kept: zero-width cycle rejections 474 -> 22; NFA states over changed patterns 313376 -> 354368
+  counters kept, decomposed: zero-width cycle rejections 491 -> 27; NFA states over changed patterns 336768 -> 362624
+  compile errors: 0 new, 0 gone
+  engine bugs (tier 0 right, the engine wrong), patterns per engine and status:
+    3: not eligible without the rewrite: 15
+      counters kept: (?:(?:(?:$|^)|(?: |(?m:$))|(?:|b|\b))){2,4}(?:(?:(?:\B|[a ]|\b{end})|(?:$){2,}|(?:b){0,3})|[a ]|(?:(?:|)|(?:(?m:$)){0,3}|(?:|\b{end}|\b{end})))$(?m:$)$(?m:^)$\b(?m:^) on "" (split 0): got true, want false
+      counters kept, decomposed: (?:(?:(?:$|^)|(?: |(?m:$))|(?:|b|\b))){2,4}(?:(?:(?:\B|[a ]|\b{end})|(?:$){2,}|(?:b){0,3})|[a ]|(?:(?:|)|(?:(?m:$)){0,3}|(?:|\b{end}|\b{end})))$(?m:$)$(?m:^)$\b(?m:^) on "" (split 0): got true, want false
+      counters kept: (?: )+$\B(?:(?:^| )(?:(?m:$))*){1,2} on " " (split 1): got true, want false
+      counters kept, decomposed: (?: )+$\B(?:(?:^| )(?:(?m:$))*){1,2} on " " (split 1): got true, want false
+    3: same wrong answer without the rewrite: 3
+      counters kept: (?:(?:|$|(?m:$))(?:a|\b)(?:\B|(?m:^)|(?m:$)))+(?:(?:(?:\b{end}){0,3}|(?:^|$)|(?:b){2,})|\b{start}(?m:^)(?m:^)a(?:[a ]){1,2}|(?:(?:b){0,}){0,}) on "a " (split 2): got false, want true
+      counters kept, decomposed: (?:(?:|$|(?m:$))(?:a|\b)(?:\B|(?m:^)|(?m:$)))+(?:(?:(?:\b{end}){0,3}|(?:^|$)|(?:b){2,})|\b{start}(?m:^)(?m:^)a(?:[a ]){1,2}|(?:(?:b){0,}){0,}) on "a " (split 2): got false, want true
+      counters kept: (?:(?:b|a|)(?:\b{start}|\B)){1,}b(?:b(?m:^)){2,}(?:\b\b{start}[a ]|\b{end}|(?:){3,4}) on "bbb" (split 3): got true, want false
+    4: not eligible without the rewrite: 2
+      counters kept: (?:(?:(?:b|^)){0,3}){3,3}(?:$(?m:^)){1,3}(?:^|b) on "" (split 0): got false, want true
+      counters kept, decomposed: (?:(?:(?:b|^)){0,3}){3,3}(?:$(?m:^)){1,3}(?:^|b) on "" (split 0): got false, want true
+    auto (tier4): RIGHT without the rewrite: 2
+      counters kept: (?:(?:(?:b|^)){0,3}){3,3}(?:$(?m:^)){1,3}(?:^|b) on "" (split 0): got false, want true
+      counters kept, decomposed: (?:(?:(?:b|^)){0,3}){3,3}(?:$(?m:^)){1,3}(?:^|b) on "" (split 0): got false, want true
+  engines lost: {}
+  engines gained: {"counters kept compiled": 467, "counters kept grouped": 936, "counters kept tier1": 16, "counters kept tier2": 101, "counters kept tier3": 137, "counters kept tier4": 85, "counters kept, decomposed compiled": 472, "counters kept, decomposed grouped": 946, "counters kept, decomposed tier1": 9, "counters kept, decomposed tier2": 92, "counters kept, decomposed tier3": 129, "counters kept, decomposed tier4": 81, "default compiled": 341, "default grouped": 682, "default tier1": 64, "default tier2": 1, "default tier3": 10, "default tier4": 9}
+    STILL ZERO-WIDTH (default): (?:(?:(?:[a ]|$)^(?m:^)(?m:^)^\b{end})+){2,4}
+    STILL ZERO-WIDTH (counters kept): (?:(?:(?:[a ]|$)^(?m:^)(?m:^)^\b{end})+){2,4}
+    STILL ZERO-WIDTH (counters kept, decomposed): (?:(?:(?:[a ]|$)^(?m:^)(?m:^)^\b{end})+){2,4}
+    STILL ZERO-WIDTH (default): (?:(?:(?:(?:\B){3,}|\b{start} a|(?m:$))|\b(?:(?m:^)|$))){3,3}
+    STILL ZERO-WIDTH (counters kept): (?:(?:(?:(?:\B){3,}|\b{start} a|(?m:$))|\b(?:(?m:^)|$))){3,3}
+    STILL ZERO-WIDTH (counters kept, decomposed): (?:(?:(?:(?:\B){3,}|\b{start} a|(?m:$))|\b(?:(?m:^)|$))){3,3}
+    STILL ZERO-WIDTH (default): (?:(?:(?:b|(?:a|$|\b{start}))|\b{end}|(?:\b{start}|\b{end}a))){3,3}
+    STILL ZERO-WIDTH (counters kept): (?:(?:(?:b|(?:a|$|\b{start}))|\b{end}|(?:\b{start}|\b{end}a))){3,3}
+    STILL ZERO-WIDTH (counters kept, decomposed): (?:(?:(?:b|(?:a|$|\b{start}))|\b{end}|(?:\b{start}|\b{end}a))){3,3}
+    STILL ZERO-WIDTH (counters kept): (?:(?:(?:$){0,}| )\B(?m:^)){3,3}
+    STILL ZERO-WIDTH (counters kept, decomposed): (?:(?:(?:$){0,}| )\B(?m:^)){3,3}
+    STILL ZERO-WIDTH (default): (?:(?:$|\B)(?:^){3,4}(?:(?:(?m:^)|\b{end})|(?:\B|a)|(?:b){0,})(?:(?:\b{start}){4,5}|(?:|| )|[a ])){2,3}
+    STILL ZERO-WIDTH (counters kept): (?:(?:$|\B)(?:^){3,4}(?:(?:(?m:^)|\b{end})|(?:\B|a)|(?:b){0,})(?:(?:\b{start}){4,5}|(?:|| )|[a ])){2,3}
+    STILL ZERO-WIDTH (counters kept, decomposed): (?:(?:$|\B)(?:^){3,4}(?:(?:(?m:^)|\b{end})|(?:\B|a)|(?:b){0,})(?:(?:\b{start}){4,5}|(?:|| )|[a ])){2,3}
+    STILL ZERO-WIDTH (default): (?:(?:(?: |\b{end})(?:^){1,2}){2,}){1,}
+    STILL ZERO-WIDTH (counters kept): (?:(?:(?: |\b{end})(?:^){1,2}){2,}){1,}
+    STILL ZERO-WIDTH (counters kept, decomposed): (?:(?:(?: |\b{end})(?:^){1,2}){2,}){1,}
+    STILL ZERO-WIDTH (counters kept): (?:(?:(?:\b{start}|\b)|(?:(?:\B|[a ]|b))?)|(?:a|(?:(?:\b{start}|\b{end}|a)){3,}|b)|(?:(?: |[a ]|\b)){4,5}(?:(?m:$)|(?:(?m:$)|$)|(?:^|\b{end}|[a ])))
+    STILL ZERO-WIDTH (counters kept, decomposed): (?:(?:(?:\b{start}|\b)|(?:(?:\B|[a ]|b))?)|(?:a|(?:(?:\b{start}|\b{end}|a)){3,}|b)|(?:(?: |[a ]|\b)){4,5}(?:(?m:$)|(?:(?m:$)|$)|(?:^|\b{end}|[a ])))
+    STILL ZERO-WIDTH (default): (?:(?:(?:(?:\b{start}|[a ])){4,5}|(?:(?:[a ]){0,}|^))){3,3}
+    STILL ZERO-WIDTH (default): (?:(?:(?:\b{start}|[a ])|\b)(?:(?:(?m:$)|\b{start}))+(?:(?:\b{start}|(?m:$))|(?:\B|[a ]|$)|(?:a){3,3})){3,4}
+    STILL ZERO-WIDTH (default): (?:\b(?:\B (?m:$)|(?:b|(?m:^)))(?:^b){0,2}){2,3}
+    STILL ZERO-WIDTH (counters kept): (?:(?:\B[a ]\b{end}\B|\b|\b)){3,3}
+    STILL ZERO-WIDTH (counters kept, decomposed): (?:(?:\B[a ]\b{end}\B|\b|\b)){3,3}
+    STILL ZERO-WIDTH (default): (?:(?:(?: ){2,4}|\B)(?:\B)+){4,5}
+    STILL ZERO-WIDTH (default): (?:(?:\b{end}(?:[a ])?(?m:$)){2,3}){3,3}
+    STILL ZERO-WIDTH (counters kept, decomposed): (?:(?:(?:$|(?m:$)|[a ])){2,}){3,3}
+    STILL ZERO-WIDTH (default): (?:(?:(?:(?:$|$|b)){2,}){2,4})+
+    STILL ZERO-WIDTH (counters kept, decomposed): (?:(?:(?:(?:$|$|b)){2,}){2,4})+
+    STILL ZERO-WIDTH (counters kept): (?:(?:[a ]|$)^(?:(?:\B){2,3}){4,5}){3,3}
+    STILL ZERO-WIDTH (counters kept, decomposed): (?:(?:[a ]|$)^(?:(?:\B){2,3}){4,5}){3,3}
+    STILL ZERO-WIDTH (default): (?:(?:(?:a|\B)){3,3}(?:\B|(?m:^))\b\b\b){0,3}
+    STILL ZERO-WIDTH (default): (?m:^)(?:(?:(?: ){3,}|a)|(?:(?:a){2,3}|b))(?:(?:(?:\B|$| )){3,}){3,}
+    STILL ZERO-WIDTH (default): (?:(?:(?:(?m:$)[a ]|(?:[a ]|(?m:$)|\B))){3,4}){2,4}
+    STILL ZERO-WIDTH (default): (?:(?:b|\B|\b{start})(?:(?m:^)| | )(?:(?:\b|\B)){3,}(?: |(?: )*|\b{end}(?m:^))){2,4}
+    STILL ZERO-WIDTH (counters kept): (?:(?:b|\B|\b{start})(?:(?m:^)| | )(?:(?:\b|\B)){3,}(?: |(?: )*|\b{end}(?m:^))){2,4}
+    STILL ZERO-WIDTH (counters kept, decomposed): (?:(?:b|\B|\b{start})(?:(?m:^)| | )(?:(?:\b|\B)){3,}(?: |(?: )*|\b{end}(?m:^))){2,4}
+    STILL ZERO-WIDTH (counters kept): (?:(?:^|b|$ )){4,5}(?:(?:$|\b{start})|(?:a|$|^)(?:a|))
+    STILL ZERO-WIDTH (counters kept, decomposed): (?:(?:^|b|$ )){4,5}(?:(?:$|\b{start})|(?:a|$|^)(?:a|))
+    STILL ZERO-WIDTH (default): (?:(?:\b){4,5}(?:(?:|\b{end})|(?: |(?m:^)|\B))(?: |(?:\b{end}){3,3}|(?:(?m:$)| |\b{end}))){3,3}

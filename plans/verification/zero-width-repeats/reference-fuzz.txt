@@ -1,0 +1,43 @@
+fuzz (compact form): 7013 generated, 3000 rewritten, all equal to the original in 20 contexts on 3906 haystacks; invariant holds
+  counters kept: 1110 originals rejected for a zero-width cycle, 0 rewritten; compiled control checked on 2650
+  size (HIR nodes) ratio: median 0.87, p90 1.59, max 8.57
+  over budget, left as they were: 32 (11 of them with a zero-width cycle, counters kept); patterns that no longer compile: 0
+  worst: 7 nodes -> 60: (?:(?:(?:(?:^|b)|(?:(?m:$)|\b{end}))){2,4}){2,}
+    -> (?:(?:b{2,4}|(?:b(?:\A|(?m:$)|(?-u:\b{end}))b?)|(?:(?:\A|(?m:$)|(?-u:\b{end}))b)){2,}|(?:(?:b{2,4}|(?:b(?:\A|(?m:$)|(?-u:\b{end}))b?)|(?:(?:\A|(?m:$)|(?-u:\b{end}))b))?(?:\A|(?m:$)|(?-u:\b{end}))(?:b{2,4}|(?:b(?:\A|(?m:$)|(?-u:\b{end}))b?)|(?:(?:\A|(?m:$)|(?-u:\b{end}))b))?))
+  engines lost (config, engine: patterns): ["default tier1: 12"]
+  engines gained (config, engine: patterns): ["default compiled: 852", "default grouped: 1704", "default tier1: 159", "default tier2: 1", "default tier3: 24", "default tier4: 24", "counters kept compiled: 1141", "counters kept grouped: 2286", "counters kept tier1: 40", "counters kept tier2: 253", "counters kept tier3: 327", "counters kept tier4: 204"]
+    LOST tier1 (None): (?:(?:(?:\b{end}|b) |\b{start}[a ][a ](?m:$)|(?:(?:\b){0,3})*)){1,3} -> (?:(?:b )|(?:(?-u:\b{end}) )|(?:(?-u:\b{start})(?-u:[\x20a])(?-u:[\x20a])(?m:$))){0,3}
+    LOST tier1 (None): (?:(?:\Bb\b{start}\B\b)+|(?:(?:(?m:^)|a)^\b{end}(?: |\b{start})){1,3}|(?:^(?:\b{start}){2,3}(?:)+)?) -> (?:(?:(?-u:\B)b(?-u:\b{start})(?-u:\B)(?-u:\b))+|(?:(?:a\A(?-u:\b{end})(?: |(?-u:\b{start})))|(?:(?m:^)\A(?-u:\b{end}) )){1,3}|(?:(?m:^)\A(?-u:\b{end})(?-u:\b{start}))|(?:))
+    LOST tier1 (None): (?:(?:[a ]|\b)(?: ){0,2}\b){2,4}(?:(?:^)?(?:a|\b|\B)){1,2} -> (?:(?:(?:(?:(?-u:[\x20a]) {0,2}(?-u:\b))|(?:(?-u:\b) {1,2}(?-u:\b))){2,4}|(?:(?:(?:(?-u:[\x20a]) {0,2}(?-u:\b))|(?:(?-u:\b) {1,2}(?-u:\b)))?(?-u:\b)(?-u:\b)(?:(?:(?-u:[\x20a]) {0,2}(?-u:\b))|(?:(?-u:\b) {1,2}(?-u:\b)))?))(?:
+    LOST tier1 (None): (?:(?:(?:(?:(?m:$)|[a ])){3,3}){3,3}|(?:|\B|$)b(?: |\B)| (?m:^) (?m:$)) -> (?:(?:(?-u:[\x20a]){3}|(?:(?m:$)(?-u:[\x20a]){1,2})|(?:(?-u:[\x20a])(?m:$)(?-u:[\x20a])?)|(?:(?-u:[\x20a]){2}(?m:$))){3}|(?:(?m:$)(?:(?-u:[\x20a]){3}|(?:(?m:$)(?-u:[\x20a]){1,2})|(?:(?-u:[\x20a])(?m:$)(?-u:[\x20
+    LOST tier1 (None): (?:(?:a(?:(?m:$)|$)$)*){4,5} -> ((?:a(?:(?m:$)|\z)\z)+){0,5}
+    LOST tier1 (None): (?:(?:(?:^|a)){3,3}){1,2}$ -> (?:(?:(?:a{3}|(?:\Aa{1,2})|(?:a\Aa?)|(?:a{2}\A)){1,2}|\A)\z)
+    LOST tier1 (None): (?:\b{end}(?:a|(?m:$)|(?:a){0,})(?:(?:){2,4}|\b{start}\B\b|(?: |[a ]))){0,2} -> (?:(?-u:\b{end})(?:(?:(?:a|a+)(?:(?:)|(?:(?-u:\b{start})(?-u:\B)(?-u:\b))| |(?-u:[\x20a])))|(?:(?:(?m:$)|(?:))(?: |(?-u:[\x20a]))))){0,2}
+    LOST tier1 (None): (?:(?:$|[a ])(?:(?:a){1,2}){0,}){2,4} -> (?:(?:(?:(?-u:[\x20a])(a{1,2})*)|(?:\z(a{1,2})+)){2,4}|(?:(?:(?:(?-u:[\x20a])(a{1,2})*)|(?:\z(a{1,2})+))?\z(?:(?:(?-u:[\x20a])(a{1,2})*)|(?:\z(a{1,2})+))?))
+    LOST tier1 (None): (?:(?:(?:\b{end}|a|^)(?:(?m:^)|a| )){3,}|(?:[a ]\B\B|(?:(?:(?m:^))?){3,4})|(?:a| (?m:$)$(?:(?m:^)){0,3})) -> (?:(?:(?:a(?:(?m:^)|a| ))|(?:(?:(?-u:\b{end})|\A)[ a])){3,}|(?:(?:(?:a(?:(?m:^)|a| ))|(?:(?:(?-u:\b{end})|\A)[ a])){0,2}(?:(?-u:\b{end})|\A)(?m:^)(?:(?:a(?:(?m:^)|a| ))|(?:(?:(?
+    LOST tier1 (None): (?:(?:(?:  |b|[a ])){3,}|(?:$|^)(?:b){0,} \b{start}|(?:(?:(?:\B|a)){2,3}){2,3}) -> (?:(?:(?:  )|b|(?-u:[\x20a])){3,}|(?:(?:\z|\A)b* (?-u:\b{start}))|(?:a{2,3}|(?:a(?-u:\B)a?)|(?:(?-u:\B)a)){2,3}|(?:(?:a{2,3}|(?:a(?-u:\B)a?)|(?:(?-u:\B)a))?(?-u:\B)(?:a{2,3}|(?:a(?-u:\B)a?)|(?:(?-u:\B)a)
+    LOST tier1 (None): (?:\b{start}){3,4}(?:(?:(?:\b{end}|b)){2,}){3,4}$ -> (?:(?-u:\b{start})(?:(?:b{2,}|(?:b(?-u:\b{end})b?)|(?:(?-u:\b{end})b)){3,4}|(?:(?:b{2,}|(?:b(?-u:\b{end})b?)|(?:(?-u:\b{end})b)){0,2}(?-u:\b{end})(?:b{2,}|(?:b(?-u:\b{end})b?)|(?:(?-u:\b{end})b)){0,2}))\z)
+    LOST tier1 (None): (?:(?m:^)(?:[a ]|$|$)(?:){2,3}(?:\b{start}|[a ]|b)){1,3} -> (?:(?:(?m:^)(?:(?:(?-u:[\x20a])(?:(?-u:\b{start})|(?-u:[\x20a])|b))|(?:(?:\z|\z)(?:(?-u:[\x20a])|b)))){1,3}|(?:(?m:^)(?:\z|\z)(?-u:\b{start})))
+fuzz (union form): 7154 generated, 3000 rewritten, all equal to the original in 20 contexts on 3906 haystacks; invariant holds
+  counters kept: 1146 originals rejected for a zero-width cycle, 0 rewritten; compiled control checked on 2610
+  size (HIR nodes) ratio: median 0.86, p90 1.84, max 7.22
+  over budget, left as they were: 50 (18 of them with a zero-width cycle, counters kept); patterns that no longer compile: 0
+  worst: 9 nodes -> 65: (?:(?:(?:(?:$| )|(?:[a ]|$|a))|(?:[a ]){3,3})){4,5}
+    -> (?:(?: |(?-u:[\x20a])|a|(?-u:[\x20a]){3}){4,5}|(?:(?:\z|\z)(?: |(?-u:[\x20a])|a|(?-u:[\x20a]){3}){0,3})|(?:(?: |(?-u:[\x20a])|a|(?-u:[\x20a]){3})(?:\z|\z)(?: |(?-u:[\x20a])|a|(?-u:[\x20a]){3}){0,2})|(?:(?: |(?-u:[\x20a])|a|(?-u:[\x20a]){3}){2}(?:\z|\z)(?: |(?-u:[\x20a])|a|(?-u:[\x20a]){3})?)|(?:(?: |(?-u:[\x20a])|a|(?-u:[\x20a]){3}){3}(?:\z|\z)))
+  engines lost (config, engine: patterns): ["default tier1: 10", "counters kept tier2: 1"]
+  engines gained (config, engine: patterns): ["default compiled: 852", "default grouped: 1704", "default tier1: 182", "default tier2: 2", "default tier3: 34", "default tier4: 28", "counters kept compiled: 1172", "counters kept grouped: 2348", "counters kept tier1: 39", "counters kept tier2: 279", "counters kept tier3: 398", "counters kept tier4: 227"]
+    LOST tier1 (None): (?:(?:|b)$\B(?:\b{end})*(?:b|(?m:$))(?:^| )){1,3} -> (?:(?:(?:b\z(?-u:\B)(?:b|(?m:$))(?:\A| ))|(?:\z(?-u:\B)b(?:\A| ))|(?:\z(?-u:\B)(?m:$) )){1,3}|(?:\z(?-u:\B)(?m:$)\A))
+    LOST tier1 (None): (?:(?:(?:(?:b|^|^)){3,3}){2,3}|\B\b{start}a$(?:\b{start}){2,}(?:(?m:^))?^[a ]\b{start}\b|(?:\b[a ]||(?:b){0,})(?:(?m:$)a){0,3}(?:$){3,}) -> (?:(?:b{3}|(?:(?:\A|\A)b{1,2})|(?:b(?:\A|\A)b?)|(?:b{2}(?:\A|\A))){2,3}|(?:(?:\A|\A)(?:b{3}|(?:(?:\A|\A)b{1,2})|(?:b(?:\A|\A)b?)|(?:b{2}(?:\A|\A))
+    LOST tier1 (None): (?:(?:(?:(?:(?m:$))+){1,})*|(?:(?:(?:b|^)){3,3}){1,3}|(?:^\b\b{end}){3,4}) -> (?:(?:)|(?:b{3}|(?:\Ab{1,2})|(?:b\Ab?)|(?:b{2}\A)){1,3}|\A|(?:\A(?-u:\b)(?-u:\b{end})))
+    LOST tier1 (None): (?:(?:(?: |[a ])|(?m:$)(?m:^)\B)(?:(?:b){0,3}|(?:\b|\b))){1,2} -> (?:(?:(?:(?: |(?-u:[\x20a]))(?:b{0,3}|(?-u:\b)|(?-u:\b)))|(?:(?m:$)(?m:^)(?-u:\B)b{1,3})){1,2}|(?:(?m:$)(?m:^)(?-u:\B)(?:(?:)|(?-u:\b)|(?-u:\b))))
+    LOST tier1 (None): (?:(?:(?:\b{end}|a)){3,3}(?:(?:$){1,}){4,5}\b{end}\B(?:\B|b)){1,2} -> (?:(?:(?:(?:a{3}|(?:(?-u:\b{end})a{1,2})|(?:a(?-u:\b{end})a?)|(?:a{2}(?-u:\b{end})))\z(?-u:\b{end})(?-u:\B)(?:(?-u:\B)|b))|(?:(?-u:\b{end})\z(?-u:\b{end})(?-u:\B)b)){1,2}|(?:(?-u:\b{end})\z(?-u:\b{end})(?-u:\B)(?-u:\
+    LOST tier1 (None): (?:(?:[a ]|\B|(?:\b{end}){4,5})(?:\b{start} |(?:\b{end}){2,3})){1,3} -> (?:(?:(?:(?-u:[\x20a])(?:(?:(?-u:\b{start}) )|(?-u:\b{end})))|(?:(?:(?-u:\B)|(?-u:\b{end}))(?-u:\b{start}) )){1,3}|(?:(?:(?-u:\B)|(?-u:\b{end}))(?-u:\b{end})))
+    LOST tier1 (None): (?:(?:\b{end}|(?:(?: |(?m:$)|(?m:$))){3,4})){0,2} -> (?: {3,4}|(?:(?:(?m:$)|(?m:$)) {1,2})|(?: (?:(?m:$)|(?m:$)) ?)|(?: {2}(?:(?m:$)|(?m:$)))){0,2}
+    LOST tier1 (None): (?:(?: |\B|b[a ]^)(?:(?:b){2,3}|(?:||(?m:^)))){1,2} -> (?:(?:(?:(?: |(?:b(?-u:[\x20a])\A))(?:b{2,3}|(?:)|(?:)|(?m:^)))|(?:(?-u:\B)b{2,3})){1,2}|(?:(?-u:\B)(?:(?:)|(?:)|(?m:^))))
+    LOST tier2 (Some(0)): (?:(?:\B| |(?m:$))(?:[a ]){0,3}(?:(?:){3,4}| )(?:\b{start}){0,2}(?:$){0,2})? -> (?:(?: (?-u:[\x20a]){0,3}(?:(?:)| ))|(?:(?:(?-u:\B)|(?m:$))(?-u:[\x20a]){1,3}(?:(?:)| ))|(?:(?:(?-u:\B)|(?m:$)) ))?
+    LOST tier1 (None): (?:(?:\b{start}|b)(?: ){0,}^(?m:^)){0,3} (?:\b|(?:[a ]|(?m:^)|a)(?:(?m:^)|(?m:$)|[a ])|(?:|\b{start})) -> (?:(?:(?:b *\A(?m:^))|(?:(?-u:\b{start}) +\A(?m:^))){0,3} (?:(?-u:\b)|(?:(?:(?-u:[\x20a])|(?m:^)|a)(?:(?m:^)|(?m:$)|(?-u:[\x20a])))|(?:)|(?-u:\b{start})))
+    LOST tier1 (None): (?:(?:|(?:$){3,})(?:(?:|\b{end})){0,}(?:(?: |$)){3,3}){0,2} -> (?:(?:(?:)|\z)(?: {3}|(?:\z {1,2})|(?: \z ?)|(?: {2}\z))){0,2}
+
+real	0m45,434s
+user	0m45,421s
+sys	0m0,004s

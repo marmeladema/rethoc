@@ -1,0 +1,18 @@
+19531 inputs, 42 contexts
+(?:\b|a)*        vs a*                             equal on every input and context
+(?:\B|a|b)*      vs (?:a|b)*                       equal on every input and context
+(?:a?\b)*        vs (?:a\b)*                       equal on every input and context
+(?:(?:a|)\b)*    vs (?:a\b)*                       equal on every input and context
+(?:\b|a|b\B)*    vs (?:a|b\B)*                     equal on every input and context
+(?:a?\b?b?)*     vs (?:a\b?b?|(?:\b|)b)*           equal on every input and context
+(?:^|a)*b        vs a*b                            equal on every input and context
+(?:a|\B)+        vs (?:\B|a+)                      equal on every input and context
+(?:a|\B)+        vs (?:a|\B)a*                     equal on every input and context
+(?:a?\b)+        vs (?:\b|(?:a\b)+)                equal on every input and context
+(?:a?\b?b?)+     vs (?:\b|)|(?:a\b?b?|(?:\b|)b)+   equal on every input and context
+(?:\b|a){2,}     vs (?:\b|a){2}a*                  equal on every input and context
+(?:a|\B)+        vs a*                             differs, as expected: (..) on "b": original false, rewrite true
+(?:a?\b)*        vs a*                             differs, as expected: ^(..)$ on "aa": original false, rewrite true
+(?:\b|a){2,}     vs a*                             differs, as expected: (..) on "": original false, rewrite true
+(?:\b|a){2,}     vs (?:\b|a)a*                     differs, as expected: (..)\B on "baa": original false, rewrite true
+all as expected

@@ -1,0 +1,415 @@
+diff --git a/rethoc-engine/src/hir_optimize.rs b/rethoc-engine/src/hir_optimize.rs
+index 2c2d5f0..17b3a03 100644
+--- a/rethoc-engine/src/hir_optimize.rs
++++ b/rethoc-engine/src/hir_optimize.rs
+@@ -183,7 +183,7 @@ fn is_zero_width(hir: &Hir) -> bool {
+ /// haystack.  An assertion never does, even inside a repetition: only an
+ /// empty expression, a repetition that may run zero times, and the
+ /// concatenations and alternations built from those.
+-fn matches_empty_everywhere(hir: &Hir) -> bool {
++pub(crate) fn matches_empty_everywhere(hir: &Hir) -> bool {
+     match hir.kind() {
+         HirKind::Empty => true,
+         HirKind::Literal(_) | HirKind::Class(_) | HirKind::Look(_) => false,
+diff --git a/rethoc-engine/src/lib.rs b/rethoc-engine/src/lib.rs
+index d6df8b6..52c9519 100644
+--- a/rethoc-engine/src/lib.rs
++++ b/rethoc-engine/src/lib.rs
+@@ -64,6 +64,8 @@ mod dump;
+ pub mod fuzz_gen;
+ mod grouped_nfa;
+ mod hir_optimize;
++#[doc(hidden)]
++pub mod zero_width;
+ mod info;
+ pub mod memclass;
+ pub mod memclass_pair;
+@@ -1818,6 +1820,8 @@ pub struct RegexBuilder {
+     byte_tables: Vec<ByteMap>,
+     /// Compilation configuration (knobs).
+     config: RegexConfig,
++    /// PROTOTYPE: whether the last build rewrote a loop.
++    rewrote: bool,
+ }
+ 
+ impl Default for RegexBuilder {
+@@ -1837,6 +1841,7 @@ impl RegexBuilder {
+             classes: IndexSet::new(),
+             byte_tables: Vec::new(),
+             config,
++            rewrote: false,
+         }
+     }
+ 
+@@ -2181,6 +2186,14 @@ impl RegexBuilder {
+                 sum.saturating_add(n.saturating_sub(1))
+             }
+             HirKind::Repetition(rep) => {
++                // PROTOTYPE: an unbounded loop is built from its rewrite.
++                if rep.max.is_none()
++                    && rep.min as usize <= MAX_REPETITION_LIMIT
++                    && let Some(rw) =
++                        zero_width::loop_without_zero_width_laps(&rep.sub, rep.min, None, rep.greedy)
++                {
++                    return Self::estimate_nfa_states(&rw);
++                }
+                 let inner = Self::estimate_nfa_states(&rep.sub);
+                 let is_atom = inner == 1 && Self::is_single_atom(&rep.sub);
+                 let min = rep.min as usize;
+@@ -2391,6 +2404,17 @@ impl RegexBuilder {
+             && self.try_unroll(1, max, body_nfa, limit.saturating_sub(1), sub)?
+         {
+             self.postfix.push(RegexHirNode::RepeatZeroOne);
++        } else if max != usize::MAX
++            && let Some(rw) = zero_width::loop_without_zero_width_laps(
++                sub,
++                u32::try_from(min).expect("checked repetition"),
++                Some(u32::try_from(max).expect("checked repetition")),
++                true,
++            )
++        {
++            // PROTOTYPE: a counter loops.
++            self.rewrote = true;
++            self.hir2postfix(&rw)?;
+         } else if min > 0 {
+             let counter = self.next_counter()?;
+             let before = self.postfix.len();
+@@ -2627,6 +2651,15 @@ impl RegexBuilder {
+ 
+                 self.check_repetition(min, max)?;
+ 
++                // PROTOTYPE: an unbounded repetition always loops.
++                if max == usize::MAX
++                    && let Some(rw) =
++                        zero_width::loop_without_zero_width_laps(&rep.sub, rep.min, None, rep.greedy)
++                {
++                    self.rewrote = true;
++                    return self.hir2postfix(&rw);
++                }
++
+                 if self.config.decompose_unbounded && max == usize::MAX && min >= 2 {
+                     return self.emit_decomposed_unbounded(&rep.sub, min);
+                 }
+@@ -2712,6 +2745,17 @@ impl RegexBuilder {
+             // {0,max}: unrolled inner {1,max}, wrap in `?`.
+             // (limit-1 because the outer `?` adds 1 Split state.)
+             self.postfix.push(RegexHirNode::RepeatZeroOne);
++        } else if max != usize::MAX
++            && let Some(rw) = zero_width::loop_without_zero_width_laps(
++                sub,
++                u32::try_from(min).expect("checked repetition"),
++                Some(u32::try_from(max).expect("checked repetition")),
++                true,
++            )
++        {
++            // PROTOTYPE: a counter loops.
++            self.rewrote = true;
++            self.hir2postfix(&rw)?;
+         } else if min > 0 {
+             let counter = self.next_counter()?;
+             let before = self.postfix.len();
+@@ -3005,6 +3049,26 @@ impl RegexBuilder {
+ 
+     /// Compile a `regex-syntax` HIR into a ready-to-match [`Regex`].
+     pub fn build(&mut self, hir: &Hir) -> Result<Regex, Error> {
++        // PROTOTYPE guard: a build that rewrote a loop and then needs a
++        // counter, or fails, is compared with the build without rewrites;
++        // that one is kept when it has no counter (Tier 1) or when only it
++        // succeeds.
++        let first = self.build_once(hir);
++        if !self.rewrote || matches!(&first, Ok(re) if re.num_counters == 0) {
++            return first;
++        }
++        let was = zero_width::ZERO_WIDTH_REWRITE.swap(false, std::sync::atomic::Ordering::Relaxed);
++        let plain = self.build_once(hir);
++        zero_width::ZERO_WIDTH_REWRITE.store(was, std::sync::atomic::Ordering::Relaxed);
++        match (first, plain) {
++            (Err(_), Ok(plain)) => Ok(plain),
++            (Ok(_), Ok(plain)) if plain.num_counters == 0 => Ok(plain),
++            (first, _) => first,
++        }
++    }
++
++    fn build_once(&mut self, hir: &Hir) -> Result<Regex, Error> {
++        self.rewrote = false;
+         // Complexity check: reject patterns whose fully-unrolled cost
+         // exceeds the configured limit.
+         let estimated = Self::estimate_nfa_states(hir);
+diff --git a/rethoc-engine/src/zero_width.rs b/rethoc-engine/src/zero_width.rs
+new file mode 100644
+index 0000000..50b2615
+--- /dev/null
++++ b/rethoc-engine/src/zero_width.rs
+@@ -0,0 +1,272 @@
++//! PROTOTYPE (not for merge): loops without zero-width laps, see
++//! plans/zero-width-repeats.md.
++use std::sync::atomic::{AtomicBool, Ordering};
++
++use regex_syntax::hir::{Hir, HirKind, Repetition};
++
++/// Prototype toggle, to compare with and without the rewrite in one process.
++#[doc(hidden)]
++pub static ZERO_WIDTH_REWRITE: AtomicBool = AtomicBool::new(true);
++
++struct OverBudget;
++type R<T> = Result<T, OverBudget>;
++
++/// Nodes the rewrite may still produce.
++struct Budget(usize);
++
++impl Budget {
++    fn charge(&mut self, n: usize) -> R<()> {
++        self.0 = self.0.checked_sub(n).ok_or(OverBudget)?;
++        Ok(())
++    }
++    /// A copy of `h`, charged by its node count (counted no further than
++    /// the remaining budget, so the work stays bounded).
++    fn copy(&mut self, h: &Hir) -> R<Hir> {
++        let n = count(h, self.0 + 1);
++        self.charge(n)?;
++        Ok(h.clone())
++    }
++    fn concat(&mut self, subs: Vec<Hir>) -> R<Hir> {
++        self.charge(1)?;
++        Ok(Hir::concat(subs))
++    }
++    fn alternation(&mut self, subs: Vec<Hir>) -> R<Hir> {
++        self.charge(1)?;
++        Ok(Hir::alternation(subs))
++    }
++    fn repetition(&mut self, sub: Hir, min: u32, max: Option<u32>, greedy: bool) -> R<Hir> {
++        self.charge(1)?;
++        Ok(Hir::repetition(Repetition { min, max, greedy, sub: Box::new(sub) }))
++    }
++}
++
++/// Nodes of `h`, counting stops past `cap`.
++fn count(h: &Hir, cap: usize) -> usize {
++    fn go(h: &Hir, n: &mut usize, cap: usize) {
++        if *n > cap {
++            return;
++        }
++        *n += 1;
++        match h.kind() {
++            HirKind::Capture(c) => go(&c.sub, n, cap),
++            HirKind::Repetition(r) => go(&r.sub, n, cap),
++            HirKind::Concat(s) | HirKind::Alternation(s) => s.iter().for_each(|s| go(s, n, cap)),
++            _ => {}
++        }
++    }
++    let mut n = 0;
++    go(h, &mut n, cap);
++    n
++}
++
++/// Whether some path through `h` consumes no byte (assertions ignored:
++/// syntactic, as the NFA's zero-width graph is).
++pub(crate) fn has_zero_width_path(h: &Hir) -> bool {
++    match h.kind() {
++        HirKind::Empty | HirKind::Look(_) => true,
++        HirKind::Literal(l) => l.0.is_empty(),
++        HirKind::Class(_) => false,
++        HirKind::Capture(c) => has_zero_width_path(&c.sub),
++        HirKind::Concat(s) => s.iter().all(has_zero_width_path),
++        HirKind::Alternation(s) => s.iter().any(has_zero_width_path),
++        HirKind::Repetition(r) => r.min == 0 || has_zero_width_path(&r.sub),
++    }
++}
++
++/// Z(h): the zero-width paths of `h`, None when it has none.
++fn z(h: &Hir, b: &mut Budget) -> R<Option<Hir>> {
++    Ok(match h.kind() {
++        HirKind::Empty => Some(Hir::empty()),
++        HirKind::Look(_) => Some(b.copy(h)?),
++        HirKind::Literal(l) if l.0.is_empty() => Some(Hir::empty()),
++        HirKind::Literal(_) | HirKind::Class(_) => None,
++        HirKind::Capture(c) => z(&c.sub, b)?,
++        HirKind::Concat(subs) => {
++            let mut zs = Vec::with_capacity(subs.len());
++            for s in subs {
++                match z(s, b)? {
++                    Some(zs_) => zs.push(zs_),
++                    None => return Ok(None),
++                }
++            }
++            Some(b.concat(zs)?)
++        }
++        HirKind::Alternation(subs) => {
++            let mut zs = Vec::new();
++            for s in subs {
++                if let Some(zs_) = z(s, b)? {
++                    zs.push(zs_);
++                }
++            }
++            if zs.is_empty() { None } else { Some(b.alternation(zs)?) }
++        }
++        HirKind::Repetition(r) => {
++            if r.min == 0 {
++                Some(Hir::empty())
++            } else {
++                z(&r.sub, b)?
++            }
++        }
++    })
++}
++
++/// P(h): the consuming paths of `h`, None when it has none.  `h` must be
++/// rewritten: no repetition in it has a body with a zero-width path.
++fn p(h: &Hir, b: &mut Budget) -> R<Option<Hir>> {
++    if !has_zero_width_path(h) {
++        return Ok(Some(b.copy(h)?));
++    }
++    Ok(match h.kind() {
++        HirKind::Empty | HirKind::Look(_) | HirKind::Literal(_) => None,
++        HirKind::Class(_) => unreachable!("a class has no zero-width path"),
++        HirKind::Capture(c) => p(&c.sub, b)?,
++        HirKind::Concat(subs) => {
++            let mut alts = Vec::new();
++            let mut prefix: Vec<Hir> = Vec::new();
++            for (i, s) in subs.iter().enumerate() {
++                if let Some(ps) = p(s, b)? {
++                    let mut parts = Vec::with_capacity(subs.len());
++                    for x in &prefix {
++                        parts.push(b.copy(x)?);
++                    }
++                    parts.push(ps);
++                    for x in &subs[i + 1..] {
++                        parts.push(b.copy(x)?);
++                    }
++                    alts.push(b.concat(parts)?);
++                }
++                match z(s, b)? {
++                    Some(zs) => prefix.push(zs),
++                    None => break,
++                }
++            }
++            if alts.is_empty() { None } else { Some(b.alternation(alts)?) }
++        }
++        HirKind::Alternation(subs) => {
++            let mut ps = Vec::new();
++            for s in subs {
++                if let Some(ps_) = p(s, b)? {
++                    ps.push(ps_);
++                }
++            }
++            if ps.is_empty() { None } else { Some(b.alternation(ps)?) }
++        }
++        HirKind::Repetition(r) => {
++            debug_assert!(!has_zero_width_path(&r.sub), "body not rewritten: {h:?}");
++            if r.max == Some(0) {
++                None
++            } else {
++                let sub = b.copy(&r.sub)?;
++                Some(b.repetition(sub, r.min.max(1), r.max, r.greedy)?)
++            }
++        }
++    })
++}
++
++/// `h` with every repetition whose body has a zero-width path replaced by
++/// its rewrite, bottom-up.
++fn rewrite(h: &Hir, b: &mut Budget) -> R<Hir> {
++    if !has_nullable_repetition(h) {
++        return b.copy(h);
++    }
++    match h.kind() {
++        HirKind::Capture(c) => rewrite(&c.sub, b),
++        HirKind::Concat(subs) => {
++            let mut out = Vec::with_capacity(subs.len());
++            for s in subs {
++                out.push(rewrite(s, b)?);
++            }
++            b.concat(out)
++        }
++        HirKind::Alternation(subs) => {
++            let mut out = Vec::with_capacity(subs.len());
++            for s in subs {
++                out.push(rewrite(s, b)?);
++            }
++            b.alternation(out)
++        }
++        HirKind::Repetition(r) => {
++            let body = rewrite(&r.sub, b)?;
++            if has_zero_width_path(&body) {
++                repeat(&body, r.min, r.max, r.greedy, b)
++            } else {
++                b.repetition(body, r.min, r.max, r.greedy)
++            }
++        }
++        _ => unreachable!("a leaf holds no repetition"),
++    }
++}
++
++/// Whether some repetition in `h` has a body with a zero-width path.
++fn has_nullable_repetition(h: &Hir) -> bool {
++    match h.kind() {
++        HirKind::Empty | HirKind::Look(_) | HirKind::Literal(_) | HirKind::Class(_) => false,
++        HirKind::Capture(c) => has_nullable_repetition(&c.sub),
++        HirKind::Concat(s) | HirKind::Alternation(s) => s.iter().any(has_nullable_repetition),
++        HirKind::Repetition(r) => has_zero_width_path(&r.sub) || has_nullable_repetition(&r.sub),
++    }
++}
++
++/// body{n,m} for a rewritten body with a zero-width path: P{n,m} | T_n.
++fn repeat(body: &Hir, n: u32, m: Option<u32>, g: bool, b: &mut Budget) -> R<Hir> {
++    let zb = z(body, b)?.expect("the body has a zero-width path");
++    let pb = p(body, b)?;
++    if crate::hir_optimize::matches_empty_everywhere(&zb) {
++        // Z holds everywhere: any count is reached without consuming.
++        return match pb {
++            Some(pb) => b.repetition(pb, 0, m, g),
++            None => Ok(Hir::empty()),
++        };
++    }
++    let mut alts = Vec::new();
++    match &pb {
++        Some(pb) => {
++            let pb = b.copy(pb)?;
++            alts.push(b.repetition(pb, n, m, g)?);
++        }
++        None if n == 0 => alts.push(Hir::empty()),
++        None => {}
++    }
++    if n >= 1 {
++        match &pb {
++            None => alts.push(zb),
++            Some(_) if n == 1 => alts.push(zb),
++            Some(pb) if m.is_none_or(|m| m >= 2 * n - 2) => {
++                let left = b.copy(pb)?;
++                let left = b.repetition(left, 0, Some(n - 1), g)?;
++                let right = b.copy(pb)?;
++                let right = b.repetition(right, 0, Some(n - 1), g)?;
++                alts.push(b.concat(vec![left, zb, right])?);
++            }
++            Some(pb) => {
++                for a in 0..n {
++                    let left = b.copy(pb)?;
++                    let left = b.repetition(left, a, Some(a), g)?;
++                    let zc = b.copy(&zb)?;
++                    let right = b.copy(pb)?;
++                    let right = b.repetition(right, 0, Some(n - 1 - a), g)?;
++                    alts.push(b.concat(vec![left, zc, right])?);
++                }
++            }
++        }
++    }
++    b.alternation(alts)
++}
++
++/// `sub{min,max}` without zero-width laps: an equivalent expression in
++/// which every repetition body consumes a byte on every path.  None when
++/// `sub` has no zero-width path (nothing to do), or when the rewrite would
++/// exceed 4 times the repetition's nodes, plus 32.
++pub(crate) fn loop_without_zero_width_laps(sub: &Hir, min: u32, max: Option<u32>, greedy: bool) -> Option<Hir> {
++    if !ZERO_WIDTH_REWRITE.load(Ordering::Relaxed) || !has_zero_width_path(sub) {
++        return None;
++    }
++    let size = count(sub, usize::MAX) + 1;
++    let mul: usize = std::env::var("ZW_MUL").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
++    let add: usize = std::env::var("ZW_ADD").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
++    let mut b = Budget(size.saturating_mul(mul).saturating_add(add));
++    let body = rewrite(sub, &mut b).ok()?;
++    let out = repeat(&body, min, max, greedy, &mut b).ok()?;
++    debug_assert!(!has_nullable_repetition(&out), "{out:?}");
++    Some(out)
++}

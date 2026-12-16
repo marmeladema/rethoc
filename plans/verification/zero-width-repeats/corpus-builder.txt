@@ -1,0 +1,9 @@
+== target/compare/eligibility/et-open-patterns.bin: 5410 patterns
+  default: NFA changed 0; zero-width cycle rejections 0 -> 0; compile errors 32 -> 32; states over changed 0 -> 0; engines lost {}, gained {}; auto engine changes {}
+  counters kept: NFA changed 0; zero-width cycle rejections 0 -> 0; compile errors 32 -> 32; states over changed 0 -> 0; engines lost {}, gained {}; auto engine changes {}
+== target/compare/eligibility/snort-community-patterns.bin: 633 patterns
+  default: NFA changed 0; zero-width cycle rejections 0 -> 0; compile errors 8 -> 8; states over changed 0 -> 0; engines lost {}, gained {}; auto engine changes {}
+  counters kept: NFA changed 0; zero-width cycle rejections 0 -> 0; compile errors 8 -> 8; states over changed 0 -> 0; engines lost {}, gained {}; auto engine changes {}
+== target/compare/eligibility/owasp-crs-patterns.bin: 303 patterns
+  default: NFA changed 0; zero-width cycle rejections 0 -> 0; compile errors 18 -> 18; states over changed 0 -> 0; engines lost {}, gained {}; auto engine changes {}
+  counters kept: NFA changed 0; zero-width cycle rejections 0 -> 0; compile errors 18 -> 18; states over changed 0 -> 0; engines lost {}, gained {}; auto engine changes {}

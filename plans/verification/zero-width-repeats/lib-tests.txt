@@ -1,0 +1,17 @@
+test dfa::tier1::assertion_tests::generated_loop_retains_a_compiled_epsilon_cycle ... FAILED
+test grouped_nfa::assertion_tests::gate_assertion_only_counted_body ... FAILED
+test grouped_nfa::compiled_tests::a_grouped_rejection_is_reported ... FAILED
+test grouped_nfa::sparse::tests::rejects_outside_the_admitted_class ... FAILED
+test grouped_nfa::tests::rejects_outside_the_admitted_class ... FAILED
+test tests::test_decompose_unbounded_is_the_written_decomposition ... FAILED
+test tests::test_epsilon_cycle_assert_oom ... FAILED
+test tests::test_min_zero_inside_one_plus ... FAILED
+test tests::test_nfa_nullable_counter_body_kept_counter ... FAILED
+test tests::test_nfa_nullable_counter_body_then_counter ... FAILED
+test tests::test_nfa_nullable_nested_counter_body ... FAILED
+test tests::test_nfa_unbounded_nested_nullable_counter_bodies ... FAILED
+test tests::test_nfa_unbounded_nullable_counter_body ... FAILED
+test tests::test_nfa_unbounded_nullable_counter_body_kept_counter ... FAILED
+test tests::test_tier3_break_deferred_or_semantics ... FAILED
+test tests::test_tier3_break_path_epsilon_cycle ... FAILED
+test result: FAILED. 1134 passed; 16 failed; 8 ignored; 0 measured; 0 filtered out; finished in 55.24s

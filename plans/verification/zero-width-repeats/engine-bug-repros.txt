@@ -1,0 +1,144 @@
+## b{0,2}$^ on ""
+oracle true
+default                  rewrite=false engine=tier1 state-bytes=192 auto=true t0=true t1=true grouped=true compiled=true
+default                  rewrite=true  engine=tier1 state-bytes=192 auto=true t0=true t1=true grouped=true compiled=true
+counters kept            rewrite=false engine=tier2 state-bytes=224 auto=true t0=true t2=true t3=true t4=false grouped=true compiled=true
+counters kept            rewrite=true  engine=tier2 state-bytes=224 auto=true t0=true t2=true t3=true t4=false grouped=true compiled=true
+counters kept, no merge  rewrite=false engine=tier2 state-bytes=224 auto=true t0=true t2=true t3=true t4=false grouped=true compiled=true
+counters kept, no merge  rewrite=true  engine=tier2 state-bytes=224 auto=true t0=true t2=true t3=true t4=false grouped=true compiled=true
+## b{0,2}$^ on "b"
+oracle false
+default                  rewrite=false engine=tier1 state-bytes=192 auto=false t0=false t1=false grouped=false compiled=false
+default                  rewrite=true  engine=tier1 state-bytes=192 auto=false t0=false t1=false grouped=false compiled=false
+counters kept            rewrite=false engine=tier2 state-bytes=224 auto=false t0=false t2=false t3=true t4=false grouped=false compiled=false
+counters kept            rewrite=true  engine=tier2 state-bytes=224 auto=false t0=false t2=false t3=true t4=false grouped=false compiled=false
+counters kept, no merge  rewrite=false engine=tier2 state-bytes=224 auto=false t0=false t2=false t3=true t4=false grouped=false compiled=false
+counters kept, no merge  rewrite=true  engine=tier2 state-bytes=224 auto=false t0=false t2=false t3=true t4=false grouped=false compiled=false
+## b{0,2}\z\A on ""
+oracle true
+default                  rewrite=false engine=tier1 state-bytes=192 auto=true t0=true t1=true grouped=true compiled=true
+default                  rewrite=true  engine=tier1 state-bytes=192 auto=true t0=true t1=true grouped=true compiled=true
+counters kept            rewrite=false engine=tier2 state-bytes=224 auto=true t0=true t2=true t3=true t4=false grouped=true compiled=true
+counters kept            rewrite=true  engine=tier2 state-bytes=224 auto=true t0=true t2=true t3=true t4=false grouped=true compiled=true
+counters kept, no merge  rewrite=false engine=tier2 state-bytes=224 auto=true t0=true t2=true t3=true t4=false grouped=true compiled=true
+counters kept, no merge  rewrite=true  engine=tier2 state-bytes=224 auto=true t0=true t2=true t3=true t4=false grouped=true compiled=true
+## b{0,2}\z\A on "b"
+oracle false
+default                  rewrite=false engine=tier1 state-bytes=192 auto=false t0=false t1=false grouped=false compiled=false
+default                  rewrite=true  engine=tier1 state-bytes=192 auto=false t0=false t1=false grouped=false compiled=false
+counters kept            rewrite=false engine=tier2 state-bytes=224 auto=false t0=false t2=false t3=true t4=false grouped=false compiled=false
+counters kept            rewrite=true  engine=tier2 state-bytes=224 auto=false t0=false t2=false t3=true t4=false grouped=false compiled=false
+counters kept, no merge  rewrite=false engine=tier2 state-bytes=224 auto=false t0=false t2=false t3=true t4=false grouped=false compiled=false
+counters kept, no merge  rewrite=true  engine=tier2 state-bytes=224 auto=false t0=false t2=false t3=true t4=false grouped=false compiled=false
+## b{0,2}$(?m:^) on ""
+oracle true
+default                  rewrite=false engine=tier1 state-bytes=192 auto=true t0=true t1=true grouped=true compiled=true
+default                  rewrite=true  engine=tier1 state-bytes=192 auto=true t0=true t1=true grouped=true compiled=true
+counters kept            rewrite=false engine=tier2 state-bytes=224 auto=true t0=true t2=true t3=true t4=false grouped=true compiled=true
+counters kept            rewrite=true  engine=tier2 state-bytes=224 auto=true t0=true t2=true t3=true t4=false grouped=true compiled=true
+counters kept, no merge  rewrite=false engine=tier2 state-bytes=224 auto=true t0=true t2=true t3=true t4=false grouped=true compiled=true
+counters kept, no merge  rewrite=true  engine=tier2 state-bytes=224 auto=true t0=true t2=true t3=true t4=false grouped=true compiled=true
+## b{0,2}$(?m:^) on "b"
+oracle false
+default                  rewrite=false engine=tier1 state-bytes=192 auto=false t0=false t1=false grouped=false compiled=false
+default                  rewrite=true  engine=tier1 state-bytes=192 auto=false t0=false t1=false grouped=false compiled=false
+counters kept            rewrite=false engine=tier2 state-bytes=224 auto=false t0=false t2=false t3=true t4=false grouped=false compiled=false
+counters kept            rewrite=true  engine=tier2 state-bytes=224 auto=false t0=false t2=false t3=true t4=false grouped=false compiled=false
+counters kept, no merge  rewrite=false engine=tier2 state-bytes=224 auto=false t0=false t2=false t3=true t4=false grouped=false compiled=false
+counters kept, no merge  rewrite=true  engine=tier2 state-bytes=224 auto=false t0=false t2=false t3=true t4=false grouped=false compiled=false
+## b{0,2}^ on ""
+oracle true
+default                  rewrite=false engine=tier1 state-bytes=160 auto=true t0=true t1=true grouped=true compiled=true
+default                  rewrite=true  engine=tier1 state-bytes=160 auto=true t0=true t1=true grouped=true compiled=true
+counters kept            rewrite=false engine=tier2 state-bytes=192 auto=true t0=true t2=true t3=true t4=true grouped=true compiled=true
+counters kept            rewrite=true  engine=tier2 state-bytes=192 auto=true t0=true t2=true t3=true t4=true grouped=true compiled=true
+counters kept, no merge  rewrite=false engine=tier2 state-bytes=192 auto=true t0=true t2=true t3=true t4=true grouped=true compiled=true
+counters kept, no merge  rewrite=true  engine=tier2 state-bytes=192 auto=true t0=true t2=true t3=true t4=true grouped=true compiled=true
+## b{0,2}^ on "b"
+oracle true
+default                  rewrite=false engine=tier1 state-bytes=160 auto=true t0=true t1=true grouped=true compiled=true
+default                  rewrite=true  engine=tier1 state-bytes=160 auto=true t0=true t1=true grouped=true compiled=true
+counters kept            rewrite=false engine=tier2 state-bytes=192 auto=true t0=true t2=true t3=true t4=true grouped=true compiled=true
+counters kept            rewrite=true  engine=tier2 state-bytes=192 auto=true t0=true t2=true t3=true t4=true grouped=true compiled=true
+counters kept, no merge  rewrite=false engine=tier2 state-bytes=192 auto=true t0=true t2=true t3=true t4=true grouped=true compiled=true
+counters kept, no merge  rewrite=true  engine=tier2 state-bytes=192 auto=true t0=true t2=true t3=true t4=true grouped=true compiled=true
+## b{0,2}$ on ""
+oracle true
+default                  rewrite=false engine=tier1 state-bytes=160 auto=true t0=true t1=true grouped=true compiled=true
+default                  rewrite=true  engine=tier1 state-bytes=160 auto=true t0=true t1=true grouped=true compiled=true
+counters kept            rewrite=false engine=tier2 state-bytes=192 auto=true t0=true t2=true t3=true t4=true grouped=true compiled=true
+counters kept            rewrite=true  engine=tier2 state-bytes=192 auto=true t0=true t2=true t3=true t4=true grouped=true compiled=true
+counters kept, no merge  rewrite=false engine=tier2 state-bytes=192 auto=true t0=true t2=true t3=true t4=true grouped=true compiled=true
+counters kept, no merge  rewrite=true  engine=tier2 state-bytes=192 auto=true t0=true t2=true t3=true t4=true grouped=true compiled=true
+## b{0,2}$ on "b"
+oracle true
+default                  rewrite=false engine=tier1 state-bytes=160 auto=true t0=true t1=true grouped=true compiled=true
+default                  rewrite=true  engine=tier1 state-bytes=160 auto=true t0=true t1=true grouped=true compiled=true
+counters kept            rewrite=false engine=tier2 state-bytes=192 auto=true t0=true t2=true t3=true t4=true grouped=true compiled=true
+counters kept            rewrite=true  engine=tier2 state-bytes=192 auto=true t0=true t2=true t3=true t4=true grouped=true compiled=true
+counters kept, no merge  rewrite=false engine=tier2 state-bytes=192 auto=true t0=true t2=true t3=true t4=true grouped=true compiled=true
+counters kept, no merge  rewrite=true  engine=tier2 state-bytes=192 auto=true t0=true t2=true t3=true t4=true grouped=true compiled=true
+## b{0,2}$$ on ""
+oracle true
+default                  rewrite=false engine=tier1 state-bytes=160 auto=true t0=true t1=true grouped=true compiled=true
+default                  rewrite=true  engine=tier1 state-bytes=160 auto=true t0=true t1=true grouped=true compiled=true
+counters kept            rewrite=false engine=tier2 state-bytes=192 auto=true t0=true t2=true t3=true t4=true grouped=true compiled=true
+counters kept            rewrite=true  engine=tier2 state-bytes=192 auto=true t0=true t2=true t3=true t4=true grouped=true compiled=true
+counters kept, no merge  rewrite=false engine=tier2 state-bytes=192 auto=true t0=true t2=true t3=true t4=true grouped=true compiled=true
+counters kept, no merge  rewrite=true  engine=tier2 state-bytes=192 auto=true t0=true t2=true t3=true t4=true grouped=true compiled=true
+## b{0,2}$$ on "b"
+oracle true
+default                  rewrite=false engine=tier1 state-bytes=160 auto=true t0=true t1=true grouped=true compiled=true
+default                  rewrite=true  engine=tier1 state-bytes=160 auto=true t0=true t1=true grouped=true compiled=true
+counters kept            rewrite=false engine=tier2 state-bytes=192 auto=true t0=true t2=true t3=true t4=true grouped=true compiled=true
+counters kept            rewrite=true  engine=tier2 state-bytes=192 auto=true t0=true t2=true t3=true t4=true grouped=true compiled=true
+counters kept, no merge  rewrite=false engine=tier2 state-bytes=192 auto=true t0=true t2=true t3=true t4=true grouped=true compiled=true
+counters kept, no merge  rewrite=true  engine=tier2 state-bytes=192 auto=true t0=true t2=true t3=true t4=true grouped=true compiled=true
+## b{1,3}$^ on ""
+oracle false
+default                  rewrite=false engine=tier1 state-bytes=192 auto=false t0=false t1=false grouped=false compiled=false
+default                  rewrite=true  engine=tier1 state-bytes=192 auto=false t0=false t1=false grouped=false compiled=false
+counters kept            rewrite=false engine=tier2 state-bytes=192 auto=false t0=false t2=false t3=false t4=false grouped=false compiled=false
+counters kept            rewrite=true  engine=tier2 state-bytes=192 auto=false t0=false t2=false t3=false t4=false grouped=false compiled=false
+counters kept, no merge  rewrite=false engine=tier2 state-bytes=192 auto=false t0=false t2=false t3=false t4=false grouped=false compiled=false
+counters kept, no merge  rewrite=true  engine=tier2 state-bytes=192 auto=false t0=false t2=false t3=false t4=false grouped=false compiled=false
+## b{1,3}$^ on "b"
+oracle false
+default                  rewrite=false engine=tier1 state-bytes=192 auto=false t0=false t1=false grouped=false compiled=false
+default                  rewrite=true  engine=tier1 state-bytes=192 auto=false t0=false t1=false grouped=false compiled=false
+counters kept            rewrite=false engine=tier2 state-bytes=192 auto=false t0=false t2=false t3=true t4=false grouped=false compiled=false
+counters kept            rewrite=true  engine=tier2 state-bytes=192 auto=false t0=false t2=false t3=true t4=false grouped=false compiled=false
+counters kept, no merge  rewrite=false engine=tier2 state-bytes=192 auto=false t0=false t2=false t3=true t4=false grouped=false compiled=false
+counters kept, no merge  rewrite=true  engine=tier2 state-bytes=192 auto=false t0=false t2=false t3=true t4=false grouped=false compiled=false
+## b{0,50}$^ on ""
+oracle true
+default                  rewrite=false engine=tier2 state-bytes=224 auto=true t0=true t2=true t3=true t4=false grouped=true compiled=true
+default                  rewrite=true  engine=tier2 state-bytes=224 auto=true t0=true t2=true t3=true t4=false grouped=true compiled=true
+counters kept            rewrite=false engine=tier2 state-bytes=224 auto=true t0=true t2=true t3=true t4=false grouped=true compiled=true
+counters kept            rewrite=true  engine=tier2 state-bytes=224 auto=true t0=true t2=true t3=true t4=false grouped=true compiled=true
+counters kept, no merge  rewrite=false engine=tier2 state-bytes=224 auto=true t0=true t2=true t3=true t4=false grouped=true compiled=true
+counters kept, no merge  rewrite=true  engine=tier2 state-bytes=224 auto=true t0=true t2=true t3=true t4=false grouped=true compiled=true
+## b{0,50}$^ on "b"
+oracle false
+default                  rewrite=false engine=tier2 state-bytes=224 auto=false t0=false t2=false t3=true t4=false grouped=false compiled=false
+default                  rewrite=true  engine=tier2 state-bytes=224 auto=false t0=false t2=false t3=true t4=false grouped=false compiled=false
+counters kept            rewrite=false engine=tier2 state-bytes=224 auto=false t0=false t2=false t3=true t4=false grouped=false compiled=false
+counters kept            rewrite=true  engine=tier2 state-bytes=224 auto=false t0=false t2=false t3=true t4=false grouped=false compiled=false
+counters kept, no merge  rewrite=false engine=tier2 state-bytes=224 auto=false t0=false t2=false t3=true t4=false grouped=false compiled=false
+counters kept, no merge  rewrite=true  engine=tier2 state-bytes=224 auto=false t0=false t2=false t3=true t4=false grouped=false compiled=false
+## (?:b{1,3}){0,3}$^ on ""
+oracle true
+default                  rewrite=false engine=tier1 state-bytes=480 auto=true t0=true t1=true grouped=true compiled=true
+default                  rewrite=true  engine=tier1 state-bytes=480 auto=true t0=true t1=true grouped=true compiled=true
+counters kept            rewrite=false engine=tier4 state-bytes=288 auto=false t0=true t4=false
+counters kept            rewrite=true  engine=tier4 state-bytes=288 auto=false t0=true t4=false
+counters kept, no merge  rewrite=false engine=tier4 state-bytes=288 auto=false t0=true t4=false
+counters kept, no merge  rewrite=true  engine=tier4 state-bytes=288 auto=false t0=true t4=false
+## (?:b{1,3}){0,3}$^ on "b"
+oracle false
+default                  rewrite=false engine=tier1 state-bytes=480 auto=false t0=false t1=false grouped=false compiled=false
+default                  rewrite=true  engine=tier1 state-bytes=480 auto=false t0=false t1=false grouped=false compiled=false
+counters kept            rewrite=false engine=tier4 state-bytes=288 auto=false t0=false t4=false
+counters kept            rewrite=true  engine=tier4 state-bytes=288 auto=false t0=false t4=false
+counters kept, no merge  rewrite=false engine=tier4 state-bytes=288 auto=false t0=false t4=false
+counters kept, no merge  rewrite=true  engine=tier4 state-bytes=288 auto=false t0=false t4=false
