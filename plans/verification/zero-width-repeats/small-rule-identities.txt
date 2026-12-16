@@ -1,0 +1,27 @@
+19531 inputs, 42 contexts
+(?:\b|a){0,5}    vs a{0,5}                         equal on every input and context
+(?:^|\B|ab){0,3} vs (?:ab){0,3}                    equal on every input and context
+(?:\b|a|b?){0,3} vs (?:a|b?){0,3}                  equal on every input and context
+(?:\b|a){0,1}    vs a?                             equal on every input and context
+(?:$|a|b)*       vs (?:a|b)*                       equal on every input and context
+(?:\b|a){1,5}    vs (?:a{1,5}|\b)                  equal on every input and context
+(?:^|\b|ab){1,4} vs (?:(?:ab){1,4}|^|\b)           equal on every input and context
+(?:\b|a|b?){1,3} vs (?:(?:a|b?){1,3}|\b)           equal on every input and context
+(?:\B|a)+        vs (?:a+|\B)                      equal on every input and context
+(?:\b|(?m:^)|a){1,2} vs (?:a{1,2}|\b|(?m:^))           equal on every input and context
+(?:\b|a|b?){0,3} vs (?:a|b){0,3}                   equal on every input and context
+(?:\b|a|b?){1,3} vs (?:a|b){0,3}                   equal on every input and context
+(?:\b|a{0,2}|b)+ vs (?:a{1,2}|b)*                  equal on every input and context
+(?:\B|(?:ab)*)+  vs (?:ab)*                        equal on every input and context
+(?:e*){1,3}      vs (?:e+){0,3}                    equal on every input and context
+(?:a{0,2})+      vs (?:a{1,2})*                    equal on every input and context
+(?:a?){2,}       vs a*                             equal on every input and context
+(?:e|){2,}       vs e*                             equal on every input and context
+(?:\b|a|b?){3,}  vs (?:a|b)*                       equal on every input and context
+(?:e*|y){40,}    vs (?:e+|y)*                      equal on every input and context
+(?:\b|a){2,4}    vs (?:a{2,4}|\b)                  differs, as expected: (..)\B on "aa": original true, rewrite false
+(?:\b|a){2,4}    vs a{2,4}                         differs, as expected: (..) on "a": original true, rewrite false
+(?:\b|a){1,5}    vs a{1,5}                         differs, as expected: (..) on "b": original true, rewrite false
+(?:\b|a{0,2})+   vs (?:a{1,2})+                    differs, as expected: (..) on "": original true, rewrite false
+(?:\b|a){2,}     vs (?:a{2,}|\b)                   differs, as expected: (..)\B on "aa": original true, rewrite false
+all as expected

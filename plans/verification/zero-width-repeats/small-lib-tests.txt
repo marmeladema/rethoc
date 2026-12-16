@@ -1,0 +1,54 @@
+test dfa::tier1::assertion_tests::generated_loop_retains_a_compiled_epsilon_cycle ... FAILED
+test hir_optimize::tests::test_keep_conditional_empty_matches ... FAILED
+test tests::test_decompose_unbounded_is_the_written_decomposition ... FAILED
+test tests::test_epsilon_cycle_assert_oom ... FAILED
+test tests::test_min_zero_inside_one_plus ... FAILED
+test tests::test_nfa_unbounded_nested_nullable_counter_bodies ... FAILED
+test tests::test_nfa_unbounded_nullable_counter_body ... FAILED
+test tests::test_nfa_unbounded_nullable_counter_body_kept_counter ... FAILED
+test tests::test_tier3_break_path_epsilon_cycle ... FAILED
+test result: FAILED. 1141 passed; 9 failed; 8 ignored; 0 measured; 0 filtered out; finished in 38.55s
+
+######## hir_optimize::tests::test_keep_conditional_empty_matches
+thread 'hir_optimize::tests::test_keep_conditional_empty_matches' (2781572) panicked at rethoc-engine/src/hir_optimize.rs:372:9:
+optimize("(?:\\b|a)*x") produced:
+expected (from "(?:\\b|a)*x"):
+  left: Concat([Repetition(Repetition { min: 0, max: None, greedy: true, sub: Literal("a") }), Literal("x")])
+ right: Concat([Repetition(Repetition { min: 0, max: None, greedy: true, sub: Alternation([Look(WordAscii), Literal("a")]) }), Literal("x")])
+######## dfa::tier1::assertion_tests::generated_loop_retains_a_compiled_epsilon_cycle
+thread 'dfa::tier1::assertion_tests::generated_loop_retains_a_compiled_epsilon_cycle' (2781592) panicked at rethoc-engine/src/dfa/tier1/assertion_tests.rs:194:5:
+generated loop lost its epsilon cycle: (?:\b(?m:^)|a)*.(?m:^)\b
+######## tests::test_decompose_unbounded_is_the_written_decomposition
+thread 'tests::test_decompose_unbounded_is_the_written_decomposition' (2781612) panicked at rethoc-engine/src/lib.rs:16942:13:
+  left: 3
+ right: 5
+######## tests::test_epsilon_cycle_assert_oom
+thread 'tests::test_epsilon_cycle_assert_oom' (2781632) panicked at rethoc-engine/src/lib.rs:5568:9:
+assertion `left == right` failed: memory_size mismatch for pattern `^a{2,5}(?:b|\b|\B)*$`: actual=1116, expected=1252
+  left: 1116
+ right: 1252
+######## tests::test_tier3_break_path_epsilon_cycle
+thread 'tests::test_tier3_break_path_epsilon_cycle' (2781652) panicked at rethoc-engine/src/lib.rs:5568:9:
+assertion `left == right` failed: memory_size mismatch for pattern `^y{4,30}((x| *| +))*$`: actual=2102, expected=2136
+  left: 2102
+ right: 2136
+######## tests::test_min_zero_inside_one_plus
+thread 'tests::test_min_zero_inside_one_plus' (2781672) panicked at rethoc-engine/src/lib.rs:5568:9:
+assertion `left == right` failed: memory_size mismatch for pattern `^x(a{0,2})+y$`: actual=1048, expected=1082
+  left: 1048
+ right: 1082
+######## tests::test_nfa_unbounded_nullable_counter_body
+thread 'tests::test_nfa_unbounded_nullable_counter_body' (2781692) panicked at rethoc-engine/src/lib.rs:5568:9:
+assertion `left == right` failed: memory_size mismatch for pattern `(e*){2,}d`: actual=904, expected=1000
+  left: 904
+ right: 1000
+######## tests::test_nfa_unbounded_nullable_counter_body_kept_counter
+thread 'tests::test_nfa_unbounded_nullable_counter_body_kept_counter' (2781712) panicked at rethoc-engine/src/lib.rs:6011:9:
+assertion `left == right` failed: min_tier mismatch for `(e*|y){40,}d` (unroll=32): declared=0, actual=1
+  left: 1
+ right: 0
+######## tests::test_nfa_unbounded_nested_nullable_counter_bodies
+thread 'tests::test_nfa_unbounded_nested_nullable_counter_bodies' (2781732) panicked at rethoc-engine/src/lib.rs:5568:9:
+assertion `left == right` failed: memory_size mismatch for pattern `^((e*){30,}f?){30,}d$`: actual=1203, expected=1270
+  left: 1203
+ right: 1270

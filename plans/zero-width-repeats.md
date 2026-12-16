@@ -1,50 +1,70 @@
 # Loops without zero-width laps
 
 Status: proposed, not implemented. Written 2026-12-16 against `21d835a`.
+Step 1 (section 4) is the change to implement. Section 5 decides about
+the loops it leaves: reject them at engine level, or implement the full
+rule of sections 6 to 11.
 Verification record: [zero-width repeats](verification/zero-width-repeats.md),
-with the prototype of sections 4 and 5 and the harnesses that measured it.
+with both prototypes and the harnesses that measured them.
 
 ## 1. Decision and goal
 
-When the NFA builder makes a loop (`X*`, `X+`, `X{n,}`, or a bounded
-`X{n,m}` that it does not unroll and gives a counter) and the body `X` can
-match without consuming a byte, it builds an equivalent expression instead,
-in which every lap of every loop consumes at least one byte. The NFA then
-has no zero-width cycle through that loop.
+A loop whose body can match without consuming a byte (`(?:\b|x)*`) has a
+zero-width cycle in the NFA. The shared analysis rejects every zero-width
+cycle (`Rejection::ZeroWidthCycle`; [grouped plan](grouped-nfa.md),
+"Topological closure schedule": "Other zero-width cycles are excluded too,
+even if harmless"). So the grouped NFA, sparse counting and compiled
+control lose these patterns, and Tier 2 refuses a counter body that can
+match empty. Tier 1 runs them. So in accepted patterns compiled control is
+not a superset of Tier 1.
 
-Why. The shared analysis rejects every zero-width cycle
-(`Rejection::ZeroWidthCycle`; [grouped plan](grouped-nfa.md), "Topological
-closure schedule": "Other zero-width cycles are excluded too, even if
-harmless"). So the grouped NFA, sparse counting and compiled control lose
-these patterns, and Tier 2 refuses a counter body that can match empty.
-Tier 1 runs them. So in accepted patterns compiled control is not a
-superset of Tier 1; this closes that gap, construction limits aside.
-Examples that compiled control rejects today, checked with the prototype:
+Such loops are rare in real rules: ET Open (5,410 patterns), the Snort
+community rules (633) and OWASP CRS (303) have none (record, step 2: the
+only repetitions there over a body that can match empty are three `?`,
+which make no loop). Patterns that people and fuzzers write do, and
+their zero-width laps are redundant: `(?:\b|x)*` matches what `x*`
+matches (section 3). The plan goes in two steps:
 
-| Pattern | Configuration | Built as | Engines today | With the rewrite |
+1. **Step 1, the small rule** (section 4), in `hir_optimize`. An unbounded
+   loop (`*`, `+`, `{n,}`) whose body is an alternation of branches that
+   consume, branches that only match the empty string, and `X{0,k}`
+   branches becomes a loop over the consuming part, with the zero-width
+   part moved out of the loop or dropped. Exact, copies nothing, never
+   makes the pattern costlier to unroll: no budget, no guard, no switch.
+   In the grammar fuzz it removes 41% of the zero-width cycle rejections
+   in the default configuration and 25% with counters kept, and loses no
+   engine.
+2. **Decision** (section 5) on what step 1 leaves: bounded loops, lower
+   bounds of 2 or more with assertions, bodies that are sequences.
+   **Option A:** reject them at engine level, as today. **Option B:** the
+   full rule (sections 6 to 11), in the NFA builder where it makes the
+   loop, with a node budget and a guard: it removes 96% of the rejections
+   in the default configuration and 99% with counters kept. The
+   recommendation is A.
+
+Both need the Tier 4 bug of section 12 fixed first or with them: both let
+the automatic selection pick Tier 4 for more patterns it gets wrong.
+
+Examples, checked with the prototypes (record):
+
+| Pattern | Configuration | Engines today | After step 1 | With the full rule |
 |---|---|---|---|---|
-| `(?:\b\|x)*y` | default | `x*y` | Tier 1 | + grouped, compiled control |
-| `(?:^\|a)*b` | default | `a*b` | Tier 1 | + grouped, compiled control |
-| `(?:a\|\B)+c` | default | `(?:a+\|\B)c` | Tier 1 | + grouped, compiled control |
-| `(?:(?m:^)\|,)*z` | default | `,*z` | Tier 1 | + grouped, compiled control |
-| `(?:a?){3,5}b` | counters kept | `a{0,5}b` | NFA only | Tier 2 to 4, grouped, compiled control |
-| `(?:\b\|a){2,4}b` | counters kept | `(?:a{2,4}\|a?\ba?)b` | NFA only | Tier 2, Tier 3, grouped, compiled control |
+| `(?:\b\|x)*y` | default | Tier 1 | `x*y`: + grouped, compiled control | as step 1 |
+| `(?:^\|a)*b` | default | Tier 1 | `a*b`: + grouped, compiled control | as step 1 |
+| `(?:a\|\B)+c` | default | Tier 1 | `(?:a+\|\B)c`: + grouped, compiled control | as step 1 |
+| `(?:(?m:^)\|,)*z` | default | Tier 1 | `,*z`: + grouped, compiled control | as step 1 |
+| `(?:a?){2,}b` | counters kept | NFA only | `a*b`: Tier 1, grouped, compiled control | as step 1 |
+| `(?:a?){3,5}b` | counters kept | NFA only | unchanged | `a{0,5}b`: Tier 2 to 4, grouped, compiled control |
+| `(?:\b\|a){2,4}b` | counters kept | NFA only | unchanged | `(?:a{2,4}\|a?\ba?)b`: Tier 2, Tier 3, grouped, compiled control |
+| `(?:a?\b)*c` | default | Tier 1 | unchanged | `(?:a\b)*c`: + grouped, compiled control |
 
-It is a completeness change, not a corpus win: on ET Open (5,410
-patterns), the Snort community rules (633) and OWASP CRS (303), no NFA
-changes (section 9). The gain is on patterns people and fuzzers can write:
-in a grammar of assertions, optional pieces and nested repetitions, 96% of
-the zero-width cycle rejections go away in the default configuration and
-99% with counters kept (section 9).
+Unchanged by either:
 
-Unchanged:
-
-- The shared analysis keeps rejecting zero-width cycles. They still occur:
-  a loop over the rewrite budget (section 4.6), a build the guard replaces
-  (section 5.4), an HIR built with the rewrite switched off (tests).
-- The engines keep their handling of zero-width cycles (Tier 1 epsilon
-  cycles, NFA nullable counter bodies, the Tier 3 break path) for the same
-  reason, and their tests keep it covered (section 7.1).
+- The shared analysis keeps rejecting zero-width cycles, and the engines
+  keep their handling of them (Tier 1 epsilon cycles, NFA nullable counter
+  bodies, the Tier 3 break path). After step 1 they come from the shapes of
+  4.5; after the full rule from a loop over its budget or a build its guard
+  replaces. Their tests keep that handling covered (4.6, 9.1).
 - The public API, `RegexConfig`, and every match result.
 
 ## 2. Semantics
@@ -190,7 +210,7 @@ which is part of `⋃_{n≤k≤m} P^k` when `a + b ≤ m`. So `P{n,m} | T'_n` is
 equivalent to `S{n,m}` when `m` is unbounded or `m ≥ 2n - 2`: always for
 `n = 2`. Otherwise it can match more: anchored, `(?:\b|[a ]){3}` does not
 match `aa a`, but `[a ]{3}|[a ]{0,2}\b[a ]{0,2}` does (two laps on each
-side of the `\b` before the space). The checks of section 9 include this
+side of the `\b` before the space). The checks of section 11 include this
 counterexample.
 
 ### 3.5 Bottom-up, and the counts
@@ -241,7 +261,7 @@ match, which depends only on the set. The greedy flag is copied anyway.
 - **`*` as `{0,N}`**, `N` the largest count. Not equivalent (`a*` and
   `a{0,3}` on `aaaa`); `P* = P{0,N}` only on haystacks of at most `N` bytes.
   Not needed: Theorem 2 covers unbounded loops directly.
-- **Rewriting the pattern in `hir_optimize`.** Equally exact, but it also
+- **The full rewrite in `hir_optimize`.** Equally exact, but it also
   rewrites bounded repetitions that the builder unrolls (no loop) and
   changes how they unroll. In the reference fuzz, 12 of 3,000 rewritten
   patterns lost Tier 1 (short form), and 10 lost Tier 1 and 1 lost Tier 2
@@ -249,9 +269,315 @@ match, which depends only on the set. The greedy flag is copied anyway.
   `(?:(?:a(?:(?m:$)|\z)\z)+){0,5}`: its `{0,5}` pays four more optional
   splits than `{4,5}` and no longer fits the unroll limit. It also rewrote
   three corpus patterns (`?` over a body that can match empty) for nothing.
-  Rewriting where the builder makes a loop changes no corpus NFA.
+  Rewriting where the builder makes a loop changes no corpus NFA. Step 1
+  stays in `hir_optimize` because it only rewrites unbounded loops, which
+  the builder never unrolls (4.3).
+- **Step 1 on bounded loops.** A first prototype of step 1 also rewrote
+  `S{0,m}` to `P{0,m}` and `S{1,m}` to `P{1,m} | Z`. Exact, and the
+  grammar fuzz found no engine lost, but it can lose Tier 1 in two ways.
+  The estimate can grow: a branch `X*` with a multi-byte `X` costs as much
+  as the `X+` that replaces it, and lowering `{1,m}` to `{0,m}` adds a
+  split: in `(?:(?:abc)*|efghi){1,3}x` the repetition estimates 32 states,
+  within the default unroll limit of 32, and `(?:(?:abc)+|efghi){0,3}`
+  estimates 33 and becomes a counter. And bodies can become equal and
+  merge: `a{0,30}(?:\b|a){0,5}x` becomes `a{0,30}a{0,5}x`, merged into
+  `a{0,35}`, a counter. Whether a bounded repetition is unrolled (no loop,
+  no cycle) or gets a counter is only known in the builder (7.2).
 
-## 4. Algorithm
+## 4. Step 1: the small rule
+
+### 4.1 Rule
+
+The rule applies in `hir_optimize` to a repetition `S{n,}` with no upper
+bound (`*`, `+`, `{n,}`) whose body has a zero-width path (4.4), once the
+body is optimized. The branches of `S` are its alternatives if it is an
+alternation, else `S` itself. Each branch must be one of:
+
+- *zero-width*: it only matches the empty string (`is_zero_width`:
+  `maximum_len() == Some(0)`; assertions, `ε`, and their concatenations
+  and alternations). It goes to `Z`.
+- *consuming*: it has no zero-width path. It goes to `P`.
+- `X{0,k}`, `k` bounded or not, with a consuming `X`. `X{1,k}` goes to `P`
+  and `ε` to `Z`.
+
+If a branch is none of these, the repetition is left as written.
+Otherwise, with `Z` and `P` the alternations of their branches:
+
+| Lower bound `n` | `Z` holds everywhere | Result |
+|---|---|---|
+| any | yes | `P*` (`ε` without `P`) |
+| 0 | no | `P*` |
+| 1 | no | `P+ \| Z` (`Z` without `P`) |
+| 2 or more | no | left as written |
+
+"`Z` holds everywhere" is `matches_empty_everywhere(Z)`: some branch of
+`Z` crosses no assertion (an `ε` branch, or the `ε` of an `X{0,k}`). It is
+syntactic: `\b|\B` holds everywhere but is not detected, and
+`(?:\b|\B|a)+` becomes `(?:a+|\b|\B)`, still exact.
+
+Build the result with `collapse_repetition`, so nested quantifiers still
+collapse (`(?:(?:ab)+)*` to `(?:ab)*`), and `dedup_branches`; copy the
+greedy flag.
+
+| Written | Step 1 |
+|---|---|
+| `(?:\b\|a)*` | `a*` |
+| `(?:$\|a\|b)*` | `(?:a\|b)*` |
+| `(?:\B\|a)+` | `(?:a+\|\B)` |
+| `(?:\b\|a{0,2}\|b)+` | `(?:a{1,2}\|b)*` |
+| `(?:\B\|(?:ab)*)+` | `(?:ab)*` |
+| `(?:a{0,2})+` | `(?:a{1,2})*` |
+| `(?:a?){2,}`, `(?:e\|){2,}` | `a*`, `e*` |
+| `(?:e*\|y){40,}` | `(?:e+\|y)*` |
+| `(?:\b\|a){2,}`, `(?:a?\b)*`, `(?:\b\|a){1,5}` | unchanged |
+
+### 4.2 Exact
+
+Theorem 2 with `m = ∞` (3.3): `S* = P*`, `S+ = P+ | Z`, and
+`S{n,} = P{0,∞} = P*` for every `n` when `Z` holds everywhere. The rule
+computes `Z_S` and `P_S` (3.1) only where they are immediate: a zero-width
+branch is all `Z` (its spans are all empty), a consuming branch is all `P`
+(first row of the table of 3.1), and `X{0,k}` with a consuming `X` splits
+into `ε` and `X{1,k}` (repetition row); an alternation is the union of its
+branches.
+
+The result has no zero-width lap: `P` has no zero-width path (its branches
+consume, or are `X{1,k}` with a consuming `X`) and `Z` is outside the loop,
+so the loop adds no zero-width cycle (3.7). `hir_optimize` is bottom-up: a
+loop inside the body is rewritten before the outer loop is examined.
+
+Checked against the regex crate: 20 pairs equal on every haystack and
+context, 5 deliberately wrong variants caught (record).
+
+### 4.3 No budget, guard or switch
+
+- **Size.** Every branch of `S` is kept once (`X{0,k}` becomes `X{1,k}`);
+  nothing is copied.
+- **Counts.** The upper bound stays unbounded, the lower bound drops to 0
+  or stays 1, `X{1,k}` keeps `k`: `check_repetition` accepts every count it
+  accepted.
+- **Estimate.** `estimate_nfa_states` never grows. Branch by branch, the
+  part in `P` costs no more than the branch (`X{1,k}` one split less than
+  `X{0,k}` when `k` is bounded, `X+` the same as `X*` or one less), and the
+  zero-width branches and their splits leave the loop. `S*` costs
+  `|S| + 1` and `P*` `|P| + 1`; `S+` costs `|S| + 1` and `P+ | Z` at most
+  `|P| + 1 + |Z| + 1 = |S| + 1`; `S{n,}`, `n ≥ 2`, costs `n·|S| + 1`
+  against `|P| + 1` for `P*`. `try_unroll`'s cost is the estimate, so every enclosing repetition
+  unrolls at least what it unrolled, and `max_estimated_states` rejects
+  nothing new.
+- **Loops.** The builder never unrolls an unbounded repetition: it makes a
+  loop, `n - 1` copies and a loop, or a counter. The only bounded
+  repetition the rule creates is `X{1,k}` inside `P`, which costs less than
+  the `X{0,k}` it replaces.
+
+So step 1 is a pattern-to-pattern rewrite like the others in
+`hir_optimize`: estimation, building and every engine see the rewritten
+tree (`parse_hir`, `lib.rs:1177`; `build_with_syntax`, `lib.rs:3003`),
+with no estimate change and nothing to switch off. `RegexBuilder::build`
+(`lib.rs:3007`) still builds an HIR as given, cycles included. Measured on
+the grammar: no engine lost, no new compile error, NFA state bytes over
+the changed patterns -22% (default) and -19% (counters kept).
+
+One way to lose an engine remains, through `merge_repetitions`, which
+merges adjacent bounded repetitions with equal bodies before trying to
+unroll them. A rewrite inside the bodies can make them equal:
+`(?:(?:\b|a)*b){0,5}(?:a*b){0,5}x` becomes
+`(?:a*b){0,5}(?:a*b){0,5}x`, merged into `(?:a*b){0,10}`, over the unroll
+limit: Tier 1 is lost (grouped, compiled control, Tier 3, Tier 4
+gained). That is what the builder does with the pattern written that way,
+and what stripping captures already does: `(?:(a*)b){0,5}(?:a*b){0,5}x`
+loses Tier 1 the same way today. The merge is the cause (section 12); the
+grammar fuzz never produced such a pair.
+
+### 4.4 Where
+
+`hir_optimize.rs`, `optimize_node`, `HirKind::Repetition` branch (line
+97): `without_zero_width_laps(rep.min, rep.max, rep.greedy, sub)` in place
+of `collapse_repetition(...)`, falling back to `collapse_repetition` when
+the rule does not apply. The module documentation lists it as
+transformation 6. It reuses `is_zero_width`, `matches_empty_everywhere`,
+`dedup_branches` and `collapse_repetition`, and adds:
+
+`has_zero_width_path`: `Empty`, `Look`: true. `Literal`: only if empty.
+`Class`: false (an empty class never matches and has no zero-width path).
+`Capture`: its sub. `Concat`: all parts. `Alternation`: any. `Repetition`:
+`min == 0` or its sub. This is exactly "`z` is not none" (3.1). Do not use
+`properties().minimum_len() == Some(0)`: regex-syntax gives `None` for a
+repetition of a never-matching class even with `min == 0`, which has a
+zero-width path in the NFA. Called on the body and its branches at each
+unbounded repetition, it costs `O(depth × size)` under regex-syntax's nest
+limit (250).
+
+The prototype (`small-rule.patch` in the record) is 70 lines. Its
+`SMALL_RULE` toggle exists for the harnesses only: do not copy it.
+
+### 4.5 What step 1 leaves
+
+| Shape | Example | Why step 1 leaves it |
+|---|---|---|
+| bounded loop | `(?:\b\|a){1,40}`, `(?:a?){3,5}` | unrolled, it makes no loop; whether it is unrolled is only known in the builder (7.2); rewriting it in `hir_optimize` can lose Tier 1 (3.9) |
+| lower bound of 2 or more, `Z` with assertions | `(?:\b\|a){2,}` | needs `T_n` (3.3): copies of `P` |
+| any other branch that can match empty | `(?:a?\b)*`, `(?:a?b?)*`, `(?:(?:\b\|a){0,3}\|b)*` | `p` of a concatenation copies its tail (3.1, 6.6); a bounded inner loop is left, so its outer one is |
+
+`?` and `{1}` make no loop and have no cycle. Loops the builder makes
+itself (`decompose_unbounded`'s `X{n-1}X+`) come from `X{n,}`, `n ≥ 2`,
+which step 1 has already rewritten or left.
+
+On the grammar, step 1 removes 1,061 of 2,558 zero-width cycle rejections
+in the default configuration (41%), 801 of 3,217 with counters kept (25%)
+and 836 of 3,363 with counters kept and decomposed (25%). The first
+prototype, which also rewrote `{0,m}` and `{1,m}`, removed 41%, 43% and
+41%: the difference is bounded loops that get a counter when nothing is
+unrolled.
+
+### 4.6 Tests
+
+**Existing tests that change.** With the prototype,
+`cargo test --release -p rethoc-engine --lib` passes 1,141 tests and fails
+9, listed here; no match result changed. A pattern whose cycle step 1
+removes no longer covers the cycle handling it was written for, so each
+keeps its new form and gets a companion that step 1 leaves: same
+haystacks matched (regex crate, every haystack up to 8 bytes over the
+test's alphabet) and the same engines as the original today (record).
+
+| Test | Why it fails | Change |
+|---|---|---|
+| `hir_optimize::tests::test_keep_conditional_empty_matches` (`hir_optimize.rs:512`) | expects `(?:\b\|a)*x` unchanged; now `a*x` | move it to the rewrite tests; `(?:\b\|a)?x`, `(?:\b\|a){2,}x`, `(?:\ba?)*x` stay unchanged |
+| `dfa::tier1::assertion_tests::generated_loop_retains_a_compiled_epsilon_cycle` (`assertion_tests.rs:162`) | the generator's `(?:{first}{second}\|a)*` becomes `a*`: no cycle | in the generator (`assertion_tests.rs:121`) and this test, `(?:{first}{second}a?\|a)*.{second}{first}`: still a cycle and Tier 1 (checked for `\b(?m:^)`, `$\b{start}`, `\B\B`); update the generator's comment |
+| `tests::test_decompose_unbounded_is_the_written_decomposition` (`lib.rs:16934`) | `(?:e\|){2,}d` becomes `e*d` (estimate 3), the written `(?:e\|)(?:e\|)+d` becomes `(?:e\|)e*d` (5) | move `(?:e\|){2,}d` to `DECOMPOSE_MATCH_ONLY` (`lib.rs:16907`) |
+| `test_epsilon_cycle_assert_oom` (`lib.rs:12532`), `^a{2,5}(?:b\|\b\|\B)*$` | memory 1,252 to 1,116 | new size; companion `^a{2,5}(?:(?:b\|\b\|\B)b*)*$` |
+| `test_tier3_break_path_epsilon_cycle` (`lib.rs:14116`, Bug 59), `^y{4,30}((x\| *\| +))*$` | 2,136 to 2,102 | new size; companion `^y{4,30}((x\| *\| +) *)*$` |
+| `test_min_zero_inside_one_plus` (`lib.rs:6914`), `^x(a{0,2})+y$` | 1,082 to 1,048 | new size; companion `^x(a{0,2}a?)+y$` |
+| `test_nfa_unbounded_nullable_counter_body` (`lib.rs:14222`, Bug 61), `(e*){2,}d` | 1,000 to 904 | new size; companion `(e*e?){2,}d` |
+| `test_nfa_unbounded_nullable_counter_body_kept_counter` (`lib.rs:14235`), `(e*\|y){40,}d` | declared tier 0, now 1 | new tier and size; companion `(e*e?\|y){40,}d` |
+| `test_nfa_unbounded_nested_nullable_counter_bodies` (`lib.rs:14248`), `^((e*){30,}f?){30,}d$` | 1,270 to 1,203 | new size; companion `^((e*e?){12,}f?){30,}d$` (with `{30,}` inside, the longer body exceeds `max_estimated_states`) |
+
+**New tests.**
+
+- `hir_optimize` unit tests: the pairs of the record as `assert_opt`
+  cases (written, expected), and the shapes of 4.5 unchanged.
+- `rewritten_zero_width_patterns` (`hir_optimize.rs:642`) feeds
+  `test_zero_width_rewrites_match_the_oracle` (the regex crate on the
+  pattern and its optimized form) and `test_zero_width_rewrites_on_every_engine`
+  (`lib.rs:17195`, every engine). Add wraps that reach the rule:
+  `(?:{}|a)*`, `(?:{}|a)+`, `(?:{}|a?)+`, `(?:{}|a){2,}`,
+  `(?:{}|a{0,2}|b)*`. regex-syntax prints a repetition of a repetition
+  without a group (`(?:a{1,2})*` as `a{1,2}*`, `(?:X+)?` as the lazy
+  `X+?`), so the oracle test must wrap it before parsing the printed form.
+- No engine lost: the rule has no switch, so there is no permanent A/B
+  test. Run the record's A/B harness on the implementation with a local,
+  uncommitted toggle, both seeds, and compare with the record.
+
+**Wider checks.** Corpus reports (`et_report`, `snort_report`,
+`crs_report`): unchanged. `rethoc check fuzz` and `sweep` batches, scoped
+to what the change reaches. Compile path only: no Callgrind gate.
+
+### 4.7 Acceptance criteria
+
+1. Every engine agrees with the regex crate on the new wraps, whole and
+   split, Tier 3 aside; the identity tests pass.
+2. The shapes of 4.1 leave no zero-width cycle; the shapes of 4.5 are
+   rejected as today.
+3. No engine lost and no new compile error in the A/B, both seeds, three
+   configurations; no NFA change on ET Open, Snort, CRS.
+4. The tests of 4.6 changed as described, cycle handling covered by the
+   companions.
+5. The Tier 4 bug of section 12 fixed first or in the same change.
+
+### 4.8 Evidence
+
+Details and raw outputs in the record.
+
+- **Identities:** 20 pairs equal on every haystack up to 6 bytes over
+  `a b _ space \n` (19,531) in 42 contexts; 5 wrong variants differ
+  (dropping `Z` from `{1,5}`, a `{2,}` or `{2,4}` without `T_n`, dropping
+  the `ε` of an `X{0,k}`).
+- **Prototype A/B:** 20,000 grammar patterns (two seeds), default, counters
+  kept, counters kept and decomposed. Tier 0 of every changed build agrees
+  with the regex crate on every haystack up to 5 bytes, whole and split in
+  two (about 92 million runs of the other engines). Rejections as in 4.5.
+  No new compile error, no engine lost. Gained, default: grouped 2,124,
+  compiled control 1,062, Tier 1 41; counters kept: grouped 1,736,
+  compiled control 868, Tier 1 100, Tier 4 50.
+- **Corpora:** no NFA change on ET Open, Snort, CRS, either configuration.
+- **Constructed cases:** the merge of 4.3; the Tier 1 losses of the first
+  prototype (3.9); the Tier 4 route of section 12.
+
+## 5. Decision: what step 1 leaves
+
+Both options start from step 1.
+
+### 5.1 Option A: reject them at engine level (recommended)
+
+The shapes of 4.5 stay rejected as today: `Rejection::ZeroWidthCycle` in
+the shared analysis (grouped NFA, sparse counting, compiled control), the
+zero-width counter body in Tier 2. Tier 1 and the NFA run them, Tier 3 and
+Tier 4 as today.
+
+- No engine change.
+- Documentation: the `Rejection::ZeroWidthCycle` comment, the Tier 2
+  zero-width counter body comment, and the grouped and compiled-control
+  plans name the shapes of 4.5 as what still makes a zero-width cycle.
+- The cycle handling stays reachable through those shapes and covered by
+  the companions of 4.6.
+
+Optional, exact and cheap: an unbounded loop over a sequence whose parts
+all match empty everywhere, `(R1…Rk)* = (R1|…|Rk)*`, and `+` the same
+(the body matches empty everywhere); step 1 then applies to the
+alternation: `(?:a?b?)*` to `(?:a?|b?)*` to `(?:a|b)*`. Proof: each `Ri`
+is contained in the sequence, whose other parts contain `Id`, and the
+sequence in `(R1|…|Rk)^k`. Not valid with bounds (`(?:a?b?){0,2}` matches
+`aab`, `(?:a|b){0,2}` does not) or with a part that only matches empty
+where an assertion holds (`(?:a?\b)*` is not `(?:a|\b)*`). The record
+checks 6 such pairs equal and 4 wrong variants. The alternation can cost
+up to `k - 1` more split states (`(?:(?:ab)*(?:cd)*)*`), so apply it only
+when the result's estimate is not larger. Its effect on the grammar fuzz
+was not measured.
+
+### 5.2 Option B: the full rule
+
+Sections 6 to 11: every loop, rewritten in the NFA builder where it makes
+the loop (unbounded loops before `decompose_unbounded`, counters after
+`try_unroll` fails), with a node budget, a rewrite-aware estimate, a guard
+and a builder switch. Without step 1 it removes 96% of the fuzz rejections
+in the default configuration and 99% with counters kept, against step 1's
+41% and 25%.
+
+Costs: about 250 lines plus the hooks, estimate and guard; NFA state bytes
++25% and +28% over the rewritten patterns; a second build for patterns
+whose rewritten loops end with a counter; tests built with the rewrite off
+to keep cycle handling covered (9.1).
+
+On top of step 1: the builder sees step 1's output, so the measurements of
+section 11 (taken without step 1) bound what B adds and must be taken
+again; some tests of 9.1 are already changed by step 1 (4.6);
+`has_zero_width_path` is shared. B can be staged: its counter hook (7.2)
+restricted to step 1's shapes on `{0,m}` and `{1,m}` copies nothing, so it
+needs no budget; whether it needs the guard or the estimate change is not
+known, as that stage is not prototyped.
+
+### 5.3 Choosing
+
+- **A** if no rule set needs the shapes of 4.5. None of the three corpora
+  has a loop over a body that can match empty, so A loses nothing
+  measurable there. What it gives up: compiled control stays short of a
+  superset of Tier 1 on these shapes.
+- **B** if compiled control or the grouped NFA must accept every pattern
+  Tier 1 accepts, construction limits aside, or a rule set brings such
+  loops.
+
+Recommendation: A, and revisit when a corpus or a user brings such
+patterns.
+
+## 6. Option B: algorithm
+
+Sections 6 to 11 are the full rule, to implement only if option B is
+chosen (5.2). They were written and measured without step 1.
+
+When the NFA builder makes a loop (`X*`, `X+`, `X{n,}`, or a bounded
+`X{n,m}` that it does not unroll and gives a counter) and the body `X` can
+match without consuming a byte, it builds an equivalent expression instead,
+in which every lap of every loop consumes at least one byte.
 
 One crate-private module, e.g. `rethoc-engine/src/zero_width.rs`, with one
 entry point:
@@ -271,9 +597,9 @@ pub(crate) fn loop_without_zero_width_laps(
 The prototype (`prototype.patch` in the record) implements it in about 250
 lines.
 
-### 4.1 `has_zero_width_path`
+### 6.1 `has_zero_width_path`
 
-`Empty`, `Look`: true. `Literal`: only if empty. `Class`: false (an empty
+The function of step 1 (4.4), shared. `Empty`, `Look`: true. `Literal`: only if empty. `Class`: false (an empty
 class never matches and has no zero-width path). `Capture`: its sub.
 `Concat`: all parts. `Alternation`: any. `Repetition`: `min == 0` or its
 sub. This is exactly "`z` is not none". Do not use
@@ -281,14 +607,14 @@ sub. This is exactly "`z` is not none". Do not use
 repetition of a never-matching class even with `min == 0`, which has a
 zero-width path in the NFA.
 
-### 4.2 `z` and `p`
+### 6.2 `z` and `p`
 
 The table of 3.1, with the first row checked first in `p`: a part without a
 zero-width path is its own `p`. Without that shortcut a consuming
 concatenation is split for nothing (`(?:\b{end}|b) ` into
 `b |\b{end} `), and the copies cost unroll budget.
 
-### 4.3 `rewrite`
+### 6.3 `rewrite`
 
 Bottom-up over the body: a repetition whose rewritten body has a zero-width
 path becomes `repeat(body, n, m)`; other nodes are rebuilt from their
@@ -296,7 +622,7 @@ rewritten children; a sub-tree holding no such repetition is copied as is.
 Captures are dropped (`hir_optimize` has already stripped them, and the
 engine ignores them).
 
-### 4.4 `repeat(body, n, m)`
+### 6.4 `repeat(body, n, m)`
 
 With `zb = z(body)` and `pb = p(body)`:
 
@@ -312,13 +638,13 @@ Build with regex-syntax's smart constructors (`Hir::concat`,
 `X{1}` into `X` and `X{0}` into `ε`. Copy the greedy flag. `debug_assert!`
 the invariant of 3.5 on the result.
 
-### 4.5 Termination
+### 6.5 Termination
 
-The builder hands the result back to `hir2postfix` (section 5), which meets
+The builder hands the result back to `hir2postfix` (section 7), which meets
 its repetitions again; their bodies have no zero-width path, so
 `loop_without_zero_width_laps` returns `None` at its first check.
 
-### 4.6 Size and budget
+### 6.6 Size and budget
 
 The rewrite can grow a pattern in three ways:
 
@@ -346,7 +672,7 @@ the copy. The prototype calls `has_zero_width_path` recursively from `p` and
 `rewrite`, `O(depth × size)` under regex-syntax's nest limit (250); compute
 it once per node in the implementation.
 
-Measured on 3,000 grammar patterns, with the guard of 5.4 (record):
+Measured on 3,000 grammar patterns, with the guard of 7.4 (record):
 
 | Budget | Zero-width rejections left, default | Left, counters kept | NFA state bytes of changed patterns, default / counters kept | Tier 1 lost without the guard |
 |---|---|---|---|---|
@@ -361,11 +687,11 @@ rejection left is the build the guard kept without the rewrite.)
 `8n + 64` is the choice: at 20,000 patterns it leaves 4% of the rejections
 in the default configuration and 0.8% with counters kept.
 
-## 5. Where it runs
+## 7. Option B: where it runs
 
 Line numbers are those of `21d835a`.
 
-### 5.1 Unbounded loops
+### 7.1 Unbounded loops
 
 `hir2postfix`, `HirKind::Repetition` branch (`lib.rs:2616`), after
 `check_repetition` and before `decompose_unbounded`: if `max` is unbounded
@@ -373,7 +699,7 @@ and `loop_without_zero_width_laps` returns `Some(rw)`, mark the build as
 rewritten and return `self.hir2postfix(&rw)`. `?` and every bounded
 repetition go on as today.
 
-### 5.2 Counters
+### 7.2 Counters
 
 `emit_repetition` (`lib.rs:2671`) and `emit_bounded_repetition`
 (`lib.rs:2379`, used for runs merged by `merge_repetitions`), after both
@@ -383,9 +709,9 @@ repetition go on as today.
 received (merged ones included). An unrolled repetition makes no loop and is
 left alone; the loops inside its copies are handled when each copy is
 emitted. Both functions must be hooked and both must mark the build: the
-prototype first marked only one, and the guard of 5.4 missed 3 of 9 cases.
+prototype first marked only one, and the guard of 7.4 missed 3 of 9 cases.
 
-### 5.3 Estimate
+### 7.3 Estimate
 
 `estimate_nfa_states` (`lib.rs:2153`, repetition branch at `2183`) estimates
 an unbounded loop with a zero-width path by its rewrite, when the rewrite is
@@ -396,7 +722,7 @@ Tier 1 pattern (`lib.rs:6020`): without it `^a{2,5}(?:b|\b|\B)*$` estimates
 13 for 9 states; with it they agree. `try_unroll` then sees the size of the
 body it will actually emit.
 
-### 5.4 Guard
+### 7.4 Guard
 
 With the `8n + 64` budget and no guard, 12 of 20,000 grammar patterns lost
 Tier 1 in the default configuration: a rewritten loop's new bounded pieces
@@ -415,35 +741,35 @@ a rewrite could add (`TooManyCounters`: the union form can add up to `2n`
 counters against `MAX_COUNTERS = 256`; `PatternTooComplex`). The fuzz
 measures no new compile error with or without the guard.
 
-### 5.5 Switch
+### 7.5 Switch
 
 A crate-private field on `RegexBuilder` (rewrite on by default), read by
-5.1 to 5.3, set off by the guard's second build and by tests (7.1). No
+7.1 to 7.3, set off by the guard's second build and by tests (9.1). No
 `RegexConfig` field: the rewrite changes no result, only which engines are
 eligible. The prototype uses a global `AtomicBool` for its harnesses
 instead: do not copy that.
 
-### 5.6 Limits
+### 7.6 Limits
 
-Counts as in 3.5; node budget as in 4.6; `MAX_COUNTERS` and
+Counts as in 3.5; node budget as in 6.6; `MAX_COUNTERS` and
 `PatternTooComplex` through the guard. The grouped and compiled-control
 construction limits are unchanged and apply to the rewritten NFA.
 
-## 6. Prototype
+## 8. Option B: prototype
 
 `plans/verification/zero-width-repeats/prototype.patch`, against `21d835a`:
-`zero_width.rs`, the hooks of 5.1 and 5.2, the estimate of 5.3, the guard of
-5.4, and `matches_empty_everywhere` made `pub(crate)`. Prototype-only parts
-not to copy: the public `ZERO_WIDTH_REWRITE` toggle (5.5), the `ZW_MUL` and
+`zero_width.rs`, the hooks of 7.1 and 7.2, the estimate of 7.3, the guard of
+7.4, and `matches_empty_everywhere` made `pub(crate)`. Prototype-only parts
+not to copy: the public `ZERO_WIDTH_REWRITE` toggle (7.5), the `ZW_MUL` and
 `ZW_ADD` environment variables (budget sweep), the recursive
-`has_zero_width_path` calls (4.6), the `PROTOTYPE` comments.
+`has_zero_width_path` calls (6.6), the `PROTOTYPE` comments.
 
-## 7. Tests
+## 9. Option B: tests
 
-### 7.1 Existing tests that change
+### 9.1 Existing tests that change
 
-With the prototype, `cargo test --release -p rethoc-engine --lib` passes
-1,134 tests and fails 16, all listed here. No match result changed in any of
+With the prototype, without step 1, `cargo test --release -p
+rethoc-engine --lib` passes 1,134 tests and fails 16, all listed here. No match result changed in any of
 them: the match-table tests check matching before the pinned sizes, and the
 five that stop at their declared tier pass their matching once that check is
 softened (record).
@@ -460,15 +786,15 @@ softened (record).
 | `test_nfa_nullable_counter_body_kept_counter`, `test_nfa_nullable_counter_body_then_counter`, `test_nfa_nullable_nested_counter_body`, `test_nfa_unbounded_nested_nullable_counter_bodies`, `test_nfa_unbounded_nullable_counter_body_kept_counter` (match tables) | declared lowest tier 0, now 1 to 3 (`(e?){40}d` runs on Tier 2) | update tiers and sizes; two sizes grow about 4× (`((e*\|[y])){9,41}d{4,47}`: 1,204 to 4,718 bytes) because the patterns become eligible for engines that build their own tables; NFA state bytes are equal |
 
 Every test that pins a zero-width cycle exists to cover an engine's handling
-of one. That handling stays reachable (4.6, 5.4), so keep those tests on a
+of one. That handling stays reachable (6.6, 7.4), so keep those tests on a
 build with the rewrite off instead of deleting them, and add the rewritten
 case next to them. Give `run_match_test` a fourth pass (`lib.rs:5985`;
 today: as declared, unrolling off, unrolling and merging off) that builds
 with the rewrite off, so the match tables keep exercising cycle handling.
 
-### 7.2 New unit tests (`zero_width.rs`)
+### 9.2 New unit tests (`zero_width.rs`)
 
-- The identities of the record (section 9) as pairs: the rewrite of the
+- The identities of the record (section 11) as pairs: the rewrite of the
   written repetition equals the parse of the expected form, and both agree
   with the regex crate on `hir_optimize::tests::small_haystacks` inside
   contexts (`^`, `\b`, `a`, ` ` before; `$`, `\b`, `a` after).
@@ -478,7 +804,7 @@ with the rewrite off, so the match tables keep exercising cycle handling.
   with counters kept is still rejected as a zero-width cycle.
 - Termination: rewriting a result again returns `None`.
 
-### 7.3 Matching
+### 9.3 Matching
 
 `hir_optimize::tests::rewritten_zero_width_patterns` and
 `test_zero_width_rewrites_on_every_engine` (`lib.rs:17195`) already run
@@ -486,16 +812,16 @@ every engine on a grammar of zero-width patterns; add nested loops over
 bodies that can match empty, and contexts. Or port the record's grammar as a
 fixed-seed test: a few hundred patterns, every engine against the regex
 crate, whole and split in two. Skip Tier 3 as existing tests do
-(`Tier3Known`) and the Tier 4 case of section 10 until it is fixed.
+(`Tier3Known`) and the Tier 4 case of section 12 until it is fixed.
 
-### 7.4 No engine lost
+### 9.4 No engine lost
 
 A test that builds a fixed set of grammar patterns with the rewrite on and
 off, in the default configuration and with counters kept, and asserts that
 no engine eligible with the rewrite off is lost with it on, and that no
 build fails that did not fail before.
 
-### 7.5 Wider checks
+### 9.5 Wider checks
 
 - Corpus reports (`et_report`, `snort_report`, `crs_report`): unchanged.
 - `rethoc check fuzz` and `sweep` batches with `--compiled-control` and
@@ -505,23 +831,23 @@ build fails that did not fail before.
   matchers. Patterns without such loops pay one `has_zero_width_path` walk
   per loop.
 
-## 8. Acceptance criteria
+## 10. Option B: acceptance criteria
 
-1. Every engine agrees with the regex crate on the grammar batch (7.3),
+1. Every engine agrees with the regex crate on the grammar batch (9.3),
    whole and split, Tier 3 aside.
 2. With the rewrite on, a zero-width cycle rejection only remains for a loop
    over budget or a build the guard replaced.
-3. No engine lost and no new compile error (7.4), on the grammar batch and
+3. No engine lost and no new compile error (9.4), on the grammar batch and
    on the corpora.
 4. Corpora unchanged: no NFA, admission, eligibility or auto-selection
    change on ET Open, Snort, CRS.
-5. The tests of 7.1 updated as described, with cycle handling still covered
+5. The tests of 9.1 updated as described, with cycle handling still covered
    by builds with the rewrite off.
-6. The Tier 4 bug of section 10 fixed first or in the same change: the
+6. The Tier 4 bug of section 12 fixed first or in the same change: the
    rewrite makes Tier 4 the automatic choice for more patterns it gets
    wrong.
 
-## 9. Evidence
+## 11. Option B: evidence
 
 Details, reproduction and raw outputs: [the record](verification/zero-width-repeats.md).
 
@@ -547,14 +873,16 @@ Details, reproduction and raw outputs: [the record](verification/zero-width-repe
   kept).
 - **Corpora with the prototype:** ET Open, Snort, CRS: no NFA changes in
   either configuration, no engine or error change.
-- **Existing tests:** section 7.1.
+- **Existing tests:** section 9.1.
 
-## 10. Pre-existing engine bugs found
+## 12. Pre-existing engine bugs found
 
-The fuzz checks every eligible engine, so it found engine bugs that do not
-come from the rewrite: on the same changed build, tier 0 (the NFA
-simulation) gives the right answer and the engine does not. They are to be
-fixed separately; the Tier 4 one before or with this change (section 8).
+The fuzz of both prototypes checks every eligible engine, so it found
+engine bugs that come from neither rule: on the same changed build, tier 0
+(the NFA simulation) gives the right answer and the engine does not. They
+are to be fixed separately; the Tier 4 one before or with step 1 (4.7) and
+option B (10). The cases constructed for step 1 also found a builder issue
+that loses an engine without a wrong answer (last paragraph).
 
 **Tier 4: `$` followed by a start assertion, on the empty haystack.** With
 `max_unroll_states: 0`, Tier 4 answers false for `b{0,2}$^` on `""` (the
@@ -562,22 +890,51 @@ regex crate: true). Same for `b{0,2}\z\A` and `b{0,2}$(?m:^)`; `b{0,2}^`,
 `b{0,2}$` and `b{0,2}$$` are right. In the default configuration, Tier 4 is
 wrong for `b{0,50}$^` on `""` too. Without any rewrite, the automatic
 selection picks Tier 4 for `(?:b{1,3}){0,3}$^` with counters kept and the
-default matcher answers false on `""`. With the rewrite, 2 grammar patterns
+default matcher answers false on `""`. With the full rule, 2 grammar patterns
 (with counters kept, with and without `decompose_unbounded`) move from the
 NFA to Tier 4 and inherit the bug:
 `(?:(?:(?:b|^)){0,3}){3,3}(?:$(?m:^)){1,3}(?:^|b)` and
-`(?:(?:(?: ^|(?:a){1,3})|(?:[a ]|$^))){2,3}` on `""`.
+`(?:(?:(?: ^|(?:a){1,3})|(?:[a ]|$^))){2,3}` on `""`. Step 1 reaches it
+too, through patterns its grammar fuzz did not generate: with counters
+kept, the automatic selection moves `(?:\b|(?:b{1,3}){1,3})*$^`,
+`(?:\b|(?:b{1,3}){0,3})*$^` and `(?:\b|b{1,3})*$^(?:(?:c{1,3}){2,5})?`
+from the NFA (right) to Tier 4 (false on `""`).
 
 **Tier 3, never selected automatically, known broken.** With counters kept,
 `b{0,2}$^` and `b{1,3}$^` match `b` (false positive). Counting each pattern
-once per configuration, the grammar fuzz found 126 cases where Tier 3
+once per configuration, the full rule's fuzz found 126 cases where Tier 3
 becomes eligible with the rewrite and is wrong, 17 where it is wrong with or
 without the rewrite, and 2 where it was right before the NFA changed, with
-tier 0 right after. Both false positives and
-false negatives, mostly around start assertions after consumption
-(`b(?m:^)`) or `$` followed by `^`. Examples are in the record.
+tier 0 right after. Step 1's fuzz found 6, 14 and 2 (the last one the same
+pattern as for the full rule: both rewrite its `(?:(?:$| ))*` to ` *`).
+Both false positives and false negatives, mostly around start assertions
+after consumption (`b(?m:^)`) or `$` followed by `^`. Examples are in the
+record.
 
-## 11. Risks
+**Merging can lose Tier 1** (an eligibility loss, not a wrong answer).
+`merge_repetitions` merges adjacent bounded repetitions with equal bodies
+before trying to unroll them. So `a{0,30}a{0,5}x` gets a counter (Tier 2;
+Tier 1 with merging off) although each piece unrolls, and
+`(?:(a*)b){0,5}(?:a*b){0,5}x`, whose bodies are equal once `hir_optimize`
+strips the capture, loses Tier 1 the same way. The option's documentation
+says that merging "often enables a faster execution tier"; here it
+disables one. A fix would merge only when the merged run still unrolls or
+the pieces would get counters anyway. Step 1 can produce such pairs
+(4.3).
+
+## 13. Risks
+
+Step 1:
+
+- More patterns reach the Tier 4 bug of section 12: fix it first.
+- A rewrite can make two adjacent bounded bodies equal, and their merge
+  can lose Tier 1 (4.3, section 12).
+- Engines become eligible for more patterns, Tier 3 included; it is never
+  selected automatically.
+- Zero-width cycles remain for the shapes of 4.5 (by design under
+  option A).
+
+Option B:
 
 - Rare zero-width cycles remain by design (budget, guard).
 - Larger NFAs for rewritten patterns (+25% to +28% state bytes in the
@@ -588,16 +945,32 @@ false negatives, mostly around start assertions after consumption
   selected automatically.
 - A second build for patterns whose rewritten loops end with a counter.
 
-## 12. Implementation steps
+## 14. Implementation steps
 
-1. Fix the Tier 4 bug of section 10 (separate change, before or with this
-   one), with the repros there as tests.
-2. Add `zero_width.rs` and its unit tests (7.2).
-3. Add the builder switch (5.5), the hooks (5.1, 5.2), the estimate (5.3)
-   and the guard (5.4).
-4. Update the tests of 7.1; add 7.3 and 7.4.
-5. Corpus reports and CLI batches (7.5).
-6. Documentation: the `hir_optimize` module comment (its `(?:\b|a)*x`
-   example stays true), `Rejection::ZeroWidthCycle` and the Tier 2
-   zero-width counter body comment (now only reached by fallbacks), and the
-   grouped and compiled-control plans' notes on zero-width cycles.
+Step 1:
+
+1. Fix the Tier 4 bug of section 12 (separate change, before or with step
+   1), with the repros there as tests.
+2. `without_zero_width_laps` and `has_zero_width_path` in `hir_optimize`
+   (4.1, 4.4), the module documentation (transformation 6; the
+   `(?:\b|a)*x` example of transformation 4 stays true), unit tests and
+   oracle wraps (4.6).
+3. The tests of 4.6, with their companions.
+4. The A/B with a local toggle, corpus reports, CLI batches (4.6).
+5. Decide (section 5).
+
+Option A:
+
+6. The documentation of 5.1. Optionally the sequence identity of 5.1, with
+   its estimate check, unit tests and an A/B.
+
+Option B:
+
+6. `zero_width.rs` and its unit tests (9.2); the builder switch (7.5), the
+   hooks (7.1, 7.2), the estimate (7.3) and the guard (7.4); measure again
+   on top of step 1.
+7. The tests of 9.1 that step 1 has not already changed; add 9.3 and 9.4.
+8. Corpus reports and CLI batches (9.5).
+9. Documentation: `Rejection::ZeroWidthCycle` and the Tier 2 zero-width
+   counter body comment (now only reached by fallbacks), and the grouped
+   and compiled-control plans' notes on zero-width cycles.

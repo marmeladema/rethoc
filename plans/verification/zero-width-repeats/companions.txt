@@ -1,0 +1,7 @@
+^a{2,5}(?:b|\b|\B)*$         = ^a{2,5}(?:(?:b|\b|\B)b*)*$       on 87381 haystacks up to 8 bytes
+^x(a{0,2})+y$                = ^x(a{0,2}a?)+y$                  on 87381 haystacks up to 8 bytes
+^y{4,30}((x| *| +))*$        = ^y{4,30}((x| *| +) *)*$          on 87381 haystacks up to 8 bytes
+(e*){2,}d                    = (e*e?){2,}d                      on 87381 haystacks up to 8 bytes
+(e*|y){40,}d                 = (e*e?|y){40,}d                   on 87381 haystacks up to 8 bytes
+^((e*){30,}f?){30,}d$        = ^((e*e?){12,}f?){30,}d$          on 87381 haystacks up to 8 bytes
+all equal
