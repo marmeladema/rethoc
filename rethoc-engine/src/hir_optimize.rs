@@ -26,7 +26,8 @@
 //!    | `*`   | `*`   | `*`    |
 //!
 //! 3. **Deduplicate alternation branches** — removes duplicate
-//!    sub-expressions and collapses multiple empty branches to one.
+//!    sub-expressions and collapses multiple empty branches to one, in
+//!    time linear in the size of the alternation.
 //!
 //! 4. **Drop zero-width no-ops** — a sub-expression that only matches
 //!    the empty string (its assertions consume nothing) and that matches
@@ -54,9 +55,11 @@
 //! `Hir::repetition`) provide additional normalization for free
 //! (flattening, adjacent-literal merging, `{0,0}` → empty, etc.).
 
+use std::hash::{Hash, Hasher};
 use std::mem;
 
-use regex_syntax::hir::{Hir, HirKind, Repetition};
+use indexmap::IndexSet;
+use regex_syntax::hir::{Class, Hir, HirKind, Repetition};
 
 /// Optimize an HIR tree by stripping captures, collapsing nested
 /// quantifiers, deduplicating alternation branches, dropping zero-width
@@ -251,20 +254,110 @@ fn run_has(run: &[Hir], sub: &Hir) -> bool {
 ///
 /// Uses `Hir`'s `PartialEq` to detect equal sub-trees.  Preserves
 /// the first occurrence of each unique branch and the relative order.
+/// The branches go through a hash set ([`BranchKey`]), so a wide
+/// alternation costs time linear in its size (Bug 85): comparing each
+/// branch with every earlier one took minutes on a pattern of 200,000
+/// branches, before the compile limit rejected it.  The hasher is seeded
+/// at random, so a pattern cannot be built to make every branch collide.
+/// Nested alternations hash their branches again at each level: time
+/// O(size × depth), the depth bounded by the parser's nesting limit.
 fn dedup_branches(subs: &mut Vec<Hir>) {
-    let mut i = 0;
-    while i < subs.len() {
-        if subs[..i].iter().any(|s| s == &subs[i]) {
-            subs.remove(i);
-        } else {
-            i += 1;
+    if subs.len() < 2 {
+        return;
+    }
+    let unique: IndexSet<BranchKey, ahash::RandomState> = subs.drain(..).map(BranchKey).collect();
+    subs.extend(unique.into_iter().map(|key| key.0));
+}
+
+/// A branch as a hash set key: `Hir`'s equality, and a [`structural_hash`]
+/// that agrees with it (`regex-syntax` implements no `Hash` for its HIR).
+struct BranchKey(Hir);
+
+impl PartialEq for BranchKey {
+    fn eq(&self, other: &Self) -> bool {
+        #[cfg(test)]
+        tests::BRANCH_COMPARISONS.set(tests::BRANCH_COMPARISONS.get() + 1);
+        self.0 == other.0
+    }
+}
+
+impl Eq for BranchKey {}
+
+impl Hash for BranchKey {
+    fn hash<H: Hasher>(&self, hasher: &mut H) {
+        structural_hash(&self.0, hasher);
+    }
+}
+
+/// Feed `hir` to `hasher` so that equal expressions (`Hir`'s `PartialEq`,
+/// which compares the kind and the properties derived from it) hash
+/// equally.  `regex-syntax` does not implement `Hash` for its HIR.
+/// Recursion is bounded by the parser's nesting limit, like the rest of
+/// this pass.
+fn structural_hash(hir: &Hir, hasher: &mut impl Hasher) {
+    match hir.kind() {
+        HirKind::Empty => hasher.write_u8(0),
+        HirKind::Literal(lit) => {
+            hasher.write_u8(1);
+            lit.0.hash(hasher);
+        }
+        HirKind::Class(Class::Bytes(class)) => {
+            hasher.write_u8(2);
+            hasher.write_usize(class.ranges().len());
+            for range in class.ranges() {
+                hasher.write_u8(range.start());
+                hasher.write_u8(range.end());
+            }
+        }
+        HirKind::Class(Class::Unicode(class)) => {
+            hasher.write_u8(3);
+            hasher.write_usize(class.ranges().len());
+            for range in class.ranges() {
+                hasher.write_u32(u32::from(range.start()));
+                hasher.write_u32(u32::from(range.end()));
+            }
+        }
+        HirKind::Look(look) => {
+            hasher.write_u8(4);
+            hasher.write_u32(look.as_repr());
+        }
+        HirKind::Repetition(rep) => {
+            hasher.write_u8(5);
+            rep.min.hash(hasher);
+            rep.max.hash(hasher);
+            rep.greedy.hash(hasher);
+            structural_hash(&rep.sub, hasher);
+        }
+        HirKind::Capture(cap) => {
+            hasher.write_u8(6);
+            cap.index.hash(hasher);
+            cap.name.hash(hasher);
+            structural_hash(&cap.sub, hasher);
+        }
+        HirKind::Concat(subs) | HirKind::Alternation(subs) => {
+            hasher.write_u8(if matches!(hir.kind(), HirKind::Concat(_)) {
+                7
+            } else {
+                8
+            });
+            hasher.write_usize(subs.len());
+            for sub in subs {
+                structural_hash(sub, hasher);
+            }
         }
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::cell::Cell;
+
     use super::*;
+
+    thread_local! {
+        /// Comparisons of two [`BranchKey`]s made on this thread.
+        pub(super) static BRANCH_COMPARISONS: Cell<usize> = const { Cell::new(0) };
+    }
 
     /// Helper: parse a pattern to HIR (without optimization), then
     /// optimize and return the result.
@@ -448,6 +541,100 @@ pub(crate) mod tests {
     fn test_dedup_alternation_all_same() {
         // a|a|a → a
         assert_opt("a|a|a", "a");
+    }
+
+    #[test]
+    fn test_dedup_alternation_far_apart() {
+        assert_opt("ab|cd|ab|ef|cd|gh|ab", "ab|cd|ef|gh");
+    }
+
+    /// Equal expressions hash equally, written in different ways that
+    /// parse or optimize to the same tree.
+    #[test]
+    fn test_structural_hash_agrees_with_eq() {
+        use std::hash::BuildHasher;
+        let patterns = [
+            "ab",
+            "(?:ab)",
+            "(ab)",
+            "a{1}b",
+            "a",
+            "[a]",
+            "[ab]",
+            "a|b",
+            "[a-b]",
+            "a?",
+            "a{0,1}",
+            "a*",
+            "(?:a+)*",
+            "a+",
+            "a+?",
+            "a{2,}",
+            "aa+",
+            "a{2,5}",
+            r"\b",
+            r"\B",
+            "^",
+            "$",
+            "(?m:^)",
+            r"(?:\b|a)",
+            r"(?:a|\b)",
+            "(?:ab|cd)",
+            "(?:ab|cd)e",
+            "",
+            "(?:)",
+            "(?i)a",
+            "[aA]",
+            "(?u:é)",
+            "(?u:[é-ê])",
+            "(?u:[é-ë])",
+            "[a&&b]",
+            r"\xff",
+        ];
+        let hashes = ahash::RandomState::new();
+        let hash = |hir: &Hir| {
+            let mut hasher = hashes.build_hasher();
+            structural_hash(hir, &mut hasher);
+            hasher.finish()
+        };
+        let hirs: Vec<Hir> = patterns
+            .iter()
+            .flat_map(|pattern| [raw(pattern), opt(pattern)])
+            .collect();
+        let mut equal_pairs = 0;
+        for x in &hirs {
+            for y in &hirs {
+                if x == y {
+                    assert_eq!(hash(x), hash(y), "{x:?} and {y:?}");
+                    equal_pairs += 1;
+                }
+            }
+        }
+        assert!(
+            equal_pairs > 2 * hirs.len(),
+            "only {equal_pairs} equal pairs"
+        );
+    }
+
+    /// Bug 85: an alternation of 200,000 branches, half of them repeats.
+    /// Each repeat is compared with its first occurrence, and distinct
+    /// branches rarely (the hash set compares entries whose short tags
+    /// collide, a few per cent): comparing each branch with every earlier
+    /// one made 10^10 comparisons.
+    #[test]
+    fn test_dedup_wide_alternation() {
+        const DISTINCT: usize = 100_000;
+        let branch = |i: usize| Hir::literal(format!("x{i:06}y").into_bytes());
+        let mut subs: Vec<Hir> = (0..DISTINCT).chain(0..DISTINCT).map(branch).collect();
+        BRANCH_COMPARISONS.set(0);
+        dedup_branches(&mut subs);
+        let comparisons = BRANCH_COMPARISONS.get();
+        assert_eq!(subs.len(), DISTINCT);
+        assert!(subs.iter().enumerate().all(|(i, sub)| *sub == branch(i)));
+        assert!(
+            (DISTINCT..2 * DISTINCT).contains(&comparisons),
+            "{comparisons} comparisons"
+        );
     }
 
     // ── Combined: capture strip + quantifier collapse ──
