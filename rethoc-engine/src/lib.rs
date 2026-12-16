@@ -4165,10 +4165,7 @@ impl MatcherMemory {
         &'a mut self,
         regex: &'a Regex,
     ) -> Result<AnyMatcher<'a>, CompiledControlError> {
-        Ok(AnyMatcher::Compiled(CompiledMatcher {
-            regex,
-            stream: CompiledStream::new(regex)?,
-        }))
+        Ok(AnyMatcher::Compiled(CompiledMatcher::new(regex)?))
     }
 
     /// Create a matcher forced to a specific execution tier.

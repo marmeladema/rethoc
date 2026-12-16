@@ -1191,9 +1191,65 @@ patterns of `\b`, `\d` and `\.` over inputs of 16 to 616 bytes from a
 few bytes, whole and in chunks of 1, 17 and up to 40, built 6,789 plans
 with shared scans, of which 5,724 ran pair scans, without a mismatch.
 
+### Chunk entry
+
+What separates the variant from warm Tier 1 on `aws_key_text`: an `A`
+every 69 bytes, one scan state (`memchr` for `A`), then a step or two
+back to it. Measured with code alignment pinned, as `.cargo/config.toml`
+now does; compiled over Tier 1 warm:
+
+| Chunks | Ratio |
+|---|---|
+| 16 KiB, whole, 1,500 bytes | 1.16 to 1.19 |
+| 16 bytes | 1.94 |
+| 1 byte | 1.80 |
+| short streams, 64 and 1,500 bytes | 1.33, 1.39 (1.16 at 1,500 with another window each pass) |
+
+- **Long chunks: the general loop.** Both engines make the same `memchr`
+  calls and the same branch misses (17,300 a MiB). The variant runs 84
+  instructions a candidate in its loop against Tier 1's 45:
+  - the dispatch on the kind of search, through a jump table;
+  - the loop's variables saved around the search;
+  - the pause's bookkeeping;
+  - the table's base reloaded from the stack at every step.
+
+  A loop of Tier 1's shape for this plan's shape (one scan state for one
+  byte, no pause; a measurement, not kept) runs at Tier 1's speed:
+  863,000 cycles a MiB against 882,000. So the gap is the loop's
+  generality, not the table. Removing only the dispatch gains 1 %. A
+  table by byte, without the class lookup, is 3 to 4 % slower (open
+  question 1).
+- **Short chunks: the cost of a call.** A call costs 139 instructions
+  more than Tier 1's, whose chunk is inlined in the dispatcher:
+  - the plan found again from the regex, with the call: 31;
+  - `chunk_in`'s six saved registers and its frame: 47;
+  - `needles_of` for the first scan of every chunk: about 20, with the
+    variables saved around it.
+
+The matcher now holds the plan, looked up when it is made; `chunk_in` is
+unchanged (the same machine code). On the cases a call reaches:
+
+- **16-byte chunks:** 5 % faster where the stream scans (`aws_key_text`,
+  `literal_sparse`, `no_prefilter`).
+- **Short streams:** 2 to 11 % faster at 64 bytes, up to 10 % at 1,500.
+- **Streams decided at the first byte** (`anchored`,
+  `tier2_anchored_*`): 8 to 21 % faster.
+- **16 KiB chunks:** unchanged.
+
+Starting `chunk_in` with the needles of the state it starts in would
+remove `needles_of` from the first scan: 10 % at 16 bytes instead of 5,
+and up to 22 % on short streams. Left out because of what it does to the
+loop. Whatever the form of the first value (bounds of the loop, or
+`needles.get`), the compiler then allocates the loop's registers
+differently and keeps the place of a search on the stack across the
+call. The instructions are the same, and long chunks get 2 % slower
+(2 to 5 % on the text fixtures).
+
 ## 13. Open questions
 
 1. Table layout: by byte class (smaller) or by byte (no class lookup).
+   On `aws_key_text`, by byte was 3 to 4 % slower (section 12, "Chunk
+   entry").
 2. Whether the outcome combinations need pruning beyond the table of
    section 5, for patterns with many live counters.
 3. Whether `Scan` can cover states that differ only in the previous-byte
