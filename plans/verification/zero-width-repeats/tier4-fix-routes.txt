@@ -1,0 +1,96 @@
+[fix-small ]
+`(?:\b|(?:b{1,3}){1,3})*$^` unroll=32 merge=true min_tier=1 tiers=[0, 1, grouped] auto=tier1: 0 mismatches / 341 inputs, nfa: 0
+`(?:\b|(?:b{1,3}){1,3})*$^` unroll=0 merge=true min_tier=4 tiers=[0, 4] auto=tier4 (not admitted by the grouped NFA: counter instance 2 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+`(?:\b|(?:b{1,3}){1,3})*$^` unroll=0 merge=false min_tier=4 tiers=[0, 4] auto=tier4 (not admitted by the grouped NFA: counter instance 2 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+[fix-small ]
+`(?:\b|(?:b{1,3}){0,3})*$^` unroll=32 merge=true min_tier=1 tiers=[0, 1, grouped] auto=tier1: 0 mismatches / 341 inputs, nfa: 0
+`(?:\b|(?:b{1,3}){0,3})*$^` unroll=0 merge=true min_tier=4 tiers=[0, 4] auto=tier4 (not admitted by the grouped NFA: counter instance 2 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+`(?:\b|(?:b{1,3}){0,3})*$^` unroll=0 merge=false min_tier=4 tiers=[0, 4] auto=tier4 (not admitted by the grouped NFA: counter instance 2 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+[fix-small ]
+`(?:\b|b{1,3})*$^(?:(?:c{1,3}){2,5})?` unroll=32 merge=true min_tier=1 tiers=[0, 1, grouped] auto=tier1: 0 mismatches / 341 inputs, nfa: 0
+`(?:\b|b{1,3})*$^(?:(?:c{1,3}){2,5})?` unroll=0 merge=true min_tier=4 tiers=[0, 4] auto=tier4 (not admitted by the grouped NFA: counter instance 8 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+`(?:\b|b{1,3})*$^(?:(?:c{1,3}){2,5})?` unroll=0 merge=false min_tier=4 tiers=[0, 4] auto=tier4 (not admitted by the grouped NFA: counter instance 8 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+[fix-small ]
+`(?:(?:(?:b|^)){0,3}){3,3}(?:$(?m:^)){1,3}(?:^|b)` unroll=32 merge=true min_tier=0 tiers=[0] auto=nfa (not admitted by the grouped NFA: zero-width cycle through state 1): 0 mismatches / 341 inputs, nfa: 0
+`(?:(?:(?:b|^)){0,3}){3,3}(?:$(?m:^)){1,3}(?:^|b)` unroll=0 merge=true min_tier=0 tiers=[0] auto=nfa (not admitted by the grouped NFA: counter instance 4 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+`(?:(?:(?:b|^)){0,3}){3,3}(?:$(?m:^)){1,3}(?:^|b)` unroll=0 merge=false min_tier=0 tiers=[0] auto=nfa (not admitted by the grouped NFA: counter instance 4 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+[fix-small ]
+`(?:(?:(?: ^|(?:a){1,3})|(?:[a ]|$^))){2,3}` unroll=32 merge=true min_tier=0 tiers=[0] auto=nfa (not admitted by the grouped NFA: zero-width cycle through state 8): 0 mismatches / 341 inputs, nfa: 0
+`(?:(?:(?: ^|(?:a){1,3})|(?:[a ]|$^))){2,3}` unroll=0 merge=true min_tier=0 tiers=[0] auto=nfa (not admitted by the grouped NFA: counter instance 4 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+`(?:(?:(?: ^|(?:a){1,3})|(?:[a ]|$^))){2,3}` unroll=0 merge=false min_tier=0 tiers=[0] auto=nfa (not admitted by the grouped NFA: counter instance 4 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+[fix-small ]
+`(?:b{1,3}){0,3}$^` unroll=32 merge=true min_tier=1 tiers=[0, 1, grouped] auto=tier1: 0 mismatches / 341 inputs, nfa: 0
+`(?:b{1,3}){0,3}$^` unroll=0 merge=true min_tier=4 tiers=[0, 4] auto=tier4 (not admitted by the grouped NFA: counter instance 2 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+`(?:b{1,3}){0,3}$^` unroll=0 merge=false min_tier=4 tiers=[0, 4] auto=tier4 (not admitted by the grouped NFA: counter instance 2 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+[fix-small --decompose-unbounded]
+`(?:\b|(?:b{1,3}){1,3})*$^` unroll=32 merge=true decompose-unbounded min_tier=1 tiers=[0, 1, grouped] auto=tier1: 0 mismatches / 341 inputs, nfa: 0
+`(?:\b|(?:b{1,3}){1,3})*$^` unroll=0 merge=true decompose-unbounded min_tier=4 tiers=[0, 4] auto=tier4 (not admitted by the grouped NFA: counter instance 2 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+`(?:\b|(?:b{1,3}){1,3})*$^` unroll=0 merge=false decompose-unbounded min_tier=4 tiers=[0, 4] auto=tier4 (not admitted by the grouped NFA: counter instance 2 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+[fix-small --decompose-unbounded]
+`(?:\b|(?:b{1,3}){0,3})*$^` unroll=32 merge=true decompose-unbounded min_tier=1 tiers=[0, 1, grouped] auto=tier1: 0 mismatches / 341 inputs, nfa: 0
+`(?:\b|(?:b{1,3}){0,3})*$^` unroll=0 merge=true decompose-unbounded min_tier=4 tiers=[0, 4] auto=tier4 (not admitted by the grouped NFA: counter instance 2 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+`(?:\b|(?:b{1,3}){0,3})*$^` unroll=0 merge=false decompose-unbounded min_tier=4 tiers=[0, 4] auto=tier4 (not admitted by the grouped NFA: counter instance 2 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+[fix-small --decompose-unbounded]
+`(?:\b|b{1,3})*$^(?:(?:c{1,3}){2,5})?` unroll=32 merge=true decompose-unbounded min_tier=1 tiers=[0, 1, grouped] auto=tier1: 0 mismatches / 341 inputs, nfa: 0
+`(?:\b|b{1,3})*$^(?:(?:c{1,3}){2,5})?` unroll=0 merge=true decompose-unbounded min_tier=4 tiers=[0, 4] auto=tier4 (not admitted by the grouped NFA: counter instance 8 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+`(?:\b|b{1,3})*$^(?:(?:c{1,3}){2,5})?` unroll=0 merge=false decompose-unbounded min_tier=4 tiers=[0, 4] auto=tier4 (not admitted by the grouped NFA: counter instance 8 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+[fix-small --decompose-unbounded]
+`(?:(?:(?:b|^)){0,3}){3,3}(?:$(?m:^)){1,3}(?:^|b)` unroll=32 merge=true decompose-unbounded min_tier=0 tiers=[0] auto=nfa (not admitted by the grouped NFA: zero-width cycle through state 1): 0 mismatches / 341 inputs, nfa: 0
+`(?:(?:(?:b|^)){0,3}){3,3}(?:$(?m:^)){1,3}(?:^|b)` unroll=0 merge=true decompose-unbounded min_tier=0 tiers=[0] auto=nfa (not admitted by the grouped NFA: counter instance 4 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+`(?:(?:(?:b|^)){0,3}){3,3}(?:$(?m:^)){1,3}(?:^|b)` unroll=0 merge=false decompose-unbounded min_tier=0 tiers=[0] auto=nfa (not admitted by the grouped NFA: counter instance 4 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+[fix-small --decompose-unbounded]
+`(?:(?:(?: ^|(?:a){1,3})|(?:[a ]|$^))){2,3}` unroll=32 merge=true decompose-unbounded min_tier=0 tiers=[0] auto=nfa (not admitted by the grouped NFA: zero-width cycle through state 8): 0 mismatches / 341 inputs, nfa: 0
+`(?:(?:(?: ^|(?:a){1,3})|(?:[a ]|$^))){2,3}` unroll=0 merge=true decompose-unbounded min_tier=0 tiers=[0] auto=nfa (not admitted by the grouped NFA: counter instance 4 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+`(?:(?:(?: ^|(?:a){1,3})|(?:[a ]|$^))){2,3}` unroll=0 merge=false decompose-unbounded min_tier=0 tiers=[0] auto=nfa (not admitted by the grouped NFA: counter instance 4 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+[fix-small --decompose-unbounded]
+`(?:b{1,3}){0,3}$^` unroll=32 merge=true decompose-unbounded min_tier=1 tiers=[0, 1, grouped] auto=tier1: 0 mismatches / 341 inputs, nfa: 0
+`(?:b{1,3}){0,3}$^` unroll=0 merge=true decompose-unbounded min_tier=4 tiers=[0, 4] auto=tier4 (not admitted by the grouped NFA: counter instance 2 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+`(?:b{1,3}){0,3}$^` unroll=0 merge=false decompose-unbounded min_tier=4 tiers=[0, 4] auto=tier4 (not admitted by the grouped NFA: counter instance 2 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+[fix-full ]
+`(?:\b|(?:b{1,3}){1,3})*$^` unroll=32 merge=true min_tier=1 tiers=[0, 1, grouped] auto=tier1: 0 mismatches / 341 inputs, nfa: 0
+`(?:\b|(?:b{1,3}){1,3})*$^` unroll=0 merge=true min_tier=4 tiers=[0, 4] auto=tier4 (not admitted by the grouped NFA: counter instance 2 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+`(?:\b|(?:b{1,3}){1,3})*$^` unroll=0 merge=false min_tier=4 tiers=[0, 4] auto=tier4 (not admitted by the grouped NFA: counter instance 2 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+[fix-full ]
+`(?:\b|(?:b{1,3}){0,3})*$^` unroll=32 merge=true min_tier=1 tiers=[0, 1, grouped] auto=tier1: 0 mismatches / 341 inputs, nfa: 0
+`(?:\b|(?:b{1,3}){0,3})*$^` unroll=0 merge=true min_tier=4 tiers=[0, 4] auto=tier4 (not admitted by the grouped NFA: counter instance 2 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+`(?:\b|(?:b{1,3}){0,3})*$^` unroll=0 merge=false min_tier=4 tiers=[0, 4] auto=tier4 (not admitted by the grouped NFA: counter instance 2 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+[fix-full ]
+`(?:\b|b{1,3})*$^(?:(?:c{1,3}){2,5})?` unroll=32 merge=true min_tier=1 tiers=[0, 1, grouped] auto=tier1: 0 mismatches / 341 inputs, nfa: 0
+`(?:\b|b{1,3})*$^(?:(?:c{1,3}){2,5})?` unroll=0 merge=true min_tier=4 tiers=[0, 4] auto=tier4 (not admitted by the grouped NFA: counter instance 8 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+`(?:\b|b{1,3})*$^(?:(?:c{1,3}){2,5})?` unroll=0 merge=false min_tier=4 tiers=[0, 4] auto=tier4 (not admitted by the grouped NFA: counter instance 8 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+[fix-full ]
+`(?:(?:(?:b|^)){0,3}){3,3}(?:$(?m:^)){1,3}(?:^|b)` unroll=32 merge=true min_tier=1 tiers=[0, 1, grouped] auto=tier1: 0 mismatches / 341 inputs, nfa: 0
+`(?:(?:(?:b|^)){0,3}){3,3}(?:$(?m:^)){1,3}(?:^|b)` unroll=0 merge=true min_tier=4 tiers=[0, 4] auto=tier4 (not admitted by the grouped NFA: counter instance 2 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+`(?:(?:(?:b|^)){0,3}){3,3}(?:$(?m:^)){1,3}(?:^|b)` unroll=0 merge=false min_tier=4 tiers=[0, 4] auto=tier4 (not admitted by the grouped NFA: counter instance 2 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+[fix-full ]
+`(?:(?:(?: ^|(?:a){1,3})|(?:[a ]|$^))){2,3}` unroll=32 merge=true min_tier=1 tiers=[0, 1, grouped] auto=tier1: 0 mismatches / 341 inputs, nfa: 0
+`(?:(?:(?: ^|(?:a){1,3})|(?:[a ]|$^))){2,3}` unroll=0 merge=true min_tier=4 tiers=[0, 4] auto=tier4 (not admitted by the grouped NFA: counter instance 4 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+`(?:(?:(?: ^|(?:a){1,3})|(?:[a ]|$^))){2,3}` unroll=0 merge=false min_tier=4 tiers=[0, 4] auto=tier4 (not admitted by the grouped NFA: counter instance 4 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+[fix-full ]
+`(?:b{1,3}){0,3}$^` unroll=32 merge=true min_tier=1 tiers=[0, 1, grouped] auto=tier1: 0 mismatches / 341 inputs, nfa: 0
+`(?:b{1,3}){0,3}$^` unroll=0 merge=true min_tier=4 tiers=[0, 4] auto=tier4 (not admitted by the grouped NFA: counter instance 2 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+`(?:b{1,3}){0,3}$^` unroll=0 merge=false min_tier=4 tiers=[0, 4] auto=tier4 (not admitted by the grouped NFA: counter instance 2 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+[fix-full --decompose-unbounded]
+`(?:\b|(?:b{1,3}){1,3})*$^` unroll=32 merge=true decompose-unbounded min_tier=1 tiers=[0, 1, grouped] auto=tier1: 0 mismatches / 341 inputs, nfa: 0
+`(?:\b|(?:b{1,3}){1,3})*$^` unroll=0 merge=true decompose-unbounded min_tier=4 tiers=[0, 4] auto=tier4 (not admitted by the grouped NFA: counter instance 2 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+`(?:\b|(?:b{1,3}){1,3})*$^` unroll=0 merge=false decompose-unbounded min_tier=4 tiers=[0, 4] auto=tier4 (not admitted by the grouped NFA: counter instance 2 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+[fix-full --decompose-unbounded]
+`(?:\b|(?:b{1,3}){0,3})*$^` unroll=32 merge=true decompose-unbounded min_tier=1 tiers=[0, 1, grouped] auto=tier1: 0 mismatches / 341 inputs, nfa: 0
+`(?:\b|(?:b{1,3}){0,3})*$^` unroll=0 merge=true decompose-unbounded min_tier=4 tiers=[0, 4] auto=tier4 (not admitted by the grouped NFA: counter instance 2 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+`(?:\b|(?:b{1,3}){0,3})*$^` unroll=0 merge=false decompose-unbounded min_tier=4 tiers=[0, 4] auto=tier4 (not admitted by the grouped NFA: counter instance 2 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+[fix-full --decompose-unbounded]
+`(?:\b|b{1,3})*$^(?:(?:c{1,3}){2,5})?` unroll=32 merge=true decompose-unbounded min_tier=1 tiers=[0, 1, grouped] auto=tier1: 0 mismatches / 341 inputs, nfa: 0
+`(?:\b|b{1,3})*$^(?:(?:c{1,3}){2,5})?` unroll=0 merge=true decompose-unbounded min_tier=4 tiers=[0, 4] auto=tier4 (not admitted by the grouped NFA: counter instance 8 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+`(?:\b|b{1,3})*$^(?:(?:c{1,3}){2,5})?` unroll=0 merge=false decompose-unbounded min_tier=4 tiers=[0, 4] auto=tier4 (not admitted by the grouped NFA: counter instance 8 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+[fix-full --decompose-unbounded]
+`(?:(?:(?:b|^)){0,3}){3,3}(?:$(?m:^)){1,3}(?:^|b)` unroll=32 merge=true decompose-unbounded min_tier=1 tiers=[0, 1, grouped] auto=tier1: 0 mismatches / 341 inputs, nfa: 0
+`(?:(?:(?:b|^)){0,3}){3,3}(?:$(?m:^)){1,3}(?:^|b)` unroll=0 merge=true decompose-unbounded min_tier=4 tiers=[0, 4] auto=tier4 (not admitted by the grouped NFA: counter instance 2 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+`(?:(?:(?:b|^)){0,3}){3,3}(?:$(?m:^)){1,3}(?:^|b)` unroll=0 merge=false decompose-unbounded min_tier=4 tiers=[0, 4] auto=tier4 (not admitted by the grouped NFA: counter instance 2 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+[fix-full --decompose-unbounded]
+`(?:(?:(?: ^|(?:a){1,3})|(?:[a ]|$^))){2,3}` unroll=32 merge=true decompose-unbounded min_tier=1 tiers=[0, 1, grouped] auto=tier1: 0 mismatches / 341 inputs, nfa: 0
+`(?:(?:(?: ^|(?:a){1,3})|(?:[a ]|$^))){2,3}` unroll=0 merge=true decompose-unbounded min_tier=4 tiers=[0, 4] auto=tier4 (not admitted by the grouped NFA: counter instance 4 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+`(?:(?:(?: ^|(?:a){1,3})|(?:[a ]|$^))){2,3}` unroll=0 merge=false decompose-unbounded min_tier=4 tiers=[0, 4] auto=tier4 (not admitted by the grouped NFA: counter instance 4 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+[fix-full --decompose-unbounded]
+`(?:b{1,3}){0,3}$^` unroll=32 merge=true decompose-unbounded min_tier=1 tiers=[0, 1, grouped] auto=tier1: 0 mismatches / 341 inputs, nfa: 0
+`(?:b{1,3}){0,3}$^` unroll=0 merge=true decompose-unbounded min_tier=4 tiers=[0, 4] auto=tier4 (not admitted by the grouped NFA: counter instance 2 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0
+`(?:b{1,3}){0,3}$^` unroll=0 merge=false decompose-unbounded min_tier=4 tiers=[0, 4] auto=tier4 (not admitted by the grouped NFA: counter instance 2 is inside a counted scope (nested)): 0 mismatches / 341 inputs, nfa: 0

@@ -42,8 +42,9 @@ matches (section 3). The plan goes in two steps:
    in the default configuration and 99% with counters kept. The
    recommendation is A.
 
-Both need the Tier 4 bug of section 12 fixed first or with them: both let
-the automatic selection pick Tier 4 for more patterns it gets wrong.
+Both needed the Tier 4 bug of section 12 fixed first: both let the
+automatic selection pick Tier 4 for more patterns it got wrong. It is fixed
+(Bug 83).
 
 Examples, checked with the prototypes (record):
 
@@ -482,7 +483,8 @@ to what the change reaches. Compile path only: no Callgrind gate.
    configurations; no NFA change on ET Open, Snort, CRS.
 4. The tests of 4.6 changed as described, cycle handling covered by the
    companions.
-5. The Tier 4 bug of section 12 fixed first or in the same change.
+5. The Tier 4 bug of section 12 fixed first or in the same change (done:
+   Bug 83).
 
 ### 4.8 Evidence
 
@@ -844,8 +846,8 @@ build fails that did not fail before.
 5. The tests of 9.1 updated as described, with cycle handling still covered
    by builds with the rewrite off.
 6. The Tier 4 bug of section 12 fixed first or in the same change: the
-   rewrite makes Tier 4 the automatic choice for more patterns it gets
-   wrong.
+   rewrite makes Tier 4 the automatic choice for more patterns (done:
+   Bug 83).
 
 ## 11. Option B: evidence
 
@@ -881,8 +883,9 @@ The fuzz of both prototypes checks every eligible engine, so it found
 engine bugs that come from neither rule: on the same changed build, tier 0
 (the NFA simulation) gives the right answer and the engine does not. They
 are to be fixed separately; the Tier 4 one before or with step 1 (4.7) and
-option B (10). The cases constructed for step 1 also found a builder issue
-that loses an engine without a wrong answer (last paragraph).
+option B (10), and it is (Bug 83). The cases constructed for step 1 also
+found a builder issue that loses an engine without a wrong answer (last
+paragraph).
 
 **Tier 4: `$` followed by a start assertion, on the empty haystack.** With
 `max_unroll_states: 0`, Tier 4 answers false for `b{0,2}$^` on `""` (the
@@ -899,6 +902,19 @@ too, through patterns its grammar fuzz did not generate: with counters
 kept, the automatic selection moves `(?:\b|(?:b{1,3}){1,3})*$^`,
 `(?:\b|(?:b{1,3}){0,3})*$^` and `(?:\b|b{1,3})*$^(?:(?:c{1,3}){2,5})?`
 from the NFA (right) to Tier 4 (false on `""`).
+
+Found later: the default configuration reaches it too, without any
+rewrite. The automatic selection picks Tier 4 for `(?:(?:ab){1,40}c){0,5}$^`
+(the inner count does not unroll), false on `""`.
+
+Fixed by Bug 83 (`docs/bugs/083-tier4-start-assertion-after-end.md`): the
+`$` trace of Tier 4 dropped every start assertion after `$`. With the fix
+applied on top of each prototype (`small-rule.patch`, `prototype.patch`),
+with counters kept, with and without `decompose_unbounded`, the automatic
+selection picks Tier 4 for `(?:b{1,3}){0,3}$^` and the three step-1
+patterns on both prototypes, and for the two grammar patterns on the full
+rule (step 1 leaves them on the NFA). All agree with the NFA and the regex
+crate on every input over `ab \n` up to length 4 (`tier4-fix-routes.txt`).
 
 **Tier 3, never selected automatically, known broken.** With counters kept,
 `b{0,2}$^` and `b{1,3}$^` match `b` (false positive). Counting each pattern
@@ -926,7 +942,7 @@ the pieces would get counters anyway. Step 1 can produce such pairs
 
 Step 1:
 
-- More patterns reach the Tier 4 bug of section 12: fix it first.
+- More patterns reach Tier 4 (the bug of section 12 is fixed, Bug 83).
 - A rewrite can make two adjacent bounded bodies equal, and their merge
   can lose Tier 1 (4.3, section 12).
 - Engines become eligible for more patterns, Tier 3 included; it is never
@@ -950,7 +966,7 @@ Option B:
 Step 1:
 
 1. Fix the Tier 4 bug of section 12 (separate change, before or with step
-   1), with the repros there as tests.
+   1), with the repros there as tests. Done: Bug 83.
 2. `without_zero_width_laps` and `has_zero_width_path` in `hir_optimize`
    (4.1, 4.4), the module documentation (transformation 6; the
    `(?:\b|a)*x` example of transformation 4 stays true), unit tests and

@@ -5845,8 +5845,9 @@ mod tests {
 
     /// What a `match_tests!` entry says about Tier 3.
     ///
-    /// Tier 3 has known design defects (see `docs/bugs/069-*` and the
-    /// `tier3-assert` sweep) that are not fixed one pattern at a time.
+    /// Tier 3 has known design defects (see `docs/bugs/069-*`, the
+    /// `tier3-assert` sweep and `docs/bugs/083-*`) that are not fixed one
+    /// pattern at a time.
     /// An entry that documents one is marked `tier3_broken: true`.  Every
     /// other engine is still checked on it; Tier 3 is run on the listed
     /// inputs and must give a wrong answer on at least one of them, so
@@ -14286,6 +14287,54 @@ mod tests {
                 ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabc", false),
                 ("", false),
             ],
+        }
+        // Bug 83: the `$` gate of the counter-program DFA dropped every
+        // start assertion after `$`, so `$^` never matched the empty
+        // haystack and `$(?m:^)` never matched after a `\n` at the end.
+        // The first entry runs on Tier 4 in the default configuration.
+        // The others run on it with unrolling off, where it is selected
+        // for the second, fourth and fifth.  The `$` is reached from the
+        // start closure (`""`), the closure that re-seeds after a byte
+        // (`"\n"` in the fourth) and the closure that follows a consumed
+        // byte (`"b\n"` in the last).  The third is also a known Tier 3
+        // defect, not fixed here: Tier 3 matches `b` (it decides `$` by
+        // whether a match is reachable, ignoring the `^` behind it).
+        test_tier4_end_gate_default_config {
+            pattern: "(?:(?:ab){1,40}c){0,5}$^",
+            memory: 1237,
+            min_tier: 4,
+            inputs: [("", true), ("abc", false), ("c", false)],
+        }
+        test_tier4_end_gate_start_assertion {
+            pattern: "(?:b{1,3}){0,3}$^",
+            memory: 1286,
+            min_tier: 1,
+            inputs: [("", true), ("b", false), ("bb", false), ("bbbb", false)],
+        }
+        test_tier4_end_gate_flat_counter {
+            pattern: "b{0,2}$^",
+            memory: 980,
+            min_tier: 1,
+            tier3_broken: true,
+            inputs: [("", true), ("b", false), ("bbb", false)],
+        }
+        test_tier4_end_gate_line_start {
+            pattern: "(?:b{1,3}){0,3}$(?m:^)",
+            memory: 1286,
+            min_tier: 1,
+            inputs: [
+                ("", true),
+                ("\n", true),
+                ("b\n", true),
+                ("bb\nb", false),
+                ("b", false),
+            ],
+        }
+        test_tier4_end_gate_line_start_after_consumed_byte {
+            pattern: "(?:(?:b{1,3}\n){1,3}){1,2}$(?m:^)",
+            memory: 1864,
+            min_tier: 1,
+            inputs: [("b\n", true), ("b", false), ("b\nb", false), ("", false)],
         }
         // Bug 62: a transition resolved the `\b` in front of the counter
         // while the space after the counter took the byte.  That was
