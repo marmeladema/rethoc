@@ -1,0 +1,14 @@
+19531 inputs, 42 contexts
+(?:a?b?)*        vs (?:a|b)*                       equal on every input and context
+(?:a?b?)+        vs (?:a|b)*                       equal on every input and context
+(?:a?b*)*        vs (?:a|b)*                       equal on every input and context
+(?:a?(?:bc)?)*   vs (?:a|bc)*                      equal on every input and context
+(?:(?:a|)(?: |)b?)*x vs (?:a| |b)*x                    equal on every input and context
+(?:a*(?:b|c)?)+  vs (?:a|b|c)*                     equal on every input and context
+(?:a?b?){0,2}    vs (?:a|b){0,2}                   differs, as expected: ^(..)$ on "aab": original true, rewrite false
+(?:a?b?){1,2}    vs (?:a|b){0,2}                   differs, as expected: ^(..)$ on "aab": original true, rewrite false
+(?:a?\b)*        vs (?:a|\b)*                      differs, as expected: ^(..)$ on "aa": original false, rewrite true
+(?:a?\b)*        vs a*                             differs, as expected: ^(..)$ on "aa": original false, rewrite true
+(?:a?\b)*        vs (?:a\b)*                       equal on every input and context
+(?:a?\bb?)*      vs (?:a\bb?|\bb)*                 equal on every input and context
+all as expected

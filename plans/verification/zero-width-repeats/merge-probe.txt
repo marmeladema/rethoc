@@ -1,0 +1,8 @@
+(?:(?:\b|a)*b){0,5}(?:a*b){0,5}x         merge=true  engine=tier1 eligible=["nfa", "tier1"]
+(?:(?:\b|a)*b){0,5}(?:a*b){0,5}x         merge=false engine=tier1 eligible=["nfa", "tier1"]
+(?:(a*)b){0,5}(?:a*b){0,5}x              merge=true  engine=grouped eligible=["nfa", "tier3", "tier4", "grouped"]
+(?:(a*)b){0,5}(?:a*b){0,5}x              merge=false engine=tier1 eligible=["nfa", "tier1"]
+(?:a*b){0,5}(?:a*b){0,5}x                merge=true  engine=grouped eligible=["nfa", "tier3", "tier4", "grouped"]
+(?:a*b){0,5}(?:a*b){0,5}x                merge=false engine=tier1 eligible=["nfa", "tier1"]
+a{0,30}a{0,5}x                           merge=true  engine=tier2 eligible=["nfa", "tier2", "tier3", "tier4"]
+a{0,30}a{0,5}x                           merge=false engine=tier1 eligible=["nfa", "tier1"]

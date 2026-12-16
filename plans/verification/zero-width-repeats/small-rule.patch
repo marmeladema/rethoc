@@ -1,0 +1,102 @@
+diff --git a/rethoc-engine/src/hir_optimize.rs b/rethoc-engine/src/hir_optimize.rs
+index 2c2d5f0..54b3856 100644
+--- a/rethoc-engine/src/hir_optimize.rs
++++ b/rethoc-engine/src/hir_optimize.rs
+@@ -96,7 +96,7 @@ fn optimize_node(hir: Hir) -> Hir {
+         // quantifiers.
+         HirKind::Repetition(rep) => {
+             let sub = optimize(*rep.sub);
+-            collapse_repetition(rep.min, rep.max, rep.greedy, sub)
++            without_zero_width_laps(rep.min, rep.max, rep.greedy, sub)
+         }
+     }
+ }
+@@ -166,6 +166,74 @@ fn collapse_repetition(outer_min: u32, outer_max: Option<u32>, greedy: bool, sub
+     })
+ }
+ 
++/// PROTOTYPE v2 (transformation 6): an unbounded loop whose body is an
++/// alternation of branches that consume on every path, branches that only
++/// match the empty string, and `X{0,k}` of a consuming `X`, rewritten so
++/// that every lap consumes: `S{n,}` = `P*` when `Z` holds everywhere,
++/// `S*` = `P*`, `S+` = `P+ | Z`.  Anything else (bounded, or `n >= 2` with
++/// a `Z` that does not hold everywhere) is left as it is.
++fn without_zero_width_laps(min: u32, max: Option<u32>, greedy: bool, sub: Hir) -> Hir {
++    if !crate::SMALL_RULE.load(std::sync::atomic::Ordering::Relaxed)
++        || max.is_some()
++        || !has_zero_width_path(&sub)
++    {
++        return collapse_repetition(min, max, greedy, sub);
++    }
++    let branches: &[Hir] = match sub.kind() {
++        HirKind::Alternation(subs) => subs,
++        _ => std::slice::from_ref(&sub),
++    };
++    let mut consuming = Vec::new();
++    let mut zero_width = Vec::new();
++    for branch in branches {
++        if is_zero_width(branch) {
++            zero_width.push(branch.clone());
++        } else if !has_zero_width_path(branch) {
++            consuming.push(branch.clone());
++        } else if let HirKind::Repetition(r) = branch.kind()
++            && r.min == 0
++            && !has_zero_width_path(&r.sub)
++        {
++            consuming.push(collapse_repetition(1, r.max, r.greedy, (*r.sub).clone()));
++            zero_width.push(Hir::empty());
++        } else {
++            return collapse_repetition(min, max, greedy, sub);
++        }
++    }
++    let z = Hir::alternation(zero_width);
++    let p = (!consuming.is_empty()).then(|| Hir::alternation(consuming));
++    if min == 0 || matches_empty_everywhere(&z) {
++        return match p {
++            Some(p) => collapse_repetition(0, max, greedy, p),
++            None => Hir::empty(),
++        };
++    }
++    if min > 1 {
++        return collapse_repetition(min, max, greedy, sub);
++    }
++    match p {
++        Some(p) => {
++            let mut alts = vec![collapse_repetition(1, max, greedy, p), z];
++            dedup_branches(&mut alts);
++            Hir::alternation(alts)
++        }
++        None => z,
++    }
++}
++
++/// Whether some path through `hir` consumes nothing (assertions passable).
++fn has_zero_width_path(hir: &Hir) -> bool {
++    match hir.kind() {
++        HirKind::Empty | HirKind::Look(_) => true,
++        HirKind::Literal(lit) => lit.0.is_empty(),
++        HirKind::Class(_) => false,
++        HirKind::Capture(cap) => has_zero_width_path(&cap.sub),
++        HirKind::Concat(subs) => subs.iter().all(has_zero_width_path),
++        HirKind::Alternation(subs) => subs.iter().any(has_zero_width_path),
++        HirKind::Repetition(rep) => rep.min == 0 || has_zero_width_path(&rep.sub),
++    }
++}
++
+ /// Returns `true` if `(min, max)` represents one of the three simple
+ /// unbounded quantifiers: `?` (0,1), `+` (1,∞), `*` (0,∞).
+ fn is_simple_quantifier(min: u32, max: Option<u32>) -> bool {
+diff --git a/rethoc-engine/src/lib.rs b/rethoc-engine/src/lib.rs
+index d6df8b6..669f209 100644
+--- a/rethoc-engine/src/lib.rs
++++ b/rethoc-engine/src/lib.rs
+@@ -64,6 +64,9 @@ mod dump;
+ pub mod fuzz_gen;
+ mod grouped_nfa;
+ mod hir_optimize;
++/// PROTOTYPE toggle for the small zero-width rule (harnesses only).
++#[doc(hidden)]
++pub static SMALL_RULE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+ mod info;
+ pub mod memclass;
+ pub mod memclass_pair;
