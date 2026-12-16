@@ -275,7 +275,8 @@ pub(crate) struct CompiledPlan {
     /// A row of `next` has `1 << shift` entries, at least `stride`.
     shift: u32,
     /// `next[(state << shift) + class]` is the next state, shifted like
-    /// an index already: a step is one addition and one load.  Rows
+    /// an index already: a step is one load, at the state in the column
+    /// of the byte's class ([`CompiledStream::chunk_in`]).  Rows
     /// [`MATCH`] and [`DEAD`] are always there, and loop.
     next: Box<[u32]>,
     /// Bit `state`: finishing in this state is a match.
@@ -2763,7 +2764,8 @@ impl CompiledStream {
                     let end = n.min(i + (SCAN_PAUSE << pauses));
                     near = (pauses + 1).min(PAUSES_MOST) << NEAR_BITS | (SCAN_NEAR - 2);
                     while i < end {
-                        at = next[at as usize + classes[input[i] as usize] as usize];
+                        let column = &next[classes[input[i] as usize] as usize..];
+                        at = column[at as usize];
                         i += 1;
                         if at < dead_end || (COUNTED && at >= scan_end && at < special_end) {
                             break;
@@ -2772,9 +2774,14 @@ impl CompiledStream {
                     continue;
                 }
             }
-            // Table steps, until a state needs more.
+            // Table steps, until a state needs more.  The column of the
+            // byte's class first, from the byte alone, then the state in
+            // it: each step then waits for its load only.  Indexed with
+            // the sum of the two, it also waited for the addition and a
+            // copy of the state, 7 cycles a byte instead of 5.
             while i < n {
-                at = next[at as usize + classes[input[i] as usize] as usize];
+                let column = &next[classes[input[i] as usize] as usize..];
+                at = column[at as usize];
                 i += 1;
                 if at < special_end {
                     break;

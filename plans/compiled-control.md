@@ -642,7 +642,7 @@ every fixture at 323 MiB/s: 0.70 of warm Tier 1 without a prefilter and
 
 - **Entries shifted to their row's index** (`u32`, rows padded to a power
   of two): a step is one addition and one load. 323 to 462 MiB/s, the
-  speed of warm Tier 1.
+  speed of warm Tier 1. (Later one load: "Table step" below.)
 - **Scan states** (section 8, `Scan`): a state that every byte but a few
   keeps looks for those bytes: up to three (`memchr`), a range of at most
   64 (`memrange`), or up to eight (`memclass`).
@@ -1328,6 +1328,46 @@ with register states (`compiled_control_counted`, which now also feeds
 - **Where the time goes to the register states, to pauses or to one
   `memchr` without a hit** (`gap_entered`, dense candidates, `*_once`):
   unchanged.
+
+### Table step
+
+A plan without a scan state steps through every byte. In CRS these are
+mostly lists of keywords, up to 440 states (bot names, SQL functions,
+URL schemes): 14.5 % of its admitted plans are such and unanchored,
+against 1 to 2 % in ET Open and Snort. The bench had none over text; it
+now has `keywords_text`, the methods of HTTP (`(?i)(?:get|post|...)xyz`,
+the suffix to keep them from matching), 41 states.
+
+A loop of their own, without the scan's tests and variables (one more
+instance, with `scan_end` known to be `dead_end`), ran at 7.0 cycles a
+byte, as the general loop. The steps wait on each other: the state is
+the index of the next load. Indexed with the state plus the class, a
+step waited for a copy of the state, the addition and the load, 5
+cycles for a load with an index on the machine measured (Haswell): 7.
+
+Now the column of the byte's class comes first, from the byte alone,
+and the state is the index in it: a step waits for its load only, 5.0
+cycles a byte, in every loop. Against the loop before (Criterion, all
+compiled cases, two rounds):
+
+- **Where the stream steps:** 26 to 29 % faster (`word`, `lf`, `end`,
+  `mixed`, `churn`, `literal_dense`, `gap_entered`, `keywords_text`),
+  22 % in 16-byte chunks (`keywords_text`), 20 to 29 % for counted
+  plans with dense candidates (`tier3_candidate_run`,
+  `tier*_dense_candidates`), 21 to 28 % on short streams of 1,500 bytes.
+  On `keywords_text` compiled control takes 0.76 of Tier 1's time (was
+  1.07); Tier 1 has a `memclass` prefilter for the first bytes there.
+- **Where it mostly scans:** `query_text`, a step or two between scans
+  for frequent bytes, 4 to 6 % slower: the registers of its scan path
+  are allocated otherwise. `literal_sparse` 3 to 4 % (one `memchr` a
+  chunk); `aws_key_text`, `gap_text`, `lines_132` 1 to 2 %; 1-byte
+  chunks 2.5 %.
+
+A step now has two bounds checks: the start of the column, and the
+state in it. Tables padded to 256 entries, so that every column starts
+in them, let the compiler drop the first: 14 instructions a step
+instead of 16, but `query_text` was no faster and `keywords_text` 3 %
+slower. Left out.
 
 ## 13. Open questions
 
