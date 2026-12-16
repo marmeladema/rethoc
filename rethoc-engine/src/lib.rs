@@ -3039,7 +3039,7 @@ impl RegexBuilder {
             self.state(State::Match)
         };
 
-        self.optimize_byte_tables();
+        self.optimize_byte_tables(start);
         let (start_closure, start_closure_matches) = self.compute_start_closure(start);
 
         // Tier 1 accepts every assertion kind in a counter-free graph.
@@ -3503,7 +3503,7 @@ impl RegexBuilder {
     /// For every state, whether it is a byte chain: a `Byte` state without
     /// `out_exit`, or a `Split` both of whose sides are byte chains with no
     /// byte in common.  These are the states [`Self::collect_byte_leaves`]
-    /// accepts, on the states as they are now.
+    /// accepts.
     ///
     /// One iterative pass, each state once, with the set of bytes of each
     /// chain: walking every `Split` chain from every `Split` instead costs
@@ -3601,39 +3601,75 @@ impl RegexBuilder {
 
     /// Scan all states for Split chains whose leaves are all `Byte` states
     /// with distinct byte values.  Replace the root Split with a
-    /// [`State::ByteTable`] and mark interior states as dead (`Match`
-    /// sentinels — they become unreachable).
-    fn optimize_byte_tables(&mut self) {
-        // Decided on the states before any table: a state that is not a
-        // byte chain here is not one later either, since a table is not a
-        // `Byte` leaf.  The others are collected again below, on the
-        // states as they are then, a walk of at most 256 leaves.
+    /// [`State::ByteTable`].  The interior states are left as they are,
+    /// unreachable: the table goes to the leaves' successors.
+    ///
+    /// Only a chain that something other than a chain `Split` points to,
+    /// or that starts the NFA, gets a table: the `Split`s inside a chain are
+    /// chains too, and a table for each was unreachable, 1 KiB apiece
+    /// (Bug 87).  Every table is collected on the states as built and
+    /// written afterwards: a chain can hold another that is also reached
+    /// from outside (in `(?:ab|cd|ef)?(?:gh|ij|kl)` the `?` holds the
+    /// alternation after it, which `ab`, `cd` and `ef` lead to), and a
+    /// table written first would hide its leaves from the outer chain.
+    fn optimize_byte_tables(&mut self, start: StateIdx) {
+        // The chains are collected below on the same states: a walk of at
+        // most 256 leaves each.
         let chains = self.byte_chains();
+        let mut reached_outside_chains = vec![false; self.states.len()];
+        reached_outside_chains[start.idx()] = true;
+        for (i, state) in self.states.iter().enumerate() {
+            let targets = match *state {
+                State::Split { .. } if chains[i] => continue,
+                State::Split { out, out1 } | State::CounterIncrement { out, out1, .. } => {
+                    [out, out1]
+                }
+                State::Byte { out, out_exit, .. }
+                | State::ByteCI { out, out_exit, .. }
+                | State::Wildcard { out, out_exit }
+                | State::ByteClassStatic { out, out_exit, .. }
+                | State::ByteClassCustom { out, out_exit, .. } => [out, out_exit],
+                State::CounterInstance { out, .. } | State::Assert { out, .. } => {
+                    [out, StateIdx::NONE]
+                }
+                State::ByteTable { .. } => unreachable!("no table before this pass"),
+                State::Match => continue,
+            };
+            for target in targets {
+                if target != StateIdx::NONE {
+                    reached_outside_chains[target.idx()] = true;
+                }
+            }
+        }
         let mut leaves = Vec::new();
-        // Process in reverse order so that outer Splits (higher indices,
-        // created later by the left-fold in hir2postfix) are processed
-        // first, maximising the number of alternatives collapsed into a
-        // single ByteTable.
+        let mut tables: Vec<(StateIdx, ByteMap)> = Vec::new();
         for raw in (0..self.states.len()).rev() {
+            if !chains[raw]
+                || !reached_outside_chains[raw]
+                || !matches!(self.states[raw], State::Split { .. })
+            {
+                continue;
+            }
             let idx = StateIdx(raw as u32);
-            if !matches!(self.states.as_slice()[idx], State::Split { .. }) || !chains[raw] {
-                continue;
-            }
             leaves.clear();
-            if !self.collect_byte_leaves(idx, &mut leaves) {
+            let collected = self.collect_byte_leaves(idx, &mut leaves);
+            debug_assert!(collected, "byte_chains accepts {idx:?}, the walk does not");
+            if !collected {
                 continue;
             }
-            // Need at least 3 alternatives to justify the 2 KiB table.
+            // Need at least 3 alternatives to justify the 1 KiB table.
             // Two-way Splits (common from `+`, `?`, `*` loops) are not
             // worth optimising — the Split+2×Byte overhead is tiny.
             if leaves.len() < 3 {
                 continue;
             }
-            // Build the dispatch table.
             let mut table = ByteMap::EMPTY;
             for &(byte, target) in &leaves {
                 table.0[byte as usize] = target;
             }
+            tables.push((idx, table));
+        }
+        for (idx, table) in tables {
             let table_idx = ByteTableIdx(self.byte_tables.len());
             self.byte_tables.push(table);
             self.states.as_mut_slice()[idx] = State::ByteTable { table: table_idx };
@@ -5265,6 +5301,87 @@ mod tests {
             .expect("spawn the test thread")
             .join()
             .expect("the test thread succeeds");
+    }
+
+    /// The `ByteTable` states reachable from the start state.
+    fn reachable_byte_tables(regex: &Regex) -> usize {
+        let mut seen = vec![false; regex.states.len()];
+        let mut stack = vec![regex.start];
+        let mut tables = 0;
+        while let Some(idx) = stack.pop() {
+            if idx == StateIdx::NONE || std::mem::replace(&mut seen[idx.idx()], true) {
+                continue;
+            }
+            match regex.states[idx] {
+                State::Split { out, out1 } | State::CounterIncrement { out, out1, .. } => {
+                    stack.extend([out, out1]);
+                }
+                State::Byte { out, out_exit, .. }
+                | State::ByteCI { out, out_exit, .. }
+                | State::Wildcard { out, out_exit }
+                | State::ByteClassStatic { out, out_exit, .. }
+                | State::ByteClassCustom { out, out_exit, .. } => stack.extend([out, out_exit]),
+                State::CounterInstance { out, .. } | State::Assert { out, .. } => stack.push(out),
+                State::ByteTable { table } => {
+                    tables += 1;
+                    stack.extend(regex.byte_tables[table].0.iter().copied());
+                }
+                State::Match => {}
+            }
+        }
+        tables
+    }
+
+    /// Bug 87: a table was built for every `Split` of a chain, the interior
+    /// ones unreachable: an alternation of k branches with distinct first
+    /// bytes held k - 2 tables of 1 KiB.  Every table built is reachable.
+    #[test]
+    fn test_byte_tables_are_reachable() {
+        let sixteen = (b'a'..=b'p')
+            .map(|b| format!("{}z", b as char))
+            .collect::<Vec<_>>()
+            .join("|");
+        assert_eq!(count_byte_tables(&build_regex_unchecked(&sixteen)), 1);
+        // The `?` holds both alternations and gets one table of six
+        // entries, though the second alternation, also reached after `ab`,
+        // `cd` and `ef`, has a table of its own (a later state: written
+        // first, it used to hide its leaves from the `?`).
+        let re = build_regex_unchecked("(?:ab|cd|ef)?(?:gh|ij|kl)");
+        let mut sizes: Vec<usize> = re
+            .byte_tables
+            .iter()
+            .map(|table| table.0.iter().filter(|&&t| t != StateIdx::NONE).count())
+            .collect();
+        sizes.sort_unstable();
+        assert_eq!(sizes, [3, 6]);
+        assert!(matches!(re.states[re.start], State::ByteTable { .. }));
+        for pattern in [
+            sixteen.as_str(),
+            "ab|cd|ef",
+            "^(?:ab|cd|ef|gh)$",
+            "(?:ab|cd|ef)*g",
+            "(?:ab|cd|ef)+g",
+            "(?:ab|cd|ef)?(?:gh|ij|kl)",
+            "(?:ab|cd|(?:ef|gh|ij)k)l",
+            "x(?:ab|cd|ef){2,40}y",
+            r"(?:ab|cd|ef)",
+        ] {
+            for max_unroll_states in [32, 0] {
+                let config = RegexConfig {
+                    max_unroll_states,
+                    ..Default::default()
+                };
+                let re = Regex::with_config(pattern, config).expect("pattern compiles");
+                let tables = count_byte_tables(&re);
+                assert!(tables > 0, "`{pattern}`: no table");
+                assert_eq!(re.byte_tables.len(), tables, "`{pattern}`");
+                assert_eq!(
+                    reachable_byte_tables(&re),
+                    tables,
+                    "`{pattern}` (unroll {max_unroll_states}): unreachable tables"
+                );
+            }
+        }
     }
 
     #[test]
@@ -9370,7 +9487,7 @@ mod tests {
         }
         test_word_boundary_sql_keywords {
             pattern: r#"\b(?:select|insert|update|delete)\b"#,
-            memory: 3844,
+            memory: 2820,
             min_tier: 1,
             inputs: [
                 ("select", true),
@@ -9666,7 +9783,7 @@ mod tests {
         }
         test_byte_table_counted_with_suffix {
             pattern: "^(ab|cd|ef){1,3}x$",
-            memory: 6916,
+            memory: 4868,
             min_tier: 1,
             inputs: [
                 ("abx", true),
