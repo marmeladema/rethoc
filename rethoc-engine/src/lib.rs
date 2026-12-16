@@ -7149,7 +7149,29 @@ mod tests {
         }
         test_min_zero_inside_one_plus {
             pattern: "^x(a{0,2})+y$",
-            memory: 1082,
+            memory: 1048,
+            min_tier: 1,
+            inputs: [
+                ("xy", true),
+                ("xay", true),
+                ("xaay", true),
+                ("xaaay", true),
+                ("xaaaay", true),
+                ("x", false),
+                ("y", false),
+                ("", false),
+                ("xby", false),
+                ("xaby", false),
+                ("ay", false),
+                ("xa", false),
+                ("aay", false),
+            ],
+        }
+        // `hir_optimize` takes `(a{0,2})+` to `(?:a{1,2})*`; this body keeps
+        // the cycle.
+        test_min_zero_inside_one_plus_kept_cycle {
+            pattern: "^x(a{0,2}a?)+y$",
+            memory: 1150,
             min_tier: 1,
             inputs: [
                 ("xy", true),
@@ -12765,9 +12787,28 @@ mod tests {
         // (`hir_optimize`).  The engine before the fix runs out of memory on
         // Tier 3 with unrolling off on every input below with a `b` after
         // two or more `a`s.
+        //
+        // `hir_optimize` now takes the zero-width laps out of this loop
+        // (`b*`), so the companion below keeps the cycle: its laps are
+        // `(?:b|\b|\B)b*`, which match what the original's do.
         test_epsilon_cycle_assert_oom {
             pattern: r"^a{2,5}(?:b|\b|\B)*$",
-            memory: 1252,
+            memory: 1116,
+            min_tier: 1,
+            inputs: [
+                ("aab", true),
+                ("aaab", true),
+                ("aaaab", true),
+                ("aaaaab", true),
+                ("ab", false),       // too few a's
+                ("aaaaaab", false),   // too many a's
+                ("aa", true),         // the loop may take no b
+                ("", false),
+            ],
+        }
+        test_epsilon_cycle_assert_oom_kept_cycle {
+            pattern: r"^a{2,5}(?:(?:b|\b|\B)b*)*$",
+            memory: 1320,
             min_tier: 1,
             inputs: [
                 ("aab", true),
@@ -14348,10 +14389,28 @@ mod tests {
             ],
         }
         // Bug 59: a nullable loop after the counter is an epsilon cycle on the
-        // break path; analysing it must terminate.
+        // break path; analysing it must terminate.  `hir_optimize` now takes
+        // the zero-width laps out of this loop (`(?:x| +)*`); the companion
+        // below keeps the cycle.
         test_tier3_break_path_epsilon_cycle {
             pattern: "^y{4,30}((x| *| +))*$",
-            memory: 2136,
+            memory: 2034,
+            min_tier: 1,
+            inputs: [
+                ("yyyy", true),
+                ("yyyyx  x", true),
+                ("yyy", false),
+                ("yyyy!", false),
+                ("yyyyy   ", true),
+                ("yyyyyyyyyyyyyyyyyyyyyyyyyyyyyy", true),
+                ("yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy", false),
+                ("yyyyxx x x", true),
+                ("", false),
+            ],
+        }
+        test_tier3_break_path_epsilon_cycle_kept_cycle {
+            pattern: "^y{4,30}((x| *| +) *)*$",
+            memory: 2204,
             min_tier: 1,
             inputs: [
                 ("yyyy", true),
@@ -14457,7 +14516,22 @@ mod tests {
         // through its increment forever, with a new count each time round.
         test_nfa_unbounded_nullable_counter_body {
             pattern: "(e*){2,}d",
-            memory: 1000,
+            memory: 904,
+            min_tier: 1,
+            inputs: [
+                ("d", true),
+                ("ed", true),
+                ("eeeeeeeed", true),
+                ("xd", true),
+                ("eeee", false),
+                ("", false),
+            ],
+        }
+        // `hir_optimize` takes `(e*){2,}` to `e*`; this body keeps the
+        // nullable counter.
+        test_nfa_unbounded_nullable_counter_body_kept_cycle {
+            pattern: "(e*e?){2,}d",
+            memory: 1128,
             min_tier: 1,
             inputs: [
                 ("d", true),
@@ -14470,7 +14544,22 @@ mod tests {
         }
         test_nfa_unbounded_nullable_counter_body_kept_counter {
             pattern: "(e*|y){40,}d",
-            memory: 1137,
+            memory: 968,
+            min_tier: 1,
+            inputs: [
+                ("d", true),
+                ("eyeyd", true),
+                ("xd", true),
+                ("yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyd", true),
+                ("eyey", false),
+                ("", false),
+            ],
+        }
+        // `hir_optimize` takes `(e*|y){40,}` to `(?:e+|y)*`; this body keeps
+        // the nullable counter.
+        test_nfa_unbounded_nullable_counter_body_kept_counter_and_cycle {
+            pattern: "(e*e?|y){40,}d",
+            memory: 1203,
             min_tier: 0,
             inputs: [
                 ("d", true),
@@ -14483,7 +14572,23 @@ mod tests {
         }
         test_nfa_unbounded_nested_nullable_counter_bodies {
             pattern: "^((e*){30,}f?){30,}d$",
-            memory: 1270,
+            memory: 1203,
+            min_tier: 0,
+            inputs: [
+                ("d", true),
+                ("efefd", true),
+                ("ffffffffffffffffffffffffffffffffffffd", true),
+                ("xd", false),
+                ("efef", false),
+                ("", false),
+            ],
+        }
+        // `hir_optimize` takes the inner `(e*){30,}` to `e*`; this body keeps
+        // the nullable counters (`{12,}`: with `{30,}` the longer body is over
+        // the compile limit).
+        test_nfa_unbounded_nested_nullable_counter_bodies_kept_cycle {
+            pattern: "^((e*e?){12,}f?){30,}d$",
+            memory: 1336,
             min_tier: 0,
             inputs: [
                 ("d", true),
@@ -17194,8 +17299,9 @@ mod tests {
         ("x(?:ab){2,}c", "x(?:ab)(?:ab)+c"),
         ("(?:a|bc){2,}d", "(?:a|bc)(?:a|bc)+d"),
         ("(?:a|bc){3,}", "(?:a|bc){2}(?:a|bc)+"),
-        ("(?:e|){2,}d", "(?:e|)(?:e|)+d"),
-        ("(?:e|){3,}d", "(?:e|){2}(?:e|)+d"),
+        // Bodies that can match empty, kept by `hir_optimize`.
+        (r"(?:e?\b){2,}d", r"(?:e?\b)(?:e?\b)+d"),
+        (r"(?:e?\b){3,}d", r"(?:e?\b){2}(?:e?\b)+d"),
         (r"\b(?:a ){2,}\b", r"\b(?:a )(?:a )+\b"),
         (r"(?:a\b){2,}", r"(?:a\b)(?:a\b)+"),
         (r"(?:\ba ?){3,}c", r"(?:\ba ?){2}(?:\ba ?)+c"),
@@ -17232,6 +17338,9 @@ mod tests {
     ///   `+` (`(?:Y+)+` is `Y+`), not into `{n,}`.
     /// - A body that is a counted repetition, behind the same one: in the
     ///   written form the two are adjacent and merged.
+    /// - A body whose zero-width laps `hir_optimize` takes out of the loop
+    ///   (`(?:e|){2,}` is `e*`), which it does not for the bounded copies of
+    ///   the written form.
     const DECOMPOSE_MATCH_ONLY: &[&str] = &[
         "(?:e?){2,}d",
         "(?:e*){3,}d",
@@ -17240,6 +17349,8 @@ mod tests {
         "(?:[ab]*){2,}c",
         "(?:(?:ab)+){3,}c",
         "a{2,3}(?:a{2,3}){2,}b",
+        "(?:e|){2,}d",
+        "(?:e|){3,}d",
     ];
 
     /// The three configurations of `match_tests!`, with `decompose`.

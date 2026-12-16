@@ -51,6 +51,19 @@
 //!    past 16 distinct members, a repeat may be left in place (still
 //!    correct, only not reduced).
 //!
+//! 6. **Take zero-width laps out of unbounded loops** — a lap of a loop
+//!    that consumes nothing adds no byte, and only tests the position
+//!    again.  An unbounded loop whose body is an alternation of branches
+//!    that only match the empty string (`Z`), branches that consume on
+//!    every path (`P`) and `X{0,k}` of a consuming `X` (`X{1,k}` in `P`,
+//!    the empty string in `Z`) becomes a loop over `P`: `(?:\b|a)*` →
+//!    `a*`, `(?:\B|a)+` → `(?:a+|\B)`, `(?:a?){2,}` → `a*`.  The loop
+//!    then has no zero-width cycle, which the counting engines reject.
+//!    Left as written: bounded loops, which the builder may unroll;
+//!    `{n,}` with `n >= 2` when `Z` holds only where an assertion does
+//!    (`(?:\b|a){2,}`); any other branch that can match empty
+//!    (`(?:a?\b)*`).  Proof and measurements: `plans/zero-width-repeats.md`.
+//!
 //! The pass is bottom-up: children are optimized before their parents,
 //! so nested redundancies are caught in a single traversal.  The
 //! `regex_syntax` smart constructors (`Hir::concat`, `Hir::alternation`,
@@ -75,7 +88,8 @@ use regex_syntax::hir::{Class, Hir, HirKind, Repetition};
 
 /// Optimize an HIR tree by stripping captures, collapsing nested
 /// quantifiers, deduplicating alternation branches, dropping zero-width
-/// no-ops and deduplicating zero-width runs.
+/// no-ops, deduplicating zero-width runs and taking zero-width laps out of
+/// unbounded loops.
 pub(crate) fn optimize(hir: Hir) -> Hir {
     HirOptimizer::new().optimize(hir)
 }
@@ -91,7 +105,9 @@ struct HirOptimizer {
     /// The entry of `optimal` of the next node the rewrite reaches.
     next: usize,
     /// The analysis's table of the first occurrences among the branches of
-    /// one alternation, as `(hash, index of the branch)`.
+    /// one alternation, as `(hash, index of the branch)`.  The rewrite uses
+    /// it too, once the analysis is done, to deduplicate the consuming
+    /// branches of a loop ([`Self::without_repeats`]).
     branches: HashTable<(u64, usize)>,
     /// Hashes the branches.  Seeded at random, so a pattern cannot be built
     /// to make every branch collide.
@@ -204,7 +220,9 @@ impl HirOptimizer {
                 false
             }
             HirKind::Repetition(rep) => {
-                self.analyze(&rep.sub) && !collapses(rep.min, rep.max, &rep.sub)
+                self.analyze(&rep.sub)
+                    && !collapses(rep.min, rep.max, &rep.sub)
+                    && zero_width_laps(rep.min, rep.max, &rep.sub).is_none()
             }
             HirKind::Concat(subs) => self.analyze_all(subs) && !has_zero_width_repeat(subs),
             HirKind::Alternation(subs) => {
@@ -277,11 +295,11 @@ impl HirOptimizer {
                 hir
             }
 
-            // Repetition — optimize sub, then try to collapse nested
-            // quantifiers.
+            // Repetition — optimize sub, take the zero-width laps out of an
+            // unbounded loop, and collapse nested quantifiers.
             HirKind::Repetition(rep) => {
                 let sub = self.rewrite(*rep.sub);
-                collapse_repetition(rep.min, rep.max, rep.greedy, sub)
+                self.without_zero_width_laps(rep.min, rep.max, rep.greedy, sub)
             }
         }
     }
@@ -609,6 +627,240 @@ fn collapses(outer_min: u32, outer_max: Option<u32>, sub: &Hir) -> bool {
     is_simple_quantifier(outer_min, outer_max)
         && matches!(sub.kind(), HirKind::Repetition(inner)
             if is_simple_quantifier(inner.min, inner.max))
+}
+
+impl HirOptimizer {
+    /// `sub{min,max}` built with [`collapse_repetition`], after taking the
+    /// zero-width laps out of an unbounded loop (transformation 6).
+    ///
+    /// Applies when `max` is unbounded, `sub` has a zero-width path, and every
+    /// branch of `sub` (its alternatives, or `sub` itself) is zero-width (goes
+    /// to `Z`), consuming on every path (goes to `P`), or `X{0,k}` of a
+    /// consuming `X` (`X{1,k}` goes to `P`, the empty string to `Z`).  Then,
+    /// with `Z` and `P` the alternations of their branches:
+    ///
+    /// - `S*` is `P*`, and so is `S{n,}` for every `n` when `Z` matches the
+    ///   empty string everywhere;
+    /// - `S+` is `P+|Z`;
+    /// - `S{n,}`, `n >= 2`, is left as written: it needs copies of `P`.
+    ///
+    /// Exact: a lap that consumes nothing adds no byte, and testing a position
+    /// again tests nothing new, so a run of the loop is its consuming laps plus
+    /// at most one test, needed only below the minimum
+    /// (`plans/zero-width-repeats.md`, sections 3 and 4).  The loop of the
+    /// result has no zero-width path, so the NFA gets no zero-width cycle from
+    /// it.  Nothing is copied, no count grows, and the estimate does not grow.
+    /// Bounded repetitions are left alone: the builder may unroll them, and a
+    /// rewrite there can cost an unroll (section 3.9).
+    ///
+    /// The rule is also tried on the loop that collapsing two quantifiers
+    /// makes: `(?:S?)*` is `S*`, which the rule takes when `S` has a zero-width
+    /// lap, though `S?` is not a body it takes.  The body was optimized first,
+    /// so the loop that collapses holds no other quantifier to collapse.
+    fn without_zero_width_laps(
+        &mut self,
+        min: u32,
+        max: Option<u32>,
+        greedy: bool,
+        sub: Hir,
+    ) -> Hir {
+        if let Some(z_everywhere) = zero_width_laps(min, max, &sub) {
+            return self.take_zero_width_laps_out(min, greedy, sub, z_everywhere);
+        }
+        let collapsed = collapse_repetition(min, max, greedy, sub);
+        let laps = match collapsed.kind() {
+            HirKind::Repetition(rep) => zero_width_laps(rep.min, rep.max, &rep.sub),
+            _ => None,
+        };
+        let Some(z_everywhere) = laps else {
+            return collapsed;
+        };
+        let HirKind::Repetition(rep) = collapsed.into_kind() else {
+            unreachable!("checked above");
+        };
+        self.take_zero_width_laps_out(rep.min, rep.greedy, *rep.sub, z_everywhere)
+    }
+
+    /// The loop `sub{min,}` without its zero-width laps, once
+    /// [`zero_width_laps`] has found that the rule applies and whether `Z`
+    /// matches the empty string everywhere.
+    fn take_zero_width_laps_out(
+        &mut self,
+        min: u32,
+        greedy: bool,
+        sub: Hir,
+        z_everywhere: bool,
+    ) -> Hir {
+        let mut consuming = Vec::new();
+        let mut zero_width = Vec::new();
+        let mut optional = false;
+        for branch in into_branches(sub) {
+            match Lap::of(&branch) {
+                Some(Lap::ZeroWidth) => zero_width.push(branch),
+                Some(Lap::Consuming) => consuming.push(branch),
+                // Its empty string makes `Z` hold everywhere: `Z` is not used.
+                Some(Lap::Optional) => {
+                    let HirKind::Repetition(rep) = branch.into_kind() else {
+                        unreachable!("an optional lap is a repetition");
+                    };
+                    // `X{1,1}` is `X`: an alternation joins `P` branch by branch.
+                    let x = collapse_repetition(1, rep.max, rep.greedy, *rep.sub);
+                    consuming.extend(into_branches(x));
+                    optional = true;
+                }
+                None => unreachable!("zero_width_laps checked every branch"),
+            }
+        }
+        // The branches of `sub` are distinct, but `X{1,k}` of an optional lap,
+        // or a branch of it, can equal another branch of `P`:
+        // `(?:ab|(?:ab)?)*` is `(?:ab)*`, `(?:ab|(?:ab|cd)?)*` is `(?:ab|cd)*`.
+        if optional {
+            consuming = self.without_repeats(consuming);
+        }
+        let p = (!consuming.is_empty()).then(|| Hir::alternation(consuming));
+        if min == 0 || z_everywhere {
+            return p.map_or_else(Hir::empty, |p| collapse_repetition(0, None, greedy, p));
+        }
+        // `S+` with a `Z` that holds only where an assertion does.  The body
+        // has a zero-width path and no optional lap, so `Z` is not empty, and
+        // `P` holds distinct branches of `sub`.  The branches of `Z` are
+        // distinct branches of `sub` too, and none equals `P+`, which consumes:
+        // the alternation has no repeat.
+        debug_assert!(!zero_width.is_empty(), "no zero-width branch");
+        match p {
+            Some(p) => {
+                zero_width.insert(0, collapse_repetition(1, None, greedy, p));
+                Hir::alternation(zero_width)
+            }
+            None => Hir::alternation(zero_width),
+        }
+    }
+
+    /// `subs` without the branches equal to an earlier one, compared one by one
+    /// up to [`MAX_PAIRWISE_BRANCHES`] of them and looked up in `branches`
+    /// past that, so that the time is linear in their number.  The analysis
+    /// is done with `branches` by the time the rewrite runs, and nothing else
+    /// uses it until this returns.
+    fn without_repeats(&mut self, subs: Vec<Hir>) -> Vec<Hir> {
+        if subs.len() <= MAX_PAIRWISE_BRANCHES {
+            let mut kept: Vec<Hir> = Vec::with_capacity(subs.len());
+            for sub in subs {
+                let (_compared, found) = compare_each(&kept, &sub);
+                #[cfg(test)]
+                {
+                    self.branch_comparisons += _compared;
+                }
+                if !found {
+                    kept.push(sub);
+                }
+            }
+            return kept;
+        }
+        self.clear_branches(subs.len());
+        let repeats: Vec<bool> = (0..subs.len()).map(|i| self.is_repeat(&subs, i)).collect();
+        subs.into_iter()
+            .zip(repeats)
+            .filter_map(|(sub, repeat)| (!repeat).then_some(sub))
+            .collect()
+    }
+}
+
+/// Whether [`HirOptimizer::without_zero_width_laps`] takes the zero-width
+/// laps out of `sub{min,max}`, and if so whether `Z` matches the empty
+/// string everywhere.  Looks at `sub` by reference, so that the analysis
+/// can tell without building anything and the rewrite leaves `sub` whole
+/// when the rule does not apply.
+fn zero_width_laps(min: u32, max: Option<u32>, sub: &Hir) -> Option<bool> {
+    if max.is_some() || !has_zero_width_path(sub) {
+        return None;
+    }
+    let mut z_everywhere = false;
+    for branch in branches(sub) {
+        z_everywhere |= match Lap::of(branch)? {
+            Lap::ZeroWidth => !z_everywhere && matches_empty_everywhere(branch),
+            Lap::Consuming => false,
+            Lap::Optional => true,
+        };
+    }
+    (min < 2 || z_everywhere).then_some(z_everywhere)
+}
+
+/// What one branch of a loop body is to
+/// [`HirOptimizer::without_zero_width_laps`].
+enum Lap {
+    /// Only matches the empty string: goes to `Z`.
+    ZeroWidth,
+    /// Consumes on every path: goes to `P`.
+    Consuming,
+    /// `X{0,k}` of a consuming `X`: `X{1,k}` goes to `P`, the empty
+    /// string to `Z`.
+    Optional,
+}
+
+impl Lap {
+    /// The kind of `branch`, or `None` when it can match empty in another
+    /// way (`a?\b`, `a?b?`).
+    fn of(branch: &Hir) -> Option<Lap> {
+        if is_zero_width(branch) {
+            Some(Lap::ZeroWidth)
+        } else if !has_zero_width_path(branch) {
+            Some(Lap::Consuming)
+        } else if let HirKind::Repetition(rep) = branch.kind()
+            && rep.min == 0
+            && !has_zero_width_path(&rep.sub)
+        {
+            Some(Lap::Optional)
+        } else {
+            None
+        }
+    }
+}
+
+/// The alternatives of `hir` if it is an alternation, else `hir` itself.
+fn branches(hir: &Hir) -> &[Hir] {
+    match hir.kind() {
+        HirKind::Alternation(subs) => subs,
+        _ => std::slice::from_ref(hir),
+    }
+}
+
+/// [`branches`], taken out of `hir`.
+fn into_branches(hir: Hir) -> Vec<Hir> {
+    if !matches!(hir.kind(), HirKind::Alternation(_)) {
+        return vec![hir];
+    }
+    let HirKind::Alternation(subs) = hir.into_kind() else {
+        unreachable!("checked above");
+    };
+    subs
+}
+
+/// Whether some path through `hir` consumes nothing, assertions taken as
+/// passable: the NFA can cross it on epsilon edges only.
+///
+/// `regex-syntax` caches a syntactic minimum length on every node, with
+/// assertions of length 0.  It is `None` when a never-matching class lies
+/// below, through every kind of node, even where the class can be skipped
+/// (`[a&&b]*`, `[a&&b]|\b`).  Where it is `Some`, every node below has a
+/// length too, and the length is 0 exactly when such a path exists: a sum
+/// of lengths is 0 when every part is, a minimum when some branch is, and
+/// `X{n,m}` has `n` times the length of `X`.  So the walk only descends
+/// below a never-matching class, and costs O(1) elsewhere.
+/// `tests::test_has_zero_width_path_matches_the_walk` checks both against
+/// the plain walk.
+fn has_zero_width_path(hir: &Hir) -> bool {
+    match hir.properties().minimum_len() {
+        Some(len) => len == 0,
+        None => match hir.kind() {
+            HirKind::Empty | HirKind::Look(_) => true,
+            HirKind::Literal(lit) => lit.0.is_empty(),
+            HirKind::Class(_) => false,
+            HirKind::Capture(cap) => has_zero_width_path(&cap.sub),
+            HirKind::Concat(subs) => subs.iter().all(has_zero_width_path),
+            HirKind::Alternation(subs) => subs.iter().any(has_zero_width_path),
+            HirKind::Repetition(rep) => rep.min == 0 || has_zero_width_path(&rep.sub),
+        },
+    }
 }
 
 /// Returns `true` if `(min, max)` represents one of the three simple
@@ -1263,7 +1515,7 @@ pub(crate) mod tests {
 
     /// Patterns for the rules that the corpora and the zero-width grammar
     /// reach rarely or not at all.
-    const RULE_PATTERNS: [&str; 24] = [
+    const RULE_PATTERNS: [&str; 31] = [
         "(a)",
         "((a))",
         "(a)(b)",
@@ -1290,6 +1542,15 @@ pub(crate) mod tests {
         // the hash table (17 branches, `MAX_PAIRWISE_BRANCHES`).
         "b00|b01|b02|b03|b04|b05|b06|b07|b08|b09|b10|b11|b12|b13|b14|b00",
         "b00|b01|b02|b03|b04|b05|b06|b07|b08|b09|b10|b11|b12|b13|b14|b15|b00",
+        // Loops whose zero-width laps come out, with no capture group to
+        // make them non-optimal, and loops that keep them.
+        r"(?:\b|a)*x",
+        r"(?:\B|a|b)+x",
+        "(?:a{0,2})+",
+        r"(?:\b|a?){3,}",
+        r"x(?:(?:\b|a)+b|$)*",
+        r"(?:\b|a){2,}x",
+        r"(?:a?\b)*x",
     ];
 
     /// Skipping the subtrees the analysis finds optimal gives what
@@ -1390,7 +1651,6 @@ pub(crate) mod tests {
         for pattern in [
             r"\bx",
             r"(?:\b|a)?x",
-            r"(?:\b|a)*x",
             r"(?:\b|a){2,}x",
             r"(?:\b|a)x",
             r"(?:\b^)x",
@@ -1400,6 +1660,227 @@ pub(crate) mod tests {
             r"a*\bx",
         ] {
             assert_opt(pattern, pattern);
+        }
+    }
+
+    // ── Zero-width laps ──
+
+    /// Unbounded loops whose zero-width laps come out (transformation 6).
+    #[test]
+    fn test_take_zero_width_laps_out() {
+        for (input, expected) in [
+            (r"(?:\b|a)*x", "a*x"),
+            (r"(?:$|a|b)*", "(?:a|b)*"),
+            (r"(?:\B|a)+", r"(?:a+|\B)"),
+            (r"(?:\b|(?m:^)|ab)+x", r"(?:(?:ab)+|\b|(?m:^))x"),
+            (r"(?:\b|a{0,2}|b)+", "(?:a{1,2}|b)*"),
+            (r"(?:\B|(?:ab)*)+", "(?:ab)*"),
+            (r"(?:\b|a|b?){3,}", "(?:a|b)*"),
+            ("(?:a{0,2})+", "(?:a{1,2})*"),
+            ("(?:a{0,2}){5,}", "(?:a{1,2})*"),
+            // `Z` holds everywhere through the empty string of `a{0,2}`.
+            (r"(?:\b|a{0,2}){3,}x", "(?:a{1,2})*x"),
+            ("(?:a?){2,}", "a*"),
+            ("(?:e|){2,}", "e*"),
+            ("(?:e*|y){40,}", "(?:e+|y)*"),
+            // A lazy loop stays lazy.
+            (r"(?:\b|a)*?x", "a*?x"),
+            // The body's own loops first, then the loop: `(?:\b|a)*` is
+            // `a*`, the branch `a*` goes to `P` as `a+`.
+            (r"(?:(?:\b|a)*|\B)+x", "a*x"),
+            (r"(?:(?:\b|a)+b|$)*x", r"(?:(?:a+|\b)b)*x"),
+            // The loop that collapsing two quantifiers makes: `(?:S?)*` is
+            // `S*`.
+            (r"(?:(?:\b|a)?)*x", "a*x"),
+            (r"((a|\b)?)+x", "a*x"),
+            ("(?:(?:ab|)?)+", "(?:ab)*"),
+            (r"(?:(?:\B|a)?)+?x", "a*?x"),
+            // `X{1,k}` of an optional lap equal to another branch of `P`.
+            ("(?:ab|(?:ab)?)*", "(?:ab)*"),
+            (r"(?:a{1,2}|a{0,2}|\b)+", "(?:a{1,2})*"),
+            (r"(?:(?:|b)+|(?:\B|b)+)+", "b*"),
+            ("(?:ab|(?:ab|cd)?)*", "(?:ab|cd)*"),
+        ] {
+            assert_opt(input, expected);
+            // The analysis finds every one of them changed.
+            assert!(
+                !HirOptimizer::new().analyze(&raw(input)),
+                "`{input}`: analysis"
+            );
+        }
+    }
+
+    /// `P` with more than [`MAX_PAIRWISE_BRANCHES`] branches is
+    /// deduplicated through `branches`: each `X{1,k}` of an optional lap is
+    /// found equal to its branch of `P` without comparing every pair.
+    #[test]
+    fn test_take_zero_width_laps_out_of_a_wide_body() {
+        let branches: Vec<String> = (0..20).map(|i| format!("b{i:02}")).collect();
+        let optional: Vec<String> = branches.iter().map(|b| format!("(?:{b})?")).collect();
+        let input = format!("(?:{}|{})*", branches.join("|"), optional.join("|"));
+        let expected = format!("(?:{})*", branches.join("|"));
+        let mut optimizer = HirOptimizer::new();
+        assert_eq!(optimizer.optimize(raw(&input)), raw(&expected), "`{input}`");
+        // Each of the 20 repeats compared with its first occurrence, and
+        // hash collisions; every pair would be 780.
+        let comparisons = optimizer.branch_comparisons;
+        assert!((20..40).contains(&comparisons), "{comparisons} comparisons");
+    }
+
+    /// The results of the rule without consuming branches, which no parsed
+    /// pattern reaches: `regex-syntax` gives a zero-width body at most one
+    /// lap, so its loop is bounded.
+    #[test]
+    fn test_take_zero_width_laps_out_of_a_zero_width_body() {
+        let mut optimizer = HirOptimizer::new();
+        let body = || raw(r"\b|$");
+        assert_eq!(
+            optimizer.without_zero_width_laps(0, None, true, body()),
+            Hir::empty()
+        );
+        assert_eq!(
+            optimizer.without_zero_width_laps(1, None, true, body()),
+            body()
+        );
+        // `Z` holds everywhere: the loop is the empty expression.
+        assert_eq!(
+            optimizer.without_zero_width_laps(3, None, true, raw(r"\b|")),
+            Hir::empty()
+        );
+    }
+
+    /// The loops that keep their zero-width laps: bounded, `{n,}` with
+    /// `n >= 2` and an assertion in `Z`, and branches that can match
+    /// empty in another way.
+    #[test]
+    fn test_keep_loops_with_other_zero_width_laps() {
+        for pattern in [
+            r"(?:\b|a)?x",
+            r"(?:\b|a){0,5}x",
+            r"(?:\b|a){1,5}x",
+            "(?:a?){3,5}x",
+            r"(?:\b|a){2,}x",
+            r"(?:\b|$|a{1,2}){3,}x",
+            r"(?:a?\b)*x",
+            r"(?:\ba?)*x",
+            "(?:a?b?)*x",
+            r"(?:(?:\b|a){0,3}|b)*x",
+            r"(?:a{0,2}\b|b)+x",
+            // A consuming body has no zero-width lap.
+            r"(?:\ba|b)*x",
+        ] {
+            assert_opt(pattern, pattern);
+            assert!(
+                HirOptimizer::new().analyze(&raw(pattern)),
+                "`{pattern}`: analysis"
+            );
+        }
+    }
+
+    /// A repetition of a never-matching class that may run zero times has a
+    /// zero-width path, though `regex-syntax` gives it no minimum length.
+    #[test]
+    fn test_has_zero_width_path() {
+        for (pattern, expected) in [
+            ("", true),
+            (r"\b", true),
+            ("a", false),
+            ("[a&&b]", false),
+            ("[a&&b]*", true),
+            ("[a&&b]+", false),
+            ("a?b", false),
+            (r"a?\b", true),
+            ("a|", true),
+            ("(?:a|b)+", false),
+            ("(?:a|){2}", true),
+            // No cached length below a never-matching class: the walk.
+            (r"(?:[a&&b]|\b)", true),
+            ("(?:[a&&b]|a)", false),
+            ("[a&&b]?a", false),
+            ("(?:[a&&b]*){3}", true),
+        ] {
+            assert_eq!(has_zero_width_path(&raw(pattern)), expected, "`{pattern}`");
+        }
+    }
+
+    /// The plain walk that [`has_zero_width_path`] shortcuts with the
+    /// cached minimum length.
+    fn walk_zero_width_path(hir: &Hir) -> bool {
+        match hir.kind() {
+            HirKind::Empty | HirKind::Look(_) => true,
+            HirKind::Literal(lit) => lit.0.is_empty(),
+            HirKind::Class(_) => false,
+            HirKind::Capture(cap) => walk_zero_width_path(&cap.sub),
+            HirKind::Concat(subs) => subs.iter().all(walk_zero_width_path),
+            HirKind::Alternation(subs) => subs.iter().any(walk_zero_width_path),
+            HirKind::Repetition(rep) => rep.min == 0 || walk_zero_width_path(&rep.sub),
+        }
+    }
+
+    /// `hir` and every node below it.
+    fn for_each_node(hir: &Hir, f: &mut impl FnMut(&Hir)) {
+        f(hir);
+        match hir.kind() {
+            HirKind::Empty | HirKind::Literal(_) | HirKind::Class(_) | HirKind::Look(_) => {}
+            HirKind::Capture(cap) => for_each_node(&cap.sub, f),
+            HirKind::Repetition(rep) => for_each_node(&rep.sub, f),
+            HirKind::Concat(subs) | HirKind::Alternation(subs) => {
+                for sub in subs {
+                    for_each_node(sub, f);
+                }
+            }
+        }
+    }
+
+    /// The cached minimum length agrees with the walk on every node of a
+    /// grammar of concatenations, alternations and repetitions over
+    /// consuming, empty, zero-width and never-matching pieces, parsed as
+    /// written and optimized.  Both branches of [`has_zero_width_path`]
+    /// are reached, with both answers.
+    #[test]
+    fn test_has_zero_width_path_matches_the_walk() {
+        const ATOMS: [&str; 8] = ["a", "ab", "", r"\b", "$", "[a&&b]", "(?:a|)", r"[a&&b]\b"];
+        const QUANTS: [&str; 9] = ["?", "*", "+", "{0,2}", "{2}", "{2,}", "{1,3}", "{0}", "*?"];
+        let mut small: Vec<String> = ATOMS.map(String::from).into();
+        for atom in ATOMS {
+            for q in QUANTS {
+                small.push(format!("(?:{atom}){q}"));
+            }
+        }
+        let mut patterns = small.clone();
+        for x in &small {
+            for y in &small {
+                patterns.push(format!("{x}{y}"));
+                let alt = format!("(?:{x}|{y})");
+                for q in ["*", "+", "{2,}", "{0,2}"] {
+                    patterns.push(format!("{alt}{q}"));
+                }
+                patterns.push(alt);
+            }
+        }
+        // (cached length, answer) pairs seen, to check both branches run.
+        let mut seen = [[0usize; 2]; 2];
+        for pattern in &patterns {
+            for hir in [raw(pattern), opt(pattern)] {
+                for_each_node(&hir, &mut |node| {
+                    let expected = walk_zero_width_path(node);
+                    assert_eq!(
+                        has_zero_width_path(node),
+                        expected,
+                        "`{pattern}`, node {node:?}"
+                    );
+                    let cached = node.properties().minimum_len().is_some();
+                    seen[usize::from(cached)][usize::from(expected)] += 1;
+                });
+            }
+        }
+        for (cached, answers) in seen.iter().enumerate() {
+            for (answer, &count) in answers.iter().enumerate() {
+                assert!(
+                    count > 100,
+                    "cached length {cached}, answer {answer}: only {count} nodes"
+                );
+            }
         }
     }
 
@@ -1553,6 +2034,17 @@ pub(crate) mod tests {
             "(?:{}|a)",
             "(?:{})(?:{})+",
         ];
+        // Loops whose zero-width laps come out, or stay.
+        const LOOP_WRAPS: [&str; 6] = [
+            "(?:{}|a)*",
+            "(?:{}|a)+",
+            "(?:{}|a?)+",
+            // `(?:a{1,2})*`, printed `a{1,2}*`: the `regex` crate reads the
+            // stacked repetition as the oracle needs it.
+            "(?:{}|a{0,2})+",
+            "(?:{}|a){2,}",
+            "(?:{}|a{0,2}| )*",
+        ];
         let mut items: Vec<String> = ["a", " ", "a?", ""].map(String::from).into();
         for atom in ATOMS {
             for wrap in WRAPS {
@@ -1568,6 +2060,17 @@ pub(crate) mod tests {
             for middle in ["a", "a?", "(?:a|)", " *"] {
                 for atom in ATOMS {
                     patterns.push(format!("{x}{middle}{atom}"));
+                }
+            }
+        }
+        // The loops on either side of a basic item or an atom.
+        let neighbours: Vec<&str> = ["a", " ", "a?", ""].into_iter().chain(ATOMS).collect();
+        for atom in ATOMS {
+            for wrap in LOOP_WRAPS {
+                let looped = wrap.replace("{}", atom);
+                for n in &neighbours {
+                    patterns.push(format!("{looped}{n}"));
+                    patterns.push(format!("{n}{looped}"));
                 }
             }
         }
@@ -1602,8 +2105,7 @@ pub(crate) mod tests {
     fn test_zero_width_rewrites_match_the_oracle() {
         let haystacks = small_haystacks();
         for pattern in &rewritten_zero_width_patterns() {
-            let optimized = opt(pattern);
-            let printed = optimized.to_string();
+            let printed = opt(pattern).to_string();
             for (original, rewritten) in [
                 (format!("(?s-u){pattern}"), printed.clone()),
                 (format!("(?s-u)^(?:{pattern})$"), format!("^(?:{printed})$")),
