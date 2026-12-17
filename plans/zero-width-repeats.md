@@ -446,7 +446,7 @@ The prototype (`small-rule.patch` in the record) is 70 lines. Its
 |---|---|---|
 | bounded loop | `(?:\b\|a){1,40}`, `(?:a?){3,5}` | unrolled, it makes no loop; whether it is unrolled is only known in the builder (7.2); rewriting it in `hir_optimize` can lose Tier 1 (3.9) |
 | lower bound of 2 or more, `Z` with assertions | `(?:\b\|a){2,}` | needs `T_n` (3.3): copies of `P` |
-| any other branch that can match empty | `(?:a?\b)+`, `(?:a?\ba?)*`, `(?:a?b?)*`, `(?:(?:\b\|a){0,3}\|b)*` | `p` of a concatenation copies its tail (3.1, 6.6); a bounded inner loop is left, so its outer one is. A guarded lap is taken where `Z` is not used (below) |
+| any other branch that can match empty | `(?:a?\b)+`, `(?:a?\ba?)*`, `(?:(?:\b\|a){0,3}\|b)*` | `p` of a concatenation copies its tail (3.1, 6.6); a bounded inner loop is left, so its outer one is. A guarded lap is taken where `Z` is not used (below), a sequence of parts that all match empty everywhere (`(?:a?b?)*`) since 5.1 |
 
 Guarded laps, implemented 2026-12-17: a branch `G1…X{0,k}…Gj` of the body,
 a concatenation whose parts are all zero-width but one `X{0,k}` of a
@@ -502,6 +502,13 @@ Since guarded laps (4.5), `(?:\ba?)*x` is rewritten: the unchanged
 pattern of `test_keep_conditional_empty_matches` is `(?:\ba?)?x`, and the
 Tier 1 generator's body is `{first}{second}(?:a?){1,2}`, a bounded loop
 that no rule takes.
+
+Since the sequence identity (5.1), the companions whose laps were
+sequences (`a{0,2}a?`, `e*e?`, ` *` after a part) keep their cycle through
+a bounded loop instead, which no rule takes: `^x((?:a{0,2}){1,2})+y$`,
+`((?:e*){1,2}){2,}d`, `((?:e*){1,2}|y){40,}d`,
+`^(((?:e*){1,2}){12,}f?){30,}d$`, `^y{4,30}((x| *| +)(?: *){1,2})*$`; and
+`^((e*){30,}f?){30,}d$` is rewritten whole, moving from Tier 0 to Tier 1.
 
 **New tests.**
 
@@ -589,6 +596,24 @@ checks 6 such pairs equal and 4 wrong variants. The alternation can cost
 up to `k - 1` more split states (`(?:(?:ab)*(?:cd)*)*`), so apply it only
 when the result's estimate is not larger. Its effect on the grammar fuzz
 was not measured.
+
+Implemented (2026-12-17) without the estimate condition, which always
+holds once `X{0,k}` goes to `P` as `X` (4.1): the identity applies exactly
+when step 1 then takes the loop. In the rule it is one more kind of branch
+of the body (`Lap::Sequence`): a concatenation whose parts all match the
+empty string everywhere stands for its parts, an alternation part for its
+branches, each of them one of the kinds of 4.1, a guarded lap (4.5) or a
+sequence again. Replacing one branch `R1…Rk` of an unbounded loop's body
+by `R1|…|Rk` is the identity above with the other branches alongside: each
+`Ri` is part of `R1…Rk`, and `R1…Rk` of `(R1|…|Rk)^k`. The body then
+matches the empty string everywhere, so `Z` is not used and `S{n,}` is
+`P*` for every `n`. `P` is deduplicated, since parts can repeat
+(`(?:a?a?)*` is `a*`). The alternation adds `k - 1` splits, and each part
+saves at least one state: a part that matches the empty string everywhere
+is, or has a branch that is, `X{0,k}` (one state saved by `X`), a
+zero-width branch (dropped, `Z` not being used) or a sequence again, which
+saves one more than it adds. So the estimate does not grow:
+`(?:(?:ab)*(?:cd)*)*` is `(?:ab|cd)*`, 7 estimated states down to 6.
 
 ### 5.2 Option B: the full rule
 

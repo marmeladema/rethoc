@@ -7168,10 +7168,10 @@ mod tests {
             ],
         }
         // `hir_optimize` takes `(a{0,2})+` to `(?:a{1,2})*`; this body keeps
-        // the cycle.
+        // the cycle: no rule takes a bounded loop.
         test_min_zero_inside_one_plus_kept_cycle {
-            pattern: "^x(a{0,2}a?)+y$",
-            memory: 1150,
+            pattern: "^x((?:a{0,2}){1,2})+y$",
+            memory: 1218,
             min_tier: 1,
             inputs: [
                 ("xy", true),
@@ -14409,8 +14409,8 @@ mod tests {
             ],
         }
         test_tier3_break_path_epsilon_cycle_kept_cycle {
-            pattern: "^y{4,30}((x| *| +) *)*$",
-            memory: 2204,
+            pattern: "^y{4,30}((x| *| +)(?: *){1,2})*$",
+            memory: 2306,
             min_tier: 1,
             inputs: [
                 ("yyyy", true),
@@ -14528,10 +14528,10 @@ mod tests {
             ],
         }
         // `hir_optimize` takes `(e*){2,}` to `e*`; this body keeps the
-        // nullable counter.
+        // nullable counter: no rule takes a bounded loop.
         test_nfa_unbounded_nullable_counter_body_kept_cycle {
-            pattern: "(e*e?){2,}d",
-            memory: 1128,
+            pattern: "((?:e*){1,2}){2,}d",
+            memory: 1192,
             min_tier: 1,
             inputs: [
                 ("d", true),
@@ -14556,10 +14556,10 @@ mod tests {
             ],
         }
         // `hir_optimize` takes `(e*|y){40,}` to `(?:e+|y)*`; this body keeps
-        // the nullable counter.
+        // the nullable counter: no rule takes a bounded loop.
         test_nfa_unbounded_nullable_counter_body_kept_counter_and_cycle {
-            pattern: "(e*e?|y){40,}d",
-            memory: 1203,
+            pattern: "((?:e*){1,2}|y){40,}d",
+            memory: 1236,
             min_tier: 0,
             inputs: [
                 ("d", true),
@@ -14570,10 +14570,12 @@ mod tests {
                 ("", false),
             ],
         }
+        // `hir_optimize` takes the inner `(e*){30,}` to `e*`, then the outer
+        // loop over the sequence `e*f?` to `(?:e|f)*`.
         test_nfa_unbounded_nested_nullable_counter_bodies {
             pattern: "^((e*){30,}f?){30,}d$",
-            memory: 1203,
-            min_tier: 0,
+            memory: 1012,
+            min_tier: 1,
             inputs: [
                 ("d", true),
                 ("efefd", true),
@@ -14584,11 +14586,12 @@ mod tests {
             ],
         }
         // `hir_optimize` takes the inner `(e*){30,}` to `e*`; this body keeps
-        // the nullable counters (`{12,}`: with `{30,}` the longer body is over
-        // the compile limit).
+        // the nullable counters: no rule takes a bounded loop, nor the outer
+        // loop over a sequence holding one (`{12,}`: with `{30,}` the longer
+        // body is over the compile limit).
         test_nfa_unbounded_nested_nullable_counter_bodies_kept_cycle {
-            pattern: "^((e*e?){12,}f?){30,}d$",
-            memory: 1336,
+            pattern: "^(((?:e*){1,2}){12,}f?){30,}d$",
+            memory: 1369,
             min_tier: 0,
             inputs: [
                 ("d", true),
