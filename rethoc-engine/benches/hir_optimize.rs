@@ -17,6 +17,12 @@
 //!   written 2,000 times between two literals.
 //! - `nested_quantifier`: `(?:(?:X)+)*`, where `X` is an alternation of
 //!   20,000 distinct literal branches, merged into `X*`.
+//! - `captured_nested_alternation`: `(X)` inside 120 levels of
+//!   `(…)|qNNNz`: every level loses its capture group, and its branches
+//!   join those of the level around it.
+//! - `concat_nested_alternation`: `(X)` inside 80 levels of `x(?:…)|qNNz`,
+//!   each an alternation of two branches, rewritten for the capture group
+//!   below.
 //!
 //! Run with: `cargo bench --bench hir_optimize`
 //! One case: `cargo bench --bench hir_optimize -- 'corpus/owasp'`
@@ -52,6 +58,10 @@ fn synthetic_patterns() -> Vec<(&'static str, String)> {
     ];
     let run = looks.concat().repeat(2);
     let distinct: Vec<String> = (0..BRANCHES).map(|i| format!("x{i:05}y")).collect();
+    // `(X)` inside `levels` levels of `wrap`.
+    let nest = |levels: usize, wrap: fn(&str, usize) -> String| {
+        (0..levels).fold(format!("({})", distinct.join("|")), |p, k| wrap(&p, k))
+    };
     vec![
         ("wide_alternation", branches(|b| b)),
         ("captured_alternation", branches(|b| format!("({b})"))),
@@ -59,6 +69,14 @@ fn synthetic_patterns() -> Vec<(&'static str, String)> {
         (
             "nested_quantifier",
             format!("(?:(?:{})+)*", distinct.join("|")),
+        ),
+        (
+            "captured_nested_alternation",
+            nest(120, |p, k| format!("({p})|q{k:03}z")),
+        ),
+        (
+            "concat_nested_alternation",
+            nest(80, |p, k| format!("x(?:{p})|q{k:02}z")),
         ),
     ]
 }
