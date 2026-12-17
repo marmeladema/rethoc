@@ -15,6 +15,8 @@
 //!   group, so that every branch is rewritten.
 //! - `zero_width_run`: a run of 16 zero-width assertions, eight distinct,
 //!   written 2,000 times between two literals.
+//! - `nested_quantifier`: `(?:(?:X)+)*`, where `X` is an alternation of
+//!   20,000 distinct literal branches, merged into `X*`.
 //!
 //! Run with: `cargo bench --bench hir_optimize`
 //! One case: `cargo bench --bench hir_optimize -- 'corpus/owasp'`
@@ -49,10 +51,15 @@ fn synthetic_patterns() -> Vec<(&'static str, String)> {
         r"\b{end}",
     ];
     let run = looks.concat().repeat(2);
+    let distinct: Vec<String> = (0..BRANCHES).map(|i| format!("x{i:05}y")).collect();
     vec![
         ("wide_alternation", branches(|b| b)),
         ("captured_alternation", branches(|b| format!("({b})"))),
         ("zero_width_run", format!("x{}x", run.repeat(2_000))),
+        (
+            "nested_quantifier",
+            format!("(?:(?:{})+)*", distinct.join("|")),
+        ),
     ]
 }
 
