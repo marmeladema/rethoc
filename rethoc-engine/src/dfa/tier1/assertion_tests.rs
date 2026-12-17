@@ -118,10 +118,13 @@ fn assertion_pairs_all_partitions_and_reused_memory() {
                         format!(r"(?:{first}{second}a|\r{second}{first})"),
                         // A consuming alternative prevents normalization of
                         // an assertion-only star to an optional assertion,
-                        // and the `a?` keeps the zero-width lap in the loop
-                        // (`hir_optimize` takes `(?:{first}{second}|a)*` to
-                        // `a*`).
-                        format!("(?:{first}{second}a?|a)*.{second}{first}"),
+                        // and the bounded `(?:a?){1,2}` keeps the zero-width
+                        // lap in the loop (`hir_optimize` takes
+                        // `(?:{first}{second}|a)*` to `a*` and
+                        // `(?:{first}{second}a?|a)*` to
+                        // `(?:{first}{second}a|a)*`; no rule takes a bounded
+                        // loop).
+                        format!("(?:{first}{second}(?:a?){{1,2}}|a)*.{second}{first}"),
                     ] {
                         let regex = Regex::with_config(
                             &pattern,
@@ -159,15 +162,15 @@ fn assertion_pairs_all_partitions_and_reused_memory() {
 }
 
 /// Keep the cycle generator honest: a pure assertion star is normalized to
-/// optional by regex-syntax, and a loop over assertions or a consuming
-/// alternative loses its zero-width laps in `hir_optimize`, but this
-/// generated loop must retain an actual reachable Assert/Split cycle in the
-/// compiled graph.
+/// optional by regex-syntax, and a loop over assertions, a consuming
+/// alternative or an optional part beside them loses its zero-width laps in
+/// `hir_optimize`, but this generated loop must retain an actual reachable
+/// Assert/Split cycle in the compiled graph.
 #[test]
 fn generated_loop_retains_a_compiled_epsilon_cycle() {
     let first = r"\b";
     let second = "(?m:^)";
-    let pattern = format!("(?:{first}{second}a?|a)*.{second}{first}");
+    let pattern = format!("(?:{first}{second}(?:a?){{1,2}}|a)*.{second}{first}");
     let regex = Regex::new(&pattern).expect("cycle fixture must compile");
     let mut color = vec![0; regex.states.len()];
     let mut stack = vec![(regex.start, false)];

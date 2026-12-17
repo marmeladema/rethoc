@@ -58,7 +58,7 @@ Examples, checked with the prototypes (record):
 | `(?:a?){2,}b` | counters kept | NFA only | `a*b`: Tier 1, grouped, compiled control | as step 1 |
 | `(?:a?){3,5}b` | counters kept | NFA only | unchanged | `a{0,5}b`: Tier 2 to 4, grouped, compiled control |
 | `(?:\b\|a){2,4}b` | counters kept | NFA only | unchanged | `(?:a{2,4}\|a?\ba?)b`: Tier 2, Tier 3, grouped, compiled control |
-| `(?:a?\b)*c` | default | Tier 1 | unchanged | `(?:a\b)*c`: + grouped, compiled control |
+| `(?:a?\b)*c` | default | Tier 1 | unchanged; `(?:a\b)*c` since guarded laps (4.5) | `(?:a\b)*c`: + grouped, compiled control |
 
 Unchanged by either:
 
@@ -333,7 +333,7 @@ alternation takes its branches into its chain like any other.
 | `(?:a{0,2})+` | `(?:a{1,2})*` |
 | `(?:a?){2,}`, `(?:e\|){2,}` | `a*`, `e*` |
 | `(?:e*\|y){40,}` | `(?:e+\|y)*` |
-| `(?:\b\|a){2,}`, `(?:a?\b)*`, `(?:\b\|a){1,5}` | unchanged |
+| `(?:\b\|a){2,}`, `(?:a?\b)+`, `(?:\b\|a){1,5}` | unchanged |
 
 ### 4.2 Exact
 
@@ -437,7 +437,24 @@ The prototype (`small-rule.patch` in the record) is 70 lines. Its
 |---|---|---|
 | bounded loop | `(?:\b\|a){1,40}`, `(?:a?){3,5}` | unrolled, it makes no loop; whether it is unrolled is only known in the builder (7.2); rewriting it in `hir_optimize` can lose Tier 1 (3.9) |
 | lower bound of 2 or more, `Z` with assertions | `(?:\b\|a){2,}` | needs `T_n` (3.3): copies of `P` |
-| any other branch that can match empty | `(?:a?\b)*`, `(?:a?b?)*`, `(?:(?:\b\|a){0,3}\|b)*` | `p` of a concatenation copies its tail (3.1, 6.6); a bounded inner loop is left, so its outer one is |
+| any other branch that can match empty | `(?:a?\b)+`, `(?:a?\ba?)*`, `(?:a?b?)*`, `(?:(?:\b\|a){0,3}\|b)*` | `p` of a concatenation copies its tail (3.1, 6.6); a bounded inner loop is left, so its outer one is. A guarded lap is taken where `Z` is not used (below) |
+
+Guarded laps, implemented 2026-12-17: a branch `G1…X{0,k}…Gj` of the body,
+a concatenation whose parts are all zero-width but one `X{0,k}` of a
+consuming `X`. No part in front of `X{0,k}` has a `p`, so the branch's `p`
+(3.1) is the one term `G1…X{1,k}…Gj`, with no tail copied, and its `z` is
+`G1…Gj`. Where the loop does not use `Z` (`S*`, or a `Z` that holds
+everywhere through another branch: the `P*` rows of 4.1), the branch goes
+to `P` as its `p`, once, and `X{1,k}` costs no more than `X{0,k}`, so 4.3
+holds. Where `Z` is used (`S+`; `S{n,}`, `n ≥ 2`, is left anyway), `z`
+would copy the zero-width parts into `Z`: one state or more per loop,
+multiplied by an enclosing count (`(?:(?:a?\b)+){500}` would go from 2,000
+to 2,500 estimated states, over the limit), so the loop is left as
+written. `(?:a?\b)*` is `(?:a\b)*`, `(?:a?\b|b?)+` is `(?:a\b|b)*`, and
+`(?:a?\b)+` is left. A second part that is not zero-width (`(?:a?\ba?)*`)
+makes `p` two terms, the second a copy of the tail, and the branch is
+left. None of the three corpora has a loop this takes; its effect on the
+grammar fuzz was not measured.
 
 `?` and `{1}` make no loop and have no cycle. Loops the builder makes
 itself (`decompose_unbounded`'s `X{n-1}X+`) come from `X{n,}`, `n ≥ 2`,
@@ -471,6 +488,11 @@ test's alphabet) and the same engines as the original today (record).
 | `test_nfa_unbounded_nullable_counter_body` (`lib.rs:14222`, Bug 61), `(e*){2,}d` | 1,000 to 904 | new size; companion `(e*e?){2,}d` |
 | `test_nfa_unbounded_nullable_counter_body_kept_counter` (`lib.rs:14235`), `(e*\|y){40,}d` | declared tier 0, now 1 | new tier and size; companion `(e*e?\|y){40,}d` |
 | `test_nfa_unbounded_nested_nullable_counter_bodies` (`lib.rs:14248`), `^((e*){30,}f?){30,}d$` | 1,270 to 1,203 | new size; companion `^((e*e?){12,}f?){30,}d$` (with `{30,}` inside, the longer body exceeds `max_estimated_states`) |
+
+Since guarded laps (4.5), `(?:\ba?)*x` is rewritten: the unchanged
+pattern of `test_keep_conditional_empty_matches` is `(?:\ba?)?x`, and the
+Tier 1 generator's body is `{first}{second}(?:a?){1,2}`, a bounded loop
+that no rule takes.
 
 **New tests.**
 

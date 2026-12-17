@@ -56,12 +56,15 @@
 //!    that only match the empty string (`Z`), branches that consume on
 //!    every path (`P`) and `X{0,k}` of a consuming `X` (`X{1,k}` in `P`,
 //!    the empty string in `Z`) becomes a loop over `P`: `(?:\b|a)*` →
-//!    `a*`, `(?:\B|a)+` → `(?:a+|\B)`, `(?:a?){2,}` → `a*`.  The loop
-//!    then has no zero-width cycle, which the counting engines reject.
-//!    Left as written: bounded loops, which the builder may unroll;
-//!    `{n,}` with `n >= 2` when `Z` holds only where an assertion does
-//!    (`(?:\b|a){2,}`); any other branch that can match empty
-//!    (`(?:a?\b)*`).  Proof and measurements: `plans/zero-width-repeats.md`.
+//!    `a*`, `(?:\B|a)+` → `(?:a+|\B)`, `(?:a?){2,}` → `a*`.  Where `Z`
+//!    is not used, a branch of zero-width parts and one `X{0,k}` goes to
+//!    `P` with `X{1,k}`: `(?:a?\b)*` → `(?:a\b)*`.  The loop then has no
+//!    zero-width cycle, which the counting engines reject.  Left as
+//!    written: bounded loops, which the builder may unroll; `{n,}` with
+//!    `n >= 2` when `Z` holds only where an assertion does
+//!    (`(?:\b|a){2,}`); such a branch where `Z` is used (`(?:a?\b)+`);
+//!    any other branch that can match empty (`(?:a?\ba?)*`).  Proof and
+//!    measurements: `plans/zero-width-repeats.md`.
 //!
 //! The pass is bottom-up: children are optimized before their parents,
 //! so nested redundancies are caught in a single traversal.  The
@@ -658,9 +661,11 @@ impl HirOptimizer {
     ///
     /// Applies when `max` is unbounded, `sub` has a zero-width path, and every
     /// branch of `sub` (its alternatives, or `sub` itself) is zero-width (goes
-    /// to `Z`), consuming on every path (goes to `P`), or `X{0,k}` of a
-    /// consuming `X` (`X{1,k}` goes to `P`, the empty string to `Z`).  Then,
-    /// with `Z` and `P` the alternations of their branches:
+    /// to `Z`), consuming on every path (goes to `P`), `X{0,k}` of a
+    /// consuming `X` (`X{1,k}` goes to `P`, the empty string to `Z`), or a
+    /// guarded lap, zero-width parts and one `X{0,k}` of a consuming `X`,
+    /// where `Z` is not used (the concatenation with `X{1,k}` goes to `P`).
+    /// Then, with `Z` and `P` the alternations of their branches:
     ///
     /// - `S*` is `P*`, and so is `S{n,}` for every `n` when `Z` matches the
     ///   empty string everywhere;
@@ -675,6 +680,15 @@ impl HirOptimizer {
     /// it.  Nothing is copied, no count grows, and the estimate does not grow.
     /// Bounded repetitions are left alone: the builder may unroll them, and a
     /// rewrite there can cost an unroll (section 3.9).
+    ///
+    /// A guarded lap `G1…X{0,k}…Gj`, with zero-width `Gi`, splits as the
+    /// plan's `p` and `z` of a concatenation (section 3.1): no part in front
+    /// of `X{0,k}` has a `p`, so `p` is the one term `G1…X{1,k}…Gj`, and `z`
+    /// is `G1…Gj`.  Where `Z` is used (`S+`, `Z` holding only where an
+    /// assertion does), `z` would be a copy of the zero-width parts, which
+    /// can make the estimate grow, so the loop is left as written.  Where
+    /// it is not, the branch goes to `P` once, and `X{1,k}` costs no more
+    /// than `X{0,k}`.
     ///
     /// The rule is also tried on the loop that collapsing two quantifiers
     /// makes: `(?:S?)*` is `S*`, which the rule takes when `S` has a zero-width
@@ -716,7 +730,7 @@ impl HirOptimizer {
     ) -> Hir {
         let mut consuming = Vec::new();
         let mut zero_width = Vec::new();
-        let mut optional = false;
+        let mut may_repeat = false;
         for branch in into_branches(sub) {
             match Lap::of(&branch) {
                 Some(Lap::ZeroWidth) => zero_width.push(branch),
@@ -729,15 +743,38 @@ impl HirOptimizer {
                     // `X{1,1}` is `X`: an alternation joins `P` branch by branch.
                     let x = collapse_repetition(1, rep.max, rep.greedy, *rep.sub);
                     consuming.extend(into_branches(x));
-                    optional = true;
+                    may_repeat = true;
+                }
+                // `Z` is not used ([`zero_width_laps`]): the concatenation
+                // with `X{1,k}` goes to `P`, its zero-width parts joined again
+                // into one run (`\b(?:\ba)?` gives `\ba`).
+                Some(Lap::Guarded(i)) => {
+                    let HirKind::Concat(parts) = branch.into_kind() else {
+                        unreachable!("a guarded lap is a concatenation");
+                    };
+                    let mut p = ConcatMembers::with_capacity(parts.len());
+                    for (j, part) in parts.into_iter().enumerate() {
+                        let part = if j == i {
+                            let HirKind::Repetition(rep) = part.into_kind() else {
+                                unreachable!("the guarded part is a repetition");
+                            };
+                            collapse_repetition(1, rep.max, rep.greedy, *rep.sub)
+                        } else {
+                            part
+                        };
+                        p.push(part, &self.hasher);
+                    }
+                    consuming.push(p.finish());
+                    may_repeat = true;
                 }
                 None => unreachable!("zero_width_laps checked every branch"),
             }
         }
         // The branches of `sub` are distinct, but `X{1,k}` of an optional lap,
-        // or a branch of it, can equal another branch of `P`:
-        // `(?:ab|(?:ab)?)*` is `(?:ab)*`, `(?:ab|(?:ab|cd)?)*` is `(?:ab|cd)*`.
-        if optional {
+        // or a branch of it, and a guarded lap with `X{1,k}` can equal another
+        // branch of `P`: `(?:ab|(?:ab)?)*` is `(?:ab)*`, `(?:ab|(?:ab|cd)?)*`
+        // is `(?:ab|cd)*`, `(?:a?\b|a\b)*` is `(?:a\b)*`.
+        if may_repeat {
             consuming = self.without_repeats(consuming);
         }
         let p = (!consuming.is_empty()).then(|| Hir::alternation(consuming));
@@ -745,10 +782,10 @@ impl HirOptimizer {
             return p.map_or_else(Hir::empty, |p| collapse_repetition(0, None, greedy, p));
         }
         // `S+` with a `Z` that holds only where an assertion does.  The body
-        // has a zero-width path and no optional lap, so `Z` is not empty, and
-        // `P` holds distinct branches of `sub`.  The branches of `Z` are
-        // distinct branches of `sub` too, and none equals `P+`, which consumes:
-        // the alternation has no repeat.
+        // has a zero-width path and no optional or guarded lap, so `Z` is not
+        // empty, and `P` holds distinct branches of `sub`.  The branches of `Z`
+        // are distinct branches of `sub` too, and none equals `P+`, which
+        // consumes: the alternation has no repeat.
         debug_assert!(!zero_width.is_empty(), "no zero-width branch");
         match p {
             Some(p) => {
@@ -798,14 +835,23 @@ fn zero_width_laps(min: u32, max: Option<u32>, sub: &Hir) -> Option<bool> {
         return None;
     }
     let mut z_everywhere = false;
+    let mut guarded = false;
     for branch in branches(sub) {
         z_everywhere |= match Lap::of(branch)? {
             Lap::ZeroWidth => !z_everywhere && matches_empty_everywhere(branch),
             Lap::Consuming => false,
             Lap::Optional => true,
+            Lap::Guarded(_) => {
+                guarded = true;
+                false
+            }
         };
     }
-    (min < 2 || z_everywhere).then_some(z_everywhere)
+    // Unless `Z` holds everywhere, `S+` uses it, and `S{n,}`, `n >= 2`,
+    // would need copies of `P`; a guarded lap is only split where `Z` is
+    // not used.
+    let largest_min = if guarded { 0 } else { 1 };
+    (min <= largest_min || z_everywhere).then_some(z_everywhere)
 }
 
 /// What one branch of a loop body is to
@@ -818,11 +864,16 @@ enum Lap {
     /// `X{0,k}` of a consuming `X`: `X{1,k}` goes to `P`, the empty
     /// string to `Z`.
     Optional,
+    /// A concatenation of zero-width parts and one `X{0,k}` of a consuming
+    /// `X`, the part at this index, such as `a?\b`: the concatenation with
+    /// `X{1,k}` goes to `P`, the zero-width parts to `Z`, so it is only
+    /// split where `Z` is not used.
+    Guarded(usize),
 }
 
 impl Lap {
     /// The kind of `branch`, or `None` when it can match empty in another
-    /// way (`a?\b`, `a?b?`).
+    /// way (`a?\ba?`, `a?b?`).
     fn of(branch: &Hir) -> Option<Lap> {
         if is_zero_width(branch) {
             Some(Lap::ZeroWidth)
@@ -833,10 +884,30 @@ impl Lap {
             && !has_zero_width_path(&rep.sub)
         {
             Some(Lap::Optional)
+        } else if let HirKind::Concat(parts) = branch.kind() {
+            guarded_part(parts).map(Lap::Guarded)
         } else {
             None
         }
     }
+}
+
+/// The index of the one part of a concatenation that is not zero-width,
+/// when it is `X{0,k}` of a consuming `X`: an optional lap guarded by
+/// assertions ([`Lap::Guarded`]).
+fn guarded_part(parts: &[Hir]) -> Option<usize> {
+    let mut wide = parts
+        .iter()
+        .enumerate()
+        .filter(|(_, part)| !is_zero_width(part));
+    let (i, part) = wide.next()?;
+    if wide.next().is_some() {
+        return None;
+    }
+    let HirKind::Repetition(rep) = part.kind() else {
+        return None;
+    };
+    (rep.min == 0 && !has_zero_width_path(&rep.sub)).then_some(i)
 }
 
 /// The alternatives of `hir` if it is an alternation, else `hir` itself.
@@ -1717,7 +1788,7 @@ pub(crate) mod tests {
             r"(?:\b^)x",
             r"(?:\b|$)x",
             r"(?:a?\b)x",
-            r"(?:\ba?)*x",
+            r"(?:\ba?)?x",
             r"a*\bx",
         ] {
             assert_opt(pattern, pattern);
@@ -1761,6 +1832,17 @@ pub(crate) mod tests {
             (r"(?:a{1,2}|a{0,2}|\b)+", "(?:a{1,2})*"),
             (r"(?:(?:|b)+|(?:\B|b)+)+", "b*"),
             ("(?:ab|(?:ab|cd)?)*", "(?:ab|cd)*"),
+            // A guarded lap where `Z` is not used: `…X{1,k}…` goes to `P`,
+            // its zero-width parts one run without repeats.
+            (r"(?:a?\b)*x", r"(?:a\b)*x"),
+            (r"(?:\ba?)*x", r"(?:\ba)*x"),
+            (r"(?:\b(?:ab)*$)*", r"(?:\b(?:ab)+$)*"),
+            (r"(?:a?\b|a\b)*x", r"(?:a\b)*x"),
+            (r"(?:a?\b)*?x", r"(?:a\b)*?x"),
+            (r"(?:a?\b|b?)+x", r"(?:a\b|b)*x"),
+            (r"(?:a{0,2}\b|b?){2,}x", r"(?:a{1,2}\b|b)*x"),
+            (r"(?:\b(?:\ba)?)*x", r"(?:\ba)*x"),
+            (r"(?:(?:a\b)?\b)*x", r"(?:a\b)*x"),
         ] {
             assert_opt(input, expected);
             // The analysis finds every one of them changed.
@@ -1822,11 +1904,18 @@ pub(crate) mod tests {
             "(?:a?){3,5}x",
             r"(?:\b|a){2,}x",
             r"(?:\b|$|a{1,2}){3,}x",
-            r"(?:a?\b)*x",
-            r"(?:\ba?)*x",
             "(?:a?b?)*x",
             r"(?:(?:\b|a){0,3}|b)*x",
+            // A guarded lap where `Z` is used: its zero-width parts would be
+            // copied into `Z`.
             r"(?:a{0,2}\b|b)+x",
+            r"(?:a?\b)+x",
+            r"(?:\ba?\b)+x",
+            r"(?:a?\b|\b)+x",
+            r"(?:a?\b){2,}x",
+            // Two parts that can consume, one of them not `X{0,k}`.
+            r"(?:a?\ba?)*x",
+            r"(?:\b(?:a?){1,2})*x",
             // A consuming body has no zero-width lap.
             r"(?:\ba|b)*x",
         ] {
@@ -2175,7 +2264,7 @@ pub(crate) mod tests {
             "(?:{})(?:{})+",
         ];
         // Loops whose zero-width laps come out, or stay.
-        const LOOP_WRAPS: [&str; 6] = [
+        const LOOP_WRAPS: [&str; 10] = [
             "(?:{}|a)*",
             "(?:{}|a)+",
             "(?:{}|a?)+",
@@ -2184,6 +2273,11 @@ pub(crate) mod tests {
             "(?:{}|a{0,2})+",
             "(?:{}|a){2,}",
             "(?:{}|a{0,2}| )*",
+            // Guarded laps.
+            "(?:{}a?)*",
+            "(?:a?{})+",
+            "(?:{}(?:a )?{}| )+",
+            "(?:{}a?){2,}",
         ];
         let mut items: Vec<String> = ["a", " ", "a?", ""].map(String::from).into();
         for atom in ATOMS {
