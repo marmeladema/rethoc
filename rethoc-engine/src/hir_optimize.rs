@@ -27,7 +27,9 @@
 //!
 //! 3. **Deduplicate alternation branches** — removes duplicate
 //!    sub-expressions and collapses multiple empty branches to one, in
-//!    time linear in the size of the alternation.
+//!    time linear in the size of the alternation.  An alternation inside
+//!    another, through capture groups that go, is deduplicated with it:
+//!    `ab|(ab|cd)` → `ab|cd`.
 //!
 //! 4. **Drop zero-width no-ops** — a sub-expression that only matches
 //!    the empty string (its assertions consume nothing) and that matches
@@ -88,22 +90,52 @@ struct HirOptimizer {
     optimal: Vec<usize>,
     /// The entry of `optimal` of the next node the rewrite reaches.
     next: usize,
-    /// The first occurrences among the branches of one alternation, as
-    /// `(hash, index of the branch)`.
+    /// The analysis's table of the first occurrences among the branches of
+    /// one alternation, as `(hash, index of the branch)`.
     branches: HashTable<(u64, usize)>,
-    /// Per branch of the alternation being deduplicated: whether it equals
-    /// an earlier branch.
-    duplicate: Vec<bool>,
     /// Hashes the branches.  Seeded at random, so a pattern cannot be built
     /// to make every branch collide.
     hasher: ahash::RandomState,
+    /// The branches of the open alternation chains, outermost first.
+    ///
+    /// A chain is an alternation being rewritten together with the
+    /// alternations among its branches, inside capture groups or not, at
+    /// any depth: their branches become its own, each added once, and one
+    /// alternation is built from all of them, the one `Hir::alternation`
+    /// would have flattened them into.  Deduplicating each nested
+    /// alternation, then the one around it, would go through the branches
+    /// of the innermost once per level.  A chain owns the entries from the
+    /// index where it started.  One opened inside a branch (an alternation
+    /// in a concatenation or a repetition) is closed before the branch is
+    /// added, so the open chains are nested and the last one owns the last
+    /// entries.
+    ///
+    /// An alternation that only a rule leaves, such as `\b?(?:ab|cd)` once
+    /// the no-op goes, is closed as a chain of its own before the rule
+    /// applies: its branches are added again to the chain around it, so
+    /// levels nested that way still cost O(size × depth).
+    chain: Vec<Hir>,
+    /// Whether the innermost open chain keeps its branches in
+    /// `chain_table`: from its first branch when one of its alternations
+    /// has more than [`MAX_PAIRWISE_BRANCHES`] branches, else from its
+    /// branch past [`MAX_PAIRWISE_BRANCHES`]; compared one by one before.
+    /// Saved around a chain opened inside a branch.
+    chain_hashed: bool,
+    /// Per entry of `chain`: its hash ([`Self::chain_hash`]) when its chain
+    /// is hashed, 0 before.
+    chain_hashes: Vec<u64>,
+    /// The branches of the hashed chains, as `(hash, index in chain)`.
+    chain_table: HashTable<(u64, usize)>,
     /// Rewrite every node, whatever the analysis found: the reference the
     /// analysis is tested against.
     #[cfg(test)]
     rewrite_all: bool,
-    /// Comparisons of two branches made by [`Self::mark_repeats`].
+    /// Comparisons of two branches made to find the repeats.
     #[cfg(test)]
     branch_comparisons: usize,
+    /// Branches hashed to find the repeats.
+    #[cfg(test)]
+    branches_hashed: usize,
 }
 
 impl HirOptimizer {
@@ -112,12 +144,17 @@ impl HirOptimizer {
             optimal: Vec::new(),
             next: 0,
             branches: HashTable::new(),
-            duplicate: Vec::new(),
             hasher: ahash::RandomState::new(),
+            chain: Vec::new(),
+            chain_hashed: false,
+            chain_hashes: Vec::new(),
+            chain_table: HashTable::new(),
             #[cfg(test)]
             rewrite_all: false,
             #[cfg(test)]
             branch_comparisons: 0,
+            #[cfg(test)]
+            branches_hashed: 0,
         }
     }
 
@@ -132,6 +169,13 @@ impl HirOptimizer {
         self.next = 0;
         let hir = self.rewrite(hir);
         debug_assert_eq!(self.next, self.optimal.len(), "every node reached");
+        debug_assert!(
+            self.chain.is_empty()
+                && self.chain_hashes.is_empty()
+                && self.chain_table.is_empty()
+                && !self.chain_hashed,
+            "every chain closed"
+        );
         hir
     }
 
@@ -221,24 +265,16 @@ impl HirOptimizer {
                 members.finish()
             }
 
-            // Alternation — optimize the children, flatten them as
-            // `Hir::alternation` would, so that a branch is also compared
-            // with those of a child alternation, deduplicate, build.
+            // Alternation — a chain: the optimized branches, those of the
+            // alternations among them included, each added once, then one
+            // `Hir::alternation`.
             HirKind::Alternation(subs) => {
-                let mut branches = Vec::with_capacity(subs.len());
-                for sub in subs {
-                    let sub = self.rewrite(sub);
-                    if !matches!(sub.kind(), HirKind::Alternation(_)) {
-                        branches.push(sub);
-                        continue;
-                    }
-                    let HirKind::Alternation(inner) = sub.into_kind() else {
-                        unreachable!("checked above");
-                    };
-                    branches.extend(inner);
-                }
-                self.dedup_branches(&mut branches);
-                Hir::alternation(branches)
+                let start = self.chain.len();
+                let outer_hashed = std::mem::replace(&mut self.chain_hashed, false);
+                self.collect_branches(subs, start);
+                let hir = self.close_chain(start);
+                self.chain_hashed = outer_hashed;
+                hir
             }
 
             // Repetition — optimize sub, then try to collapse nested
@@ -250,75 +286,209 @@ impl HirOptimizer {
         }
     }
 
-    /// Remove duplicate branches from an alternation in place.
-    ///
-    /// Uses `Hir`'s `PartialEq` to detect equal sub-trees.  Preserves the
-    /// first occurrence of each unique branch and the relative order.
-    fn dedup_branches(&mut self, subs: &mut Vec<Hir>) {
-        if self.mark_repeats(subs, false) {
-            let mut duplicate = self.duplicate.iter();
-            subs.retain(|_| !*duplicate.next().expect("a flag per branch"));
+    /// Add the branches `subs` of an alternation, a level of the chain that
+    /// started at `start` ([`Self::collect_branch`]), and tell what they
+    /// are.  A level that is a zero-width no-op adds one empty branch
+    /// instead, as [`drop_zero_width_no_op`] would once the level is built.
+    fn collect_branches(&mut self, subs: Vec<Hir>, start: usize) -> Level {
+        let from = self.chain.len();
+        self.reserve_branches(subs.len(), start);
+        let mut level = Level::NONE;
+        for sub in subs {
+            self.collect_branch(sub, start, &mut level);
         }
+        if level.is_no_op() {
+            self.forget_branches(from);
+            self.chain.truncate(from);
+            self.add_branch(Hir::empty(), start);
+        }
+        level
     }
 
-    /// Whether two branches of `subs` are equal, by the same test as
-    /// [`dedup_branches`](Self::dedup_branches).
-    fn has_duplicate_branch(&mut self, subs: &[Hir]) -> bool {
-        self.mark_repeats(subs, true)
-    }
-
-    /// Set `duplicate[i]` for each branch `subs[i]` equal to an earlier
-    /// one, and return whether there is one; with `first_only`, stop at
-    /// the first.
-    ///
-    /// Up to [`MAX_PAIRWISE_BRANCHES`] branches, each is compared with the
-    /// earlier ones ([`Self::equals_earlier`]).  Wider alternations go
-    /// through a hash table ([`Self::is_repeat`]), so that they cost time
-    /// linear in their size (Bug 85): comparing each branch with every
-    /// earlier one took minutes on a pattern of 200,000 branches, before
-    /// the compile limit rejected it.  Nested alternations hash their
-    /// branches again at each level: time O(size × depth), the depth
-    /// bounded by the parser's nesting limit.
-    fn mark_repeats(&mut self, subs: &[Hir], first_only: bool) -> bool {
-        self.duplicate.clear();
-        let pairwise = subs.len() <= MAX_PAIRWISE_BRANCHES;
-        if !pairwise {
-            self.clear_branches(subs.len());
-        }
-        let mut found = false;
-        for i in 0..subs.len() {
-            let repeat = if pairwise {
-                self.equals_earlier(subs, i)
-            } else {
-                self.is_repeat(subs, i)
-            };
-            self.duplicate.push(repeat);
-            if repeat {
-                found = true;
-                if first_only {
-                    break;
+    /// Add `sub`, a branch of an alternation of the chain that started at
+    /// `start`, optimized.  A capture group goes; an alternation, as
+    /// written or once optimized, adds its branches instead.  Reaches the
+    /// nodes in the order of [`analyze`](Self::analyze), like
+    /// [`rewrite`](Self::rewrite).  `level` gets the branches `sub` stands
+    /// for, before any is found equal to an earlier one.
+    fn collect_branch(&mut self, sub: Hir, start: usize, level: &mut Level) {
+        let size = self.optimal[self.next];
+        match sub.kind() {
+            HirKind::Capture(_) => {
+                debug_assert_eq!(size, 0, "a capture group is never optimal");
+                self.next += 1;
+                let HirKind::Capture(cap) = sub.into_kind() else {
+                    unreachable!("matched above");
+                };
+                self.collect_branch(*cap.sub, start, level);
+            }
+            HirKind::Alternation(_) if size == 0 => {
+                self.next += 1;
+                let HirKind::Alternation(subs) = sub.into_kind() else {
+                    unreachable!("matched above");
+                };
+                let inner = self.collect_branches(subs, start);
+                *level = level.join(inner);
+            }
+            _ => {
+                let sub = self.rewrite(sub);
+                *level = level.with(&sub);
+                if !matches!(sub.kind(), HirKind::Alternation(_)) {
+                    self.add_branch(sub, start);
+                    return;
+                }
+                // An optimal alternation, moved, or one that a rule left
+                // (`\b?(?:ab|cd)` is `ab|cd`).
+                let HirKind::Alternation(branches) = sub.into_kind() else {
+                    unreachable!("checked above");
+                };
+                self.reserve_branches(branches.len(), start);
+                for branch in branches {
+                    self.add_branch(branch, start);
                 }
             }
         }
-        found
     }
 
-    /// Whether `subs[i]` equals an earlier branch of `subs`, compared with
-    /// those that are not repeats themselves (`duplicate`).
-    fn equals_earlier(&mut self, subs: &[Hir], i: usize) -> bool {
-        for j in 0..i {
-            if self.duplicate[j] {
-                continue;
+    /// Make room for the `n` branches of an alternation in the chain that
+    /// started at `start`.  Past [`MAX_PAIRWISE_BRANCHES`] of them, the
+    /// chain is hashed now rather than once it has compared that many.
+    fn reserve_branches(&mut self, n: usize, start: usize) {
+        self.chain.reserve(n);
+        self.chain_hashes.reserve(n);
+        if n > MAX_PAIRWISE_BRANCHES {
+            self.chain_table.reserve(n, |&(h, _)| h);
+            self.hash_chain(start);
+        }
+    }
+
+    /// Add `branch` to the chain that started at `start`, unless it equals
+    /// one of the chain's branches already: compared with each of them up
+    /// to [`MAX_PAIRWISE_BRANCHES`] of them, then looked up in
+    /// `chain_table`.
+    fn add_branch(&mut self, branch: Hir, start: usize) {
+        if !self.chain_hashed {
+            let owned = &self.chain[start..];
+            if owned.len() < MAX_PAIRWISE_BRANCHES {
+                let (_compared, found) = compare_each(owned, &branch);
+                #[cfg(test)]
+                {
+                    self.branch_comparisons += _compared;
+                }
+                if !found {
+                    self.chain.push(branch);
+                    self.chain_hashes.push(0);
+                }
+                return;
             }
+            self.hash_chain(start);
+        }
+        let hash = self.chain_hash(&branch, start);
+        #[cfg(test)]
+        {
+            self.branches_hashed += 1;
+        }
+        let chain = &self.chain;
+        let same = |&(h, j): &(u64, usize)| {
             #[cfg(test)]
-            {
+            if h == hash {
                 self.branch_comparisons += 1;
             }
-            if subs[j] == subs[i] {
-                return true;
+            h == hash && j >= start && chain[j] == branch
+        };
+        if self.chain_table.find(hash, same).is_some() {
+            return;
+        }
+        let index = self.chain.len();
+        self.chain_table
+            .insert_unique(hash, (hash, index), |&(h, _)| h);
+        self.chain.push(branch);
+        self.chain_hashes.push(hash);
+    }
+
+    /// Put the branches of the chain that started at `start` in
+    /// `chain_table`, and its next ones as they come.
+    fn hash_chain(&mut self, start: usize) {
+        if self.chain_hashed {
+            return;
+        }
+        self.chain_hashed = true;
+        self.chain_table
+            .reserve(self.chain.len() - start + 1, |&(h, _)| h);
+        for index in start..self.chain.len() {
+            let hash = self.chain_hash(&self.chain[index], start);
+            self.chain_table
+                .insert_unique(hash, (hash, index), |&(h, _)| h);
+            self.chain_hashes[index] = hash;
+        }
+        #[cfg(test)]
+        {
+            self.branches_hashed += self.chain.len() - start;
+        }
+    }
+
+    /// The hash of `branch` in the chain that started at `start`.  The
+    /// start is mixed in, so that the equal branches of nested chains,
+    /// which the lookup has to skip, do not share a slot: an odd constant,
+    /// so that the chains open at once, which start apart, mix apart.
+    fn chain_hash(&self, branch: &Hir, start: usize) -> u64 {
+        hash_branch(&self.hasher, branch) ^ (start as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    }
+
+    /// Take the branches of `chain` from index `from` out of `chain_table`
+    /// and `chain_hashes`, leaving them in `chain`.  They are the last
+    /// branches of the innermost chain, in the table when it is hashed.
+    fn forget_branches(&mut self, from: usize) {
+        if self.chain_hashed && from < self.chain.len() {
+            // `clear` takes time in the capacity of the table: only when
+            // the branches fill a good part of it, and are all of them.
+            if from == 0 && self.chain.len() * 4 >= self.chain_table.capacity() {
+                self.chain_table.clear();
+            } else {
+                for (index, &hash) in self.chain_hashes.iter().enumerate().skip(from) {
+                    let Ok(entry) = self.chain_table.find_entry(hash, |&(_, j)| j == index) else {
+                        unreachable!("every branch of a hashed chain is in the table");
+                    };
+                    entry.remove();
+                }
             }
         }
-        false
+        self.chain_hashes.truncate(from);
+    }
+
+    /// The alternation of the branches of the chain that started at
+    /// `start`, which they leave.
+    fn close_chain(&mut self, start: usize) -> Hir {
+        self.forget_branches(start);
+        let branches = if start == 0 {
+            std::mem::take(&mut self.chain)
+        } else {
+            self.chain.drain(start..).collect()
+        };
+        Hir::alternation(branches)
+    }
+
+    /// Whether two branches of `subs` are equal.
+    ///
+    /// Up to [`MAX_PAIRWISE_BRANCHES`] branches, each is compared with the
+    /// earlier ones.  Wider alternations go through a hash table
+    /// ([`Self::is_repeat`]), so that they cost time linear in their size
+    /// (Bug 85): comparing each branch with every earlier one took minutes
+    /// on a pattern of 200,000 branches, before the compile limit rejected
+    /// it.
+    fn has_duplicate_branch(&mut self, subs: &[Hir]) -> bool {
+        if subs.len() <= MAX_PAIRWISE_BRANCHES {
+            return (1..subs.len()).any(|i| {
+                let (_compared, found) = compare_each(&subs[..i], &subs[i]);
+                #[cfg(test)]
+                {
+                    self.branch_comparisons += _compared;
+                }
+                found
+            });
+        }
+        self.clear_branches(subs.len());
+        (0..subs.len()).any(|i| self.is_repeat(subs, i))
     }
 
     /// Empty `branches`, with room for the `n` branches of an alternation:
@@ -338,9 +508,11 @@ impl HirOptimizer {
     /// Whether `subs[i]` equals one of the branches of `subs` this method
     /// met since `branches` was cleared, recording it if not.
     fn is_repeat(&mut self, subs: &[Hir], i: usize) -> bool {
-        let mut hasher = self.hasher.build_hasher();
-        structural_hash(&subs[i], &mut hasher);
-        let hash = hasher.finish();
+        let hash = hash_branch(&self.hasher, &subs[i]);
+        #[cfg(test)]
+        {
+            self.branches_hashed += 1;
+        }
         let same = |&(h, j): &(u64, usize)| {
             #[cfg(test)]
             if h == hash {
@@ -356,11 +528,33 @@ impl HirOptimizer {
     }
 }
 
+/// How many of `earlier` are compared with `hir`, one after the other until
+/// one equals it, and whether one does.
+fn compare_each(earlier: &[Hir], hir: &Hir) -> (usize, bool) {
+    match earlier.iter().position(|e| e == hir) {
+        Some(i) => (i + 1, true),
+        None => (earlier.len(), false),
+    }
+}
+
+/// The [`structural_hash`] of `hir`, seeded by `hasher`.
+fn hash_branch(hasher: &ahash::RandomState, hir: &Hir) -> u64 {
+    let mut state = hasher.build_hasher();
+    structural_hash(hir, &mut state);
+    state.finish()
+}
+
 /// Alternations of at most this many branches are deduplicated by
 /// comparing each branch with the earlier ones, without hashing: two
 /// different branches usually differ at their first node, where hashing
-/// goes through every branch whole, at every level of nested alternations.
-/// At most 120 comparisons; past that, a hash table keeps the time linear.
+/// goes through every branch whole, at every level of nested alternations
+/// (`x(?:x(?:…)|q)|q`).  At most 120 comparisons; past that, a hash table
+/// keeps the time linear in the number of branches.  A chain of
+/// alternations ([`HirOptimizer::chain`]) is compared the same way until
+/// it holds more than this many branches, or one of its alternations has
+/// more.  Wider alternations nested
+/// through concatenations still hash their branches whole at every level:
+/// time O(size × depth), the depth bounded by the parser's nesting limit.
 const MAX_PAIRWISE_BRANCHES: usize = 16;
 
 /// Build a `Hir::repetition` from parts, attempting to collapse
@@ -450,6 +644,49 @@ fn matches_empty_everywhere(hir: &Hir) -> bool {
 /// so it matches exactly what the empty expression does.
 fn is_zero_width_no_op(hir: &Hir) -> bool {
     !matches!(hir.kind(), HirKind::Empty) && is_zero_width(hir) && matches_empty_everywhere(hir)
+}
+
+/// What [`is_zero_width_no_op`] needs to know of the branches of an
+/// alternation met so far: whether all are zero-width and, while they are,
+/// whether one matches the empty string everywhere.  The same with the
+/// branches written in nested alternations or once these are built, and
+/// with or without the duplicates.
+#[derive(Clone, Copy)]
+struct Level {
+    zero_width: bool,
+    empty_everywhere: bool,
+}
+
+impl Level {
+    /// No branch yet.
+    const NONE: Level = Level {
+        zero_width: true,
+        empty_everywhere: false,
+    };
+
+    /// The level with `branch` too.
+    fn with(self, branch: &Hir) -> Level {
+        let zero_width = self.zero_width && is_zero_width(branch);
+        Level {
+            zero_width,
+            empty_everywhere: zero_width
+                && (self.empty_everywhere || matches_empty_everywhere(branch)),
+        }
+    }
+
+    /// The level with the branches of `inner` too.
+    fn join(self, inner: Level) -> Level {
+        let zero_width = self.zero_width && inner.zero_width;
+        Level {
+            zero_width,
+            empty_everywhere: zero_width && (self.empty_everywhere || inner.empty_everywhere),
+        }
+    }
+
+    /// Whether an alternation of these branches is a zero-width no-op.
+    fn is_no_op(self) -> bool {
+        self.zero_width && self.empty_everywhere
+    }
 }
 
 /// `hir`, or the empty expression when `hir` is a zero-width no-op.
@@ -804,14 +1041,21 @@ pub(crate) mod tests {
     }
 
     /// A capture group that goes leaves an alternation inside another,
-    /// which is flattened before the repeats are found: the branches of
-    /// both are compared.
+    /// whose branches join those of the outer one before the repeats are
+    /// found: the branches of both are compared.
     #[test]
     fn test_dedup_alternation_across_captures() {
         assert_opt("ab|(ab|cd)", "ab|cd");
         assert_opt("(ab|cd)|ab", "ab|cd");
         assert_opt("(ab|cd)|(cd|ef)", "ab|cd|ef");
         assert_opt("x(?:ab|(cd|ab))", "x(?:ab|cd)");
+        // A nested alternation that is a zero-width no-op is one empty
+        // branch, as if it were built, even when its own empty branch
+        // repeats an earlier one.
+        assert_opt(r"x|(\b|)", "x|");
+        assert_opt(r"|x|(\b|)", "|x");
+        assert_opt(r"x|(\B|(\b|))", "x|");
+        assert_opt(r"x|(\b|a*)", r"x|\b|a*");
     }
 
     /// Equal expressions hash equally, written in different ways that
@@ -890,12 +1134,14 @@ pub(crate) mod tests {
     fn test_dedup_wide_alternation() {
         const DISTINCT: usize = 100_000;
         let branch = |i: usize| Hir::literal(format!("x{i:06}y").into_bytes());
-        let mut subs: Vec<Hir> = (0..DISTINCT).chain(0..DISTINCT).map(branch).collect();
+        let subs: Vec<Hir> = (0..DISTINCT).chain(0..DISTINCT).map(branch).collect();
         let mut optimizer = HirOptimizer::new();
-        optimizer.dedup_branches(&mut subs);
+        let optimized = optimizer.optimize(Hir::alternation(subs));
         let comparisons = optimizer.branch_comparisons;
-        assert_eq!(subs.len(), DISTINCT);
-        assert!(subs.iter().enumerate().all(|(i, sub)| *sub == branch(i)));
+        assert_eq!(
+            optimized,
+            Hir::alternation((0..DISTINCT).map(branch).collect())
+        );
         assert!(
             (DISTINCT..2 * DISTINCT).contains(&comparisons),
             "{comparisons} comparisons"
@@ -903,26 +1149,107 @@ pub(crate) mod tests {
     }
 
     /// Up to [`MAX_PAIRWISE_BRANCHES`] branches, each branch is compared
-    /// with every earlier one; one more, and only the repeat is compared,
-    /// with its first occurrence, through the hash table.  The repeat is
-    /// dropped either way.
+    /// with every earlier one, and none is hashed; one more, and they are
+    /// hashed, and only the repeat is compared, with its first occurrence:
+    /// in the analysis and in the chain of the rewrite alike.  The repeat
+    /// is dropped either way.
     #[test]
     fn test_dedup_pairwise_up_to_the_threshold() {
         let branch = |i: usize| Hir::literal(format!("b{i:02}").into_bytes());
         for n in [MAX_PAIRWISE_BRANCHES, MAX_PAIRWISE_BRANCHES + 1] {
             // `n - 1` distinct branches, then the first one again.
-            let mut subs: Vec<Hir> = (0..n - 1).chain([0]).map(branch).collect();
+            let subs: Vec<Hir> = (0..n - 1).chain([0]).map(branch).collect();
+            let pairwise = n <= MAX_PAIRWISE_BRANCHES;
             let mut optimizer = HirOptimizer::new();
-            optimizer.dedup_branches(&mut subs);
-            assert_eq!(subs, (0..n - 1).map(branch).collect::<Vec<_>>(), "{n}");
-            let pairwise = (n - 2) * (n - 1) / 2 + 1;
-            let expected = if n <= MAX_PAIRWISE_BRANCHES {
-                pairwise
+            let optimized = optimizer.optimize(Hir::alternation(subs));
+            assert_eq!(
+                optimized,
+                Hir::alternation((0..n - 1).map(branch).collect()),
+                "{n}"
+            );
+            let comparisons = if pairwise {
+                (n - 2) * (n - 1) / 2 + 1
             } else {
                 1
             };
-            assert_eq!(optimizer.branch_comparisons, expected, "{n} branches");
+            let hashed = if pairwise { 0 } else { n };
+            assert_eq!(
+                optimizer.branch_comparisons,
+                2 * comparisons,
+                "{n} branches"
+            );
+            assert_eq!(optimizer.branches_hashed, 2 * hashed, "{n} branches");
         }
+    }
+
+    /// A hashed chain inside a hashed one, through a concatenation, finds
+    /// the repeats among its own branches only; a no-op level inside a
+    /// hashed chain takes its branches out of the table; closing a chain
+    /// leaves the branches of the one around it, and its mode (hashed or
+    /// compared one by one).  The equal branches of the two chains hash
+    /// apart, so that a lookup does not go through those of the other
+    /// chain.
+    #[test]
+    fn test_nested_hashed_chains() {
+        let set = |prefix: &str, n: usize| -> String {
+            let branches: Vec<String> = (0..n).map(|i| format!("{prefix}{i:02}")).collect();
+            branches.join("|")
+        };
+        let (b, c) = (set("b", 17), set("c", 17));
+        assert_opt(
+            &format!("{b}|x(?:{c}|b00|c00)"),
+            &format!("{b}|x(?:{c}|b00)"),
+        );
+        assert_opt(&format!(r"{b}|(\b|^|)|^|\b"), &format!(r"{b}||^|\b"));
+        assert_opt(
+            &format!("{b}|x(?:{c}|c00)|b03|y"),
+            &format!("{b}|x(?:{c})|y"),
+        );
+        // A hashed chain inside one still compared one by one.
+        assert_opt(&format!("a|x(?:{c}|c00)|a"), &format!("a|x(?:{c})"));
+
+        let comparisons = |inner: &str| {
+            let mut optimizer = HirOptimizer::new();
+            optimizer.optimize(raw(&format!("{}|w(?:{inner}|(x))|y", set("b", 32))));
+            optimizer.branch_comparisons
+        };
+        assert_eq!(comparisons(&set("b", 32)), comparisons(&set("d", 32)));
+    }
+
+    /// Alternations nested through capture groups make one chain: each
+    /// branch is hashed once, not once per level.  Alternations nested
+    /// through concatenations make a chain each, here of two branches,
+    /// compared without hashing the subtrees below.
+    #[test]
+    fn test_nested_alternations_hash_each_branch_once() {
+        const DISTINCT: usize = 1_000;
+        const LEVELS: usize = 100;
+        let distinct: Vec<String> = (0..DISTINCT).map(|i| format!("x{i:04}y")).collect();
+        let distinct = distinct.join("|");
+        // Every branch twice, so that the alternation is rewritten.
+        let mut pattern = format!("({distinct}|{distinct})");
+        let mut expected = distinct;
+        for k in 0..LEVELS {
+            pattern = format!("({pattern})|q{k:03}z");
+            expected = format!("{expected}|q{k:03}z");
+        }
+        let mut optimizer = HirOptimizer::new();
+        assert_eq!(optimizer.optimize(raw(&pattern)), raw(&expected));
+        let hashed = optimizer.branches_hashed;
+        assert!(
+            hashed <= 2 * (2 * DISTINCT + LEVELS),
+            "{hashed} branches hashed"
+        );
+
+        let mut pattern = String::from("(ab|ab)");
+        let mut expected = String::from("ab");
+        for k in 0..50 {
+            pattern = format!("x(?:{pattern})|q{k:02}z");
+            expected = format!("x(?:{expected})|q{k:02}z");
+        }
+        let mut optimizer = HirOptimizer::new();
+        assert_eq!(optimizer.optimize(raw(&pattern)), raw(&expected));
+        assert_eq!(optimizer.branches_hashed, 0);
     }
 
     // ── Optimal subtrees ──
