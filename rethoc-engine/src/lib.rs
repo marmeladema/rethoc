@@ -70,6 +70,8 @@ pub mod memclass_pair;
 mod memrange;
 mod prefilter;
 mod simd_load;
+#[cfg(test)]
+pub(crate) mod test_corpus;
 
 use dfa::{
     DfaMatcher, DfaMemory, Tier1DfaCache, Tier2Analysis, Tier2DfaCache, Tier2DfaMatcher,
@@ -1161,20 +1163,32 @@ pub struct Regex {
 /// [`RegexBuilder::build`].  Most callers should use [`Regex::new`] or
 /// [`Regex::with_config`] instead.
 pub(crate) fn parse_hir(pattern: &str) -> Result<Hir, Error> {
+    parse_hir_raw(pattern).map(hir_optimize::optimize)
+}
+
+/// Parse a pattern with the engine's syntax settings, without the
+/// simplification compilation applies to the result; for benchmarks.
+#[doc(hidden)]
+pub fn parse_hir_raw(pattern: &str) -> Result<Hir, Error> {
     use regex_syntax::ast::parse::ParserBuilder;
     use regex_syntax::hir::translate::TranslatorBuilder;
     let ast = ParserBuilder::new()
         .build()
         .parse(pattern)
         .map_err(|e| Error::Parse(e.to_string()))?;
-    let hir = TranslatorBuilder::new()
+    TranslatorBuilder::new()
         .unicode(false)
         .utf8(false)
         .dot_matches_new_line(true)
         .build()
         .translate(pattern, &ast)
-        .map_err(|e| Error::Translate(e.to_string()))?;
-    Ok(hir_optimize::optimize(hir))
+        .map_err(|e| Error::Translate(e.to_string()))
+}
+
+/// Simplify a parsed pattern as compilation does; for benchmarks.
+#[doc(hidden)]
+pub fn optimize_hir(hir: Hir) -> Hir {
+    hir_optimize::optimize(hir)
 }
 
 impl Regex {

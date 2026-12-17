@@ -376,8 +376,9 @@ Callgrind benches (`flamegraph`, `pathological_profile`,
 `reengage_profile`, `tier1_assertions_profile`, `tier2_profile`) need `valgrind` and
 `gungraun-runner` at the version of the `gungraun` dev-dependency.
 Criterion benches include `memrange`, `memclass`, `pair_search`, `pathological`,
-`reengage`, `tier1_assertions`, `tier2` and `compiled_control` (the
-experimental variant against Tier 1 and the grouped NFA). Each bench's
+`reengage`, `tier1_assertions`, `tier2`, `compiled_control` (the
+experimental variant against Tier 1 and the grouped NFA) and
+`hir_optimize` (the HIR simplification of `parse_hir`, on the corpora). Each bench's
 header describes it.
 
 `reengage_profile` is the **performance gate**. Run it after any change

@@ -34,6 +34,10 @@ name = "memrange"
 harness = false
 
 [[bench]]
+name = "hir_optimize"
+harness = false
+
+[[bench]]
 name = "pathological"
 harness = false
 

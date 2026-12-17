@@ -2104,7 +2104,7 @@ fn snort_report() {
 fn corpus_report(corpus: &str, caps: &[usize]) {
     use std::time::Instant;
 
-    let patterns = super::compiled_control_tests::corpus_patterns(corpus);
+    let patterns = crate::test_corpus::corpus_patterns(corpus);
     println!("{corpus}: {} unique patterns", patterns.len());
     for (name, unroll) in [
         ("default", crate::DEFAULT_MAX_UNROLL_STATES),
