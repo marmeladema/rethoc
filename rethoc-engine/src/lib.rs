@@ -7149,7 +7149,7 @@ mod tests {
         }
         test_min_zero_inside_one_plus {
             pattern: "^x(a{0,2})+y$",
-            memory: 1048,
+            memory: 1014,
             min_tier: 1,
             inputs: [
                 ("xy", true),
@@ -14390,11 +14390,11 @@ mod tests {
         }
         // Bug 59: a nullable loop after the counter is an epsilon cycle on the
         // break path; analysing it must terminate.  `hir_optimize` now takes
-        // the zero-width laps out of this loop (`(?:x| +)*`); the companion
+        // the zero-width laps out of this loop (`(?:x| )*`); the companion
         // below keeps the cycle.
         test_tier3_break_path_epsilon_cycle {
             pattern: "^y{4,30}((x| *| +))*$",
-            memory: 2034,
+            memory: 1998,
             min_tier: 1,
             inputs: [
                 ("yyyy", true),
@@ -14544,7 +14544,7 @@ mod tests {
         }
         test_nfa_unbounded_nullable_counter_body_kept_counter {
             pattern: "(e*|y){40,}d",
-            memory: 968,
+            memory: 936,
             min_tier: 1,
             inputs: [
                 ("d", true),
