@@ -17323,8 +17323,7 @@ mod tests {
         ("(?:ab|c){20,}d", "(?:ab|c){19}(?:ab|c)+d"),
         // Bodies of assertions only: the parser reduces `X{n,}` to one `X`,
         // and `hir_optimize` dedupes the written `XX+` (or drops it, for a
-        // body that matches empty everywhere) to the same, for a body of at
-        // most 16 distinct zero-width pieces.
+        // body that matches empty everywhere) to the same.
         (r"(?:\b){2,}x", r"(?:\b)(?:\b)+x"),
         (r"(?:^){2,}x", r"(?:^)(?:^)+x"),
         (r"(?:\b\B){3,}x", r"(?:\b\B){2}(?:\b\B)+x"),

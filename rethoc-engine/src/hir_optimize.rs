@@ -46,10 +46,9 @@
 //!    order does not matter and a repeated one tests nothing new:
 //!    `\b^\b` → `\b^`.  This is what makes a written `X(?:X)+` with a
 //!    zero-width `X` the same as `X{2,}`, which `regex-syntax` reduces
-//!    to `X`.  A new member is only compared with the last
-//!    [`MAX_RUN_COMPARISONS`] (16) of its run, to keep the pass linear:
-//!    past 16 distinct members, a repeat may be left in place (still
-//!    correct, only not reduced).
+//!    to `X`.  Every repeat goes, in time linear in the length of the
+//!    run: a long run is deduplicated through a hash table, as a wide
+//!    alternation is.
 //!
 //! 6. **Take zero-width laps out of unbounded loops** — a lap of a loop
 //!    that consumes nothing adds no byte, and only tests the position
@@ -224,7 +223,7 @@ impl HirOptimizer {
                     && !collapses(rep.min, rep.max, &rep.sub)
                     && zero_width_laps(rep.min, rep.max, &rep.sub).is_none()
             }
-            HirKind::Concat(subs) => self.analyze_all(subs) && !has_zero_width_repeat(subs),
+            HirKind::Concat(subs) => self.analyze_all(subs) && !self.has_zero_width_repeat(subs),
             HirKind::Alternation(subs) => {
                 self.analyze_all(subs) && !self.has_duplicate_branch(subs)
             }
@@ -278,7 +277,12 @@ impl HirOptimizer {
             HirKind::Concat(subs) => {
                 let mut members = ConcatMembers::with_capacity(subs.len());
                 for sub in subs {
-                    members.push(self.rewrite(sub));
+                    let sub = self.rewrite(sub);
+                    members.push(sub, &self.hasher);
+                }
+                #[cfg(test)]
+                {
+                    self.branch_comparisons += members.comparisons;
                 }
                 members.finish()
             }
@@ -507,6 +511,25 @@ impl HirOptimizer {
         }
         self.clear_branches(subs.len());
         (0..subs.len()).any(|i| self.is_repeat(subs, i))
+    }
+
+    /// Whether the members of a concatenation hold a zero-width
+    /// sub-expression that [`ConcatMembers`] drops: one equal to an earlier
+    /// member of its run.  Like the branches of an alternation, the members
+    /// of a run are compared one by one up to [`MAX_PAIRWISE_BRANCHES`] of
+    /// them, and through `branches` past that.
+    fn has_zero_width_repeat(&mut self, subs: &[Hir]) -> bool {
+        let mut start = 0;
+        for end in 0..=subs.len() {
+            if end < subs.len() && is_zero_width(&subs[end]) {
+                continue;
+            }
+            if end - start > 1 && self.has_duplicate_branch(&subs[start..end]) {
+                return true;
+            }
+            start = end + 1;
+        }
+        false
     }
 
     /// Empty `branches`, with room for the `n` branches of an alternation:
@@ -950,11 +973,6 @@ fn drop_zero_width_no_op(hir: Hir) -> Hir {
     }
 }
 
-/// At most this many earlier members of a zero-width run are compared
-/// with a new one, so that a long run of distinct assertions costs time
-/// linear in its length.  Missing a duplicate only leaves it in place.
-const MAX_RUN_COMPARISONS: usize = 16;
-
 /// The members of a concatenation being rebuilt from its optimized
 /// children: flattened, without empty members, and with every zero-width
 /// member equal to an earlier one of its run (consecutive zero-width
@@ -971,10 +989,22 @@ const MAX_RUN_COMPARISONS: usize = 16;
 /// the members kept.  Its merging of adjacent literals does not change the
 /// runs: a literal ends one, and a run never loses its first member, so no
 /// literals become adjacent.
+///
+/// A new member is compared with each member of its run up to
+/// [`MAX_PAIRWISE_BRANCHES`] of them, then looked up in `run_table`, so
+/// that a long run costs time linear in its length.  The table is the
+/// concatenation's own: the members are optimized, and the concatenations
+/// among them deduplicated, between two of its pushes.
 struct ConcatMembers {
     members: Vec<Hir>,
     /// Index in `members` of the first member of the current run.
     run_start: usize,
+    /// The members of the current run, as `(hash, index in members)`, once
+    /// it holds more than [`MAX_PAIRWISE_BRANCHES`]; empty before.
+    run_table: HashTable<(u64, usize)>,
+    /// Comparisons of two members made to find the repeats.
+    #[cfg(test)]
+    comparisons: usize,
 }
 
 impl ConcatMembers {
@@ -982,34 +1012,86 @@ impl ConcatMembers {
         ConcatMembers {
             members: Vec::with_capacity(capacity),
             run_start: 0,
+            run_table: HashTable::new(),
+            #[cfg(test)]
+            comparisons: 0,
         }
     }
 
     /// Add `sub`, or its members if it is a concatenation.  `regex-syntax`
     /// builds no concatenation that holds one, so one level is enough.
-    fn push(&mut self, sub: Hir) {
+    fn push(&mut self, sub: Hir, hasher: &ahash::RandomState) {
         if !matches!(sub.kind(), HirKind::Concat(_)) {
-            self.push_member(sub);
+            self.push_member(sub, hasher);
             return;
         }
         let HirKind::Concat(members) = sub.into_kind() else {
             unreachable!("checked above");
         };
         for member in members {
-            self.push_member(member);
+            self.push_member(member, hasher);
         }
     }
 
     /// Add `sub`, unless it is empty or repeats a member of its run.
-    fn push_member(&mut self, sub: Hir) {
+    fn push_member(&mut self, sub: Hir, hasher: &ahash::RandomState) {
         if matches!(sub.kind(), HirKind::Empty) {
             return;
         }
         if !is_zero_width(&sub) {
             self.members.push(sub);
             self.run_start = self.members.len();
-        } else if !run_has(&self.members[self.run_start..], &sub) {
-            self.members.push(sub);
+            self.end_run();
+            return;
+        }
+        let run_len = self.members.len() - self.run_start;
+        if run_len < MAX_PAIRWISE_BRANCHES {
+            let (_compared, found) = compare_each(&self.members[self.run_start..], &sub);
+            #[cfg(test)]
+            {
+                self.comparisons += _compared;
+            }
+            if !found {
+                self.members.push(sub);
+            }
+            return;
+        }
+        if self.run_table.is_empty() {
+            self.run_table.reserve(run_len + 1, |&(h, _)| h);
+            for index in self.run_start..self.members.len() {
+                let hash = hash_branch(hasher, &self.members[index]);
+                self.run_table
+                    .insert_unique(hash, (hash, index), |&(h, _)| h);
+            }
+        }
+        let hash = hash_branch(hasher, &sub);
+        let members = &self.members;
+        #[cfg(test)]
+        let comparisons = &mut self.comparisons;
+        let same = |&(h, j): &(u64, usize)| {
+            #[cfg(test)]
+            if h == hash {
+                *comparisons += 1;
+            }
+            h == hash && members[j] == sub
+        };
+        if self.run_table.find(hash, same).is_some() {
+            return;
+        }
+        let index = self.members.len();
+        self.run_table
+            .insert_unique(hash, (hash, index), |&(h, _)| h);
+        self.members.push(sub);
+    }
+
+    /// Empty `run_table` at the end of a run.  `clear` takes time in the
+    /// capacity of the table, so one that a much longer run grew is
+    /// replaced instead: a short run does not pay for the longest one.
+    fn end_run(&mut self) {
+        if self.run_table.capacity() > 4 * self.run_table.len() {
+            self.run_table = HashTable::new();
+        } else {
+            self.run_table.clear();
         }
     }
 
@@ -1017,27 +1099,6 @@ impl ConcatMembers {
     fn finish(self) -> Hir {
         Hir::concat(self.members)
     }
-}
-
-/// Whether the members of a concatenation hold a zero-width
-/// sub-expression that [`ConcatMembers`] drops: one equal to an earlier
-/// member of its run, within [`MAX_RUN_COMPARISONS`].
-fn has_zero_width_repeat(subs: &[Hir]) -> bool {
-    let mut start = 0;
-    subs.iter().enumerate().any(|(i, sub)| {
-        if is_zero_width(sub) {
-            run_has(&subs[start..i], sub)
-        } else {
-            start = i + 1;
-            false
-        }
-    })
-}
-
-/// Whether `run` holds `sub`, looking at its last
-/// [`MAX_RUN_COMPARISONS`] members only.
-fn run_has(run: &[Hir], sub: &Hir) -> bool {
-    run.iter().rev().take(MAX_RUN_COMPARISONS).any(|r| r == sub)
 }
 
 /// Feed `hir` to `hasher` so that equal expressions (`Hir`'s `PartialEq`,
@@ -1929,36 +1990,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// A run of distinct zero-width members longer than the comparison
-    /// window is left alone past the window, in linear time.
-    #[test]
-    fn test_dedup_zero_width_long_run() {
-        let looks = [
-            r"\b",
-            r"\B",
-            "^",
-            "$",
-            "(?m:^)",
-            "(?m:$)",
-            r"\b{start}",
-            r"\b{end}",
-        ];
-        // Two copies of eight distinct members, 20,000 times: within the
-        // window, every second copy goes.
-        let run: String = looks.concat().repeat(2);
-        let pattern = format!("x{}x", run.repeat(20_000));
-        let hir = opt(&pattern);
-        let HirKind::Concat(subs) = hir.kind() else {
-            panic!("expected a concatenation, got {hir:?}");
-        };
-        // `x`, the eight distinct members, `x`.
-        assert_eq!(subs.len(), 10, "{hir:?}");
-    }
-
-    /// A member is compared with the last [`MAX_RUN_COMPARISONS`] members
-    /// of its run: a repeat 16 members back goes, 17 back stays.
-    #[test]
-    fn test_dedup_zero_width_window() {
+    /// Every alternation of two of eight looks: 28 distinct zero-width
+    /// members, more than [`MAX_PAIRWISE_BRANCHES`].
+    fn distinct_zero_width_members() -> Vec<String> {
         const LOOKS: [&str; 8] = [
             r"\b",
             r"\B",
@@ -1969,26 +2003,132 @@ pub(crate) mod tests {
             r"\b{start}",
             r"\b{end}",
         ];
-        // Distinct zero-width members that are not single looks, so that
-        // there are more than 16: every alternation of two looks.
         let mut members = Vec::new();
         for (i, a) in LOOKS.iter().enumerate() {
             for b in &LOOKS[i + 1..] {
                 members.push(format!("(?:{a}|{b})"));
             }
         }
-        assert!(members.len() > MAX_RUN_COMPARISONS);
-        for distinct in [MAX_RUN_COMPARISONS, MAX_RUN_COMPARISONS + 1] {
+        members
+    }
+
+    /// A long run of zero-width members loses every repeat: 28 distinct
+    /// members, 10,000 times.
+    #[test]
+    fn test_dedup_zero_width_long_run() {
+        let members = distinct_zero_width_members();
+        let pattern = format!("x{}x", members.concat().repeat(10_000));
+        let hir = opt(&pattern);
+        let HirKind::Concat(subs) = hir.kind() else {
+            panic!("expected a concatenation, got {hir:?}");
+        };
+        // `x`, the 28 distinct members, `x`.
+        assert_eq!(subs.len(), members.len() + 2, "{hir:?}");
+    }
+
+    /// A run of 5,040 distinct members (alternations of four of ten looks,
+    /// in every order) then a repeat of each: past [`MAX_PAIRWISE_BRANCHES`]
+    /// members, each is looked up rather than compared with every earlier
+    /// one, in the analysis and in the rewrite.  Comparing each with every
+    /// earlier one would make about 10^7 comparisons.
+    #[test]
+    fn test_dedup_zero_width_run_in_linear_time() {
+        const LOOKS: [&str; 10] = [
+            r"\b",
+            r"\B",
+            "^",
+            "$",
+            "(?m:^)",
+            "(?m:$)",
+            r"\b{start}",
+            r"\b{end}",
+            r"\b{start-half}",
+            r"\b{end-half}",
+        ];
+        let mut members = Vec::new();
+        for (a, la) in LOOKS.iter().enumerate() {
+            for (b, lb) in LOOKS.iter().enumerate().filter(|&(b, _)| b != a) {
+                for (c, lc) in LOOKS.iter().enumerate().filter(|&(c, _)| c != a && c != b) {
+                    for (_, ld) in LOOKS
+                        .iter()
+                        .enumerate()
+                        .filter(|&(d, _)| d != a && d != b && d != c)
+                    {
+                        members.push(format!("(?:{la}|{lb}|{lc}|{ld})"));
+                    }
+                }
+            }
+        }
+        let distinct = members.len();
+        let pattern = format!("x{}{}x", members.concat(), members.concat());
+        let mut optimizer = HirOptimizer::new();
+        let hir = optimizer.optimize(raw(&pattern));
+        let HirKind::Concat(subs) = hir.kind() else {
+            panic!("expected a concatenation");
+        };
+        assert_eq!(subs.len(), distinct + 2);
+        // The analysis compares the four branches of each member, 6
+        // comparisons, 12 per distinct member.  The run adds one per
+        // repeat, compared with its first occurrence in the rewrite (the
+        // analysis stops at the first), the comparisons of the first
+        // members, and hash collisions.
+        let comparisons = optimizer.branch_comparisons;
+        assert!(
+            (13 * distinct..14 * distinct).contains(&comparisons),
+            "{comparisons} comparisons"
+        );
+    }
+
+    /// Each run of a concatenation is deduplicated on its own, past
+    /// [`MAX_PAIRWISE_BRANCHES`] members too: a member of a later run equal
+    /// to one of an earlier run stays.
+    #[test]
+    fn test_dedup_zero_width_runs_apart() {
+        let members = distinct_zero_width_members();
+        let first = members.concat();
+        let second = members[..MAX_PAIRWISE_BRANCHES + 1].concat();
+        let pattern = format!("x{first}x{second}{}x", members[0]);
+        let HirKind::Concat(subs) = opt(&pattern).into_kind() else {
+            panic!("expected a concatenation");
+        };
+        // `x`, the first run, `x`, the second run without its repeat, `x`.
+        assert_eq!(
+            subs.len(),
+            members.len() + MAX_PAIRWISE_BRANCHES + 4,
+            "`{pattern}`"
+        );
+    }
+
+    /// A repeat goes however far back in its run its first occurrence is:
+    /// compared one by one up to [`MAX_PAIRWISE_BRANCHES`] members, looked
+    /// up past that.  The analysis finds it too.
+    #[test]
+    fn test_dedup_zero_width_far_apart() {
+        let members = distinct_zero_width_members();
+        assert!(members.len() > MAX_PAIRWISE_BRANCHES + 2);
+        for distinct in [
+            MAX_PAIRWISE_BRANCHES - 1,
+            MAX_PAIRWISE_BRANCHES,
+            MAX_PAIRWISE_BRANCHES + 1,
+            members.len(),
+        ] {
             let run = members[..distinct].concat();
-            let pattern = format!("x{run}{}x", members[0]);
-            let HirKind::Concat(subs) = opt(&pattern).into_kind() else {
-                panic!("`{pattern}`: expected a concatenation");
-            };
-            let kept_repeat = distinct > MAX_RUN_COMPARISONS;
-            assert_eq!(
-                subs.len(),
-                distinct + 2 + usize::from(kept_repeat),
-                "`{pattern}`"
+            for repeat in [0, distinct - 1] {
+                let pattern = format!("x{run}{}x", members[repeat]);
+                assert!(
+                    !HirOptimizer::new().analyze(&raw(&pattern)),
+                    "`{pattern}`: analysis"
+                );
+                let HirKind::Concat(subs) = opt(&pattern).into_kind() else {
+                    panic!("`{pattern}`: expected a concatenation");
+                };
+                assert_eq!(subs.len(), distinct + 2, "`{pattern}`");
+            }
+            // No repeat: the analysis keeps the run as written.
+            let pattern = format!("x{run}x");
+            assert!(
+                HirOptimizer::new().analyze(&raw(&pattern)),
+                "`{pattern}`: analysis"
             );
         }
     }
