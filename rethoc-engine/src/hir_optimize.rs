@@ -212,11 +212,14 @@ impl HirOptimizer {
             // Strip captures — our engine ignores capture groups.
             HirKind::Capture(cap) => self.rewrite(*cap.sub),
 
-            // Concatenation — optimize children in place, let smart
-            // constructor flatten/merge.
-            HirKind::Concat(mut subs) => {
-                self.rewrite_children(&mut subs);
-                dedup_zero_width_runs(Hir::concat(subs))
+            // Concatenation — optimize the children, flatten them and drop
+            // repeated zero-width members, then build it once.
+            HirKind::Concat(subs) => {
+                let mut members = ConcatMembers::with_capacity(subs.len());
+                for sub in subs {
+                    members.push(self.rewrite(sub));
+                }
+                members.finish()
             }
 
             // Alternation — optimize children in place, deduplicate,
@@ -414,37 +417,73 @@ fn drop_zero_width_no_op(hir: Hir) -> Hir {
 /// linear in its length.  Missing a duplicate only leaves it in place.
 const MAX_RUN_COMPARISONS: usize = 16;
 
-/// In a concatenation, drop every zero-width sub-expression equal to an
-/// earlier one of the same run (consecutive zero-width sub-expressions).
+/// The members of a concatenation being rebuilt from its optimized
+/// children: flattened, without empty members, and with every zero-width
+/// member equal to an earlier one of its run (consecutive zero-width
+/// members) dropped.
 ///
-/// Sound because each member of a run only matches the empty string, at
-/// the one position the run is at: the run matches there when every
-/// member does, whatever their order, and a member that is already in it
-/// adds no condition.  The first occurrences keep their order.
-fn dedup_zero_width_runs(hir: Hir) -> Hir {
-    if !matches!(hir.kind(), HirKind::Concat(_)) {
-        return hir;
-    }
-    let HirKind::Concat(subs) = hir.into_kind() else {
-        unreachable!("checked above");
-    };
-    let mut kept: Vec<Hir> = Vec::with_capacity(subs.len());
-    // Index in `kept` of the first member of the current run.
-    let mut start = 0;
-    for sub in subs {
-        if !is_zero_width(&sub) {
-            kept.push(sub);
-            start = kept.len();
-        } else if !run_has(&kept[start..], &sub) {
-            kept.push(sub);
+/// Dropping the repeats is sound because each member of a run only
+/// matches the empty string, at the one position the run is at: the run
+/// matches there when every member does, whatever their order, and a
+/// member that is already in it adds no condition.  The first occurrences
+/// keep their order.
+///
+/// Flattening and dropping the empty members is what `Hir::concat` does
+/// first, so the runs are those of its result, and it is called once, on
+/// the members kept.  Its merging of adjacent literals does not change the
+/// runs: a literal ends one, and a run never loses its first member, so no
+/// literals become adjacent.
+struct ConcatMembers {
+    members: Vec<Hir>,
+    /// Index in `members` of the first member of the current run.
+    run_start: usize,
+}
+
+impl ConcatMembers {
+    fn with_capacity(capacity: usize) -> Self {
+        ConcatMembers {
+            members: Vec::with_capacity(capacity),
+            run_start: 0,
         }
     }
-    Hir::concat(kept)
+
+    /// Add `sub`, or its members if it is a concatenation.  `regex-syntax`
+    /// builds no concatenation that holds one, so one level is enough.
+    fn push(&mut self, sub: Hir) {
+        if !matches!(sub.kind(), HirKind::Concat(_)) {
+            self.push_member(sub);
+            return;
+        }
+        let HirKind::Concat(members) = sub.into_kind() else {
+            unreachable!("checked above");
+        };
+        for member in members {
+            self.push_member(member);
+        }
+    }
+
+    /// Add `sub`, unless it is empty or repeats a member of its run.
+    fn push_member(&mut self, sub: Hir) {
+        if matches!(sub.kind(), HirKind::Empty) {
+            return;
+        }
+        if !is_zero_width(&sub) {
+            self.members.push(sub);
+            self.run_start = self.members.len();
+        } else if !run_has(&self.members[self.run_start..], &sub) {
+            self.members.push(sub);
+        }
+    }
+
+    /// The concatenation of the members kept.
+    fn finish(self) -> Hir {
+        Hir::concat(self.members)
+    }
 }
 
 /// Whether the members of a concatenation hold a zero-width
-/// sub-expression that [`dedup_zero_width_runs`] drops: one equal to an
-/// earlier member of its run, within [`MAX_RUN_COMPARISONS`].
+/// sub-expression that [`ConcatMembers`] drops: one equal to an earlier
+/// member of its run, within [`MAX_RUN_COMPARISONS`].
 fn has_zero_width_repeat(subs: &[Hir]) -> bool {
     let mut start = 0;
     subs.iter().enumerate().any(|(i, sub)| {
