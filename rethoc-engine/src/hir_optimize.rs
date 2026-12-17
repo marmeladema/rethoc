@@ -372,40 +372,40 @@ const MAX_PAIRWISE_BRANCHES: usize = 16;
 /// - Both `min ≥ 1` → `+`  (at least one match required on both levels)
 /// - Otherwise → `*`        (zero matches possible on at least one level)
 fn collapse_repetition(outer_min: u32, outer_max: Option<u32>, greedy: bool, sub: Hir) -> Hir {
-    if collapses(outer_min, outer_max, &sub)
-        && let HirKind::Repetition(inner_rep) = sub.kind()
-    {
-        // Both are simple quantifiers — collapse.
-        //
-        // Combined semantics:
-        // - min: 1 only if BOTH require at least one (both +).
-        // - max: unbounded unless BOTH are ? (max=1).
-        let combined_min = if outer_min >= 1 && inner_rep.min >= 1 {
-            1
-        } else {
-            0
-        };
-        let combined_max = match (outer_max, inner_rep.max) {
-            (Some(1), Some(1)) => Some(1), // ?+? → ?
-            _ => None,                     // any ∞ side → ∞
-        };
-
-        // Extract the innermost sub.
-        let inner_sub = inner_rep.sub.clone();
+    if !collapses(outer_min, outer_max, &sub) {
+        // No collapse possible — just wrap.
         return Hir::repetition(Repetition {
-            min: combined_min,
-            max: combined_max,
+            min: outer_min,
+            max: outer_max,
             greedy,
-            sub: inner_sub,
+            sub: Box::new(sub),
         });
     }
+    let HirKind::Repetition(inner_rep) = sub.into_kind() else {
+        unreachable!("`collapses` checked that it is a repetition");
+    };
 
-    // No collapse possible — just wrap.
+    // Both are simple quantifiers — collapse.
+    //
+    // Combined semantics:
+    // - min: 1 only if BOTH require at least one (both +).
+    // - max: unbounded unless BOTH are ? (max=1).
+    let combined_min = if outer_min >= 1 && inner_rep.min >= 1 {
+        1
+    } else {
+        0
+    };
+    let combined_max = match (outer_max, inner_rep.max) {
+        (Some(1), Some(1)) => Some(1), // ?+? → ?
+        _ => None,                     // any ∞ side → ∞
+    };
+
+    // The innermost sub, moved with its box.
     Hir::repetition(Repetition {
-        min: outer_min,
-        max: outer_max,
+        min: combined_min,
+        max: combined_max,
         greedy,
-        sub: Box::new(sub),
+        sub: inner_rep.sub,
     })
 }
 
