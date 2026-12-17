@@ -54,61 +54,260 @@
 //! `regex_syntax` smart constructors (`Hir::concat`, `Hir::alternation`,
 //! `Hir::repetition`) provide additional normalization for free
 //! (flattening, adjacent-literal merging, `{0,0}` → empty, etc.).
+//!
+//! # Optimal subtrees are moved, not rebuilt
+//!
+//! Most of a pattern needs none of the rules: 85% of the corpus patterns
+//! come out unchanged, and the others mostly only lose capture groups.
+//! Rebuilding a node costs allocations (`regex-syntax` boxes the
+//! properties of every `Hir`, and its smart constructors copy their
+//! input), so the pass first walks the tree by reference and records which
+//! subtrees the rewrite would give back unchanged
+//! ([`HirOptimizer::analyze`]).  The rewrite moves those into its result
+//! as they are and rebuilds only the nodes above the ones that change.
 
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::mem;
 
-use indexmap::IndexSet;
+use hashbrown::HashTable;
 use regex_syntax::hir::{Class, Hir, HirKind, Repetition};
 
 /// Optimize an HIR tree by stripping captures, collapsing nested
 /// quantifiers, deduplicating alternation branches, dropping zero-width
 /// no-ops and deduplicating zero-width runs.
 pub(crate) fn optimize(hir: Hir) -> Hir {
-    drop_zero_width_no_op(optimize_node(hir))
+    HirOptimizer::new().optimize(hir)
 }
 
-/// One node of [`optimize`], its children optimized first.
-fn optimize_node(hir: Hir) -> Hir {
-    match hir.into_kind() {
-        // Leaf nodes — pass through unchanged.
-        HirKind::Empty => Hir::empty(),
-        HirKind::Literal(lit) => Hir::literal(lit.0),
-        HirKind::Class(cls) => Hir::class(cls),
-        HirKind::Look(look) => Hir::look(look),
+/// One run of [`optimize`]: which subtrees of the input are already
+/// optimal, and the buffers of the alternation deduplication, kept from
+/// one alternation to the next.
+struct HirOptimizer {
+    /// Per node of the input tree, in pre-order: the number of nodes of
+    /// its subtree when it is optimal (the rewrite would give it back
+    /// unchanged), 0 when it is not.
+    optimal: Vec<usize>,
+    /// The entry of `optimal` of the next node the rewrite reaches.
+    next: usize,
+    /// The first occurrences among the branches of one alternation, as
+    /// `(hash, index of the branch)`.
+    branches: HashTable<(u64, usize)>,
+    /// Per branch of the alternation being deduplicated: whether it equals
+    /// an earlier branch.
+    duplicate: Vec<bool>,
+    /// Hashes the branches.  Seeded at random, so a pattern cannot be built
+    /// to make every branch collide.
+    hasher: ahash::RandomState,
+    /// Rewrite every node, whatever the analysis found: the reference the
+    /// analysis is tested against.
+    #[cfg(test)]
+    rewrite_all: bool,
+    /// Comparisons of two branches made by [`Self::is_repeat`].
+    #[cfg(test)]
+    branch_comparisons: usize,
+}
 
-        // Strip captures — our engine ignores capture groups.
-        HirKind::Capture(cap) => optimize(*cap.sub),
-
-        // Concatenation — optimize children in place, let smart
-        // constructor flatten/merge.
-        HirKind::Concat(mut subs) => {
-            optimize_children(&mut subs);
-            dedup_zero_width_runs(Hir::concat(subs))
-        }
-
-        // Alternation — optimize children in place, deduplicate,
-        // reconstruct.
-        HirKind::Alternation(mut subs) => {
-            optimize_children(&mut subs);
-            dedup_branches(&mut subs);
-            Hir::alternation(subs)
-        }
-
-        // Repetition — optimize sub, then try to collapse nested
-        // quantifiers.
-        HirKind::Repetition(rep) => {
-            let sub = optimize(*rep.sub);
-            collapse_repetition(rep.min, rep.max, rep.greedy, sub)
+impl HirOptimizer {
+    fn new() -> Self {
+        HirOptimizer {
+            optimal: Vec::new(),
+            next: 0,
+            branches: HashTable::new(),
+            duplicate: Vec::new(),
+            hasher: ahash::RandomState::new(),
+            #[cfg(test)]
+            rewrite_all: false,
+            #[cfg(test)]
+            branch_comparisons: 0,
         }
     }
-}
 
-/// Optimize each child in `subs` in place, reusing the Vec allocation.
-fn optimize_children(subs: &mut [Hir]) {
-    for sub in subs.iter_mut() {
-        let owned = mem::replace(sub, Hir::empty());
-        *sub = optimize(owned);
+    /// [`optimize`] `hir`.
+    fn optimize(&mut self, hir: Hir) -> Hir {
+        self.optimal.clear();
+        self.analyze(&hir);
+        #[cfg(test)]
+        if self.rewrite_all {
+            self.optimal.fill(0);
+        }
+        self.next = 0;
+        let hir = self.rewrite(hir);
+        debug_assert_eq!(self.next, self.optimal.len(), "every node reached");
+        hir
+    }
+
+    /// Record in `optimal`, for `hir` and every node below it in
+    /// pre-order, whether the rewrite would give it back unchanged, and
+    /// return that for `hir`.
+    ///
+    /// A node is optimal when its children are and no rule applies to it.
+    /// The rules are checked on the node as it is, which is what the
+    /// rewrite sees when every child comes back unchanged: the smart
+    /// constructors rebuild a node `regex-syntax` built from the same
+    /// children as it was.  Every child is analysed, optimal or not, since
+    /// the rewrite reads the entry of each node it reaches.
+    ///
+    /// Marking optimal a node that the rewrite would change would leave a
+    /// capture group or a redundancy in place; missing an optimal node only
+    /// rebuilds it for nothing.  `test_analysis_agrees_with_full_rewrite`
+    /// checks both on the corpora.
+    fn analyze(&mut self, hir: &Hir) -> bool {
+        let at = self.optimal.len();
+        self.optimal.push(0);
+        let optimal = match hir.kind() {
+            HirKind::Empty | HirKind::Literal(_) | HirKind::Class(_) | HirKind::Look(_) => true,
+            HirKind::Capture(cap) => {
+                self.analyze(&cap.sub);
+                false
+            }
+            HirKind::Repetition(rep) => {
+                self.analyze(&rep.sub) && !collapses(rep.min, rep.max, &rep.sub)
+            }
+            HirKind::Concat(subs) => self.analyze_all(subs) && !has_zero_width_repeat(subs),
+            HirKind::Alternation(subs) => {
+                self.analyze_all(subs) && !self.has_duplicate_branch(subs)
+            }
+        } && !is_zero_width_no_op(hir);
+        if optimal {
+            self.optimal[at] = self.optimal.len() - at;
+        }
+        optimal
+    }
+
+    /// [`analyze`](Self::analyze) every node of `subs`; whether all are
+    /// optimal.
+    fn analyze_all(&mut self, subs: &[Hir]) -> bool {
+        let mut all = true;
+        for sub in subs {
+            // Not `Iterator::all`, which stops at the first non-optimal child:
+            // the rewrite reads the entries of every child.
+            all &= self.analyze(sub);
+        }
+        all
+    }
+
+    /// `hir` optimized: moved as it is when the analysis found it optimal,
+    /// rebuilt otherwise.  Reaches the nodes in the order
+    /// [`analyze`](Self::analyze) recorded them.
+    fn rewrite(&mut self, hir: Hir) -> Hir {
+        let size = self.optimal[self.next];
+        if size > 0 {
+            self.next += size;
+            return hir;
+        }
+        self.next += 1;
+        drop_zero_width_no_op(self.rewrite_node(hir))
+    }
+
+    /// One node of [`rewrite`](Self::rewrite), its children optimized
+    /// first.
+    fn rewrite_node(&mut self, hir: Hir) -> Hir {
+        match hir.into_kind() {
+            // Leaf nodes — always optimal, rebuilt only with `rewrite_all`.
+            HirKind::Empty => Hir::empty(),
+            HirKind::Literal(lit) => Hir::literal(lit.0),
+            HirKind::Class(cls) => Hir::class(cls),
+            HirKind::Look(look) => Hir::look(look),
+
+            // Strip captures — our engine ignores capture groups.
+            HirKind::Capture(cap) => self.rewrite(*cap.sub),
+
+            // Concatenation — optimize children in place, let smart
+            // constructor flatten/merge.
+            HirKind::Concat(mut subs) => {
+                self.rewrite_children(&mut subs);
+                dedup_zero_width_runs(Hir::concat(subs))
+            }
+
+            // Alternation — optimize children in place, deduplicate,
+            // reconstruct.
+            HirKind::Alternation(mut subs) => {
+                self.rewrite_children(&mut subs);
+                self.dedup_branches(&mut subs);
+                Hir::alternation(subs)
+            }
+
+            // Repetition — optimize sub, then try to collapse nested
+            // quantifiers.
+            HirKind::Repetition(rep) => {
+                let sub = self.rewrite(*rep.sub);
+                collapse_repetition(rep.min, rep.max, rep.greedy, sub)
+            }
+        }
+    }
+
+    /// [`rewrite`](Self::rewrite) each child in `subs` in place, reusing
+    /// the Vec allocation.
+    fn rewrite_children(&mut self, subs: &mut [Hir]) {
+        for sub in subs.iter_mut() {
+            let owned = mem::replace(sub, Hir::empty());
+            *sub = self.rewrite(owned);
+        }
+    }
+
+    /// Remove duplicate branches from an alternation in place.
+    ///
+    /// Uses `Hir`'s `PartialEq` to detect equal sub-trees.  Preserves the
+    /// first occurrence of each unique branch and the relative order.  The
+    /// branches go through a hash table ([`Self::is_repeat`]), so a wide
+    /// alternation costs time linear in its size (Bug 85): comparing each
+    /// branch with every earlier one took minutes on a pattern of 200,000
+    /// branches, before the compile limit rejected it.  Nested alternations
+    /// hash their branches again at each level: time O(size × depth), the
+    /// depth bounded by the parser's nesting limit.
+    fn dedup_branches(&mut self, subs: &mut Vec<Hir>) {
+        if subs.len() < 2 {
+            return;
+        }
+        self.clear_branches(subs.len());
+        self.duplicate.clear();
+        for i in 0..subs.len() {
+            let repeat = self.is_repeat(subs, i);
+            self.duplicate.push(repeat);
+        }
+        let mut duplicate = self.duplicate.iter();
+        subs.retain(|_| !*duplicate.next().expect("a flag per branch"));
+    }
+
+    /// Whether two branches of `subs` are equal, by the same test as
+    /// [`dedup_branches`](Self::dedup_branches).
+    fn has_duplicate_branch(&mut self, subs: &[Hir]) -> bool {
+        self.clear_branches(subs.len());
+        (0..subs.len()).any(|i| self.is_repeat(subs, i))
+    }
+
+    /// Empty `branches`, with room for the `n` branches of an alternation:
+    /// growing it step by step would rehash the branches met so far.
+    /// `clear` takes time in the capacity of the table, so one that a much
+    /// wider alternation grew is replaced instead: a small alternation does
+    /// not pay for the widest one of the pattern.
+    fn clear_branches(&mut self, n: usize) {
+        if self.branches.capacity() > 4 * n {
+            self.branches = HashTable::with_capacity(n);
+        } else {
+            self.branches.clear();
+            self.branches.reserve(n, |&(h, _)| h);
+        }
+    }
+
+    /// Whether `subs[i]` equals one of the branches of `subs` this method
+    /// met since `branches` was cleared, recording it if not.
+    fn is_repeat(&mut self, subs: &[Hir], i: usize) -> bool {
+        let mut hasher = self.hasher.build_hasher();
+        structural_hash(&subs[i], &mut hasher);
+        let hash = hasher.finish();
+        let same = |&(h, j): &(u64, usize)| {
+            #[cfg(test)]
+            if h == hash {
+                self.branch_comparisons += 1;
+            }
+            h == hash && subs[j] == subs[i]
+        };
+        if self.branches.find(hash, same).is_some() {
+            return true;
+        }
+        self.branches.insert_unique(hash, (hash, i), |&(h, _)| h);
+        false
     }
 }
 
@@ -121,19 +320,8 @@ fn optimize_children(subs: &mut [Hir]) {
 /// - Both `min ≥ 1` → `+`  (at least one match required on both levels)
 /// - Otherwise → `*`        (zero matches possible on at least one level)
 fn collapse_repetition(outer_min: u32, outer_max: Option<u32>, greedy: bool, sub: Hir) -> Hir {
-    // Only collapse unbounded quantifiers: ?(0,1), +(1,∞), *(0,∞).
-    if !is_simple_quantifier(outer_min, outer_max) {
-        return Hir::repetition(Repetition {
-            min: outer_min,
-            max: outer_max,
-            greedy,
-            sub: Box::new(sub),
-        });
-    }
-
-    // Check if sub is also a simple quantifier.
-    if let HirKind::Repetition(inner_rep) = sub.kind()
-        && is_simple_quantifier(inner_rep.min, inner_rep.max)
+    if collapses(outer_min, outer_max, &sub)
+        && let HirKind::Repetition(inner_rep) = sub.kind()
     {
         // Both are simple quantifiers — collapse.
         //
@@ -169,6 +357,14 @@ fn collapse_repetition(outer_min: u32, outer_max: Option<u32>, greedy: bool, sub
     })
 }
 
+/// Whether the quantifier `(outer_min, outer_max)` on `sub` collapses
+/// with it ([`collapse_repetition`]): both are `?`, `*` or `+`.
+fn collapses(outer_min: u32, outer_max: Option<u32>, sub: &Hir) -> bool {
+    is_simple_quantifier(outer_min, outer_max)
+        && matches!(sub.kind(), HirKind::Repetition(inner)
+            if is_simple_quantifier(inner.min, inner.max))
+}
+
 /// Returns `true` if `(min, max)` represents one of the three simple
 /// unbounded quantifiers: `?` (0,1), `+` (1,∞), `*` (0,∞).
 fn is_simple_quantifier(min: u32, max: Option<u32>) -> bool {
@@ -197,14 +393,16 @@ fn matches_empty_everywhere(hir: &Hir) -> bool {
     }
 }
 
-/// `hir`, or the empty expression when `hir` is a zero-width no-op: it
-/// matches only the empty string, and matches it everywhere, so it
-/// matches exactly what the empty expression does.
+/// Whether `hir` is a zero-width no-op other than the empty expression
+/// itself: it matches only the empty string, and matches it everywhere,
+/// so it matches exactly what the empty expression does.
+fn is_zero_width_no_op(hir: &Hir) -> bool {
+    !matches!(hir.kind(), HirKind::Empty) && is_zero_width(hir) && matches_empty_everywhere(hir)
+}
+
+/// `hir`, or the empty expression when `hir` is a zero-width no-op.
 fn drop_zero_width_no_op(hir: Hir) -> Hir {
-    if !matches!(hir.kind(), HirKind::Empty)
-        && is_zero_width(&hir)
-        && matches_empty_everywhere(&hir)
-    {
+    if is_zero_width_no_op(&hir) {
         Hir::empty()
     } else {
         hir
@@ -244,49 +442,25 @@ fn dedup_zero_width_runs(hir: Hir) -> Hir {
     Hir::concat(kept)
 }
 
+/// Whether the members of a concatenation hold a zero-width
+/// sub-expression that [`dedup_zero_width_runs`] drops: one equal to an
+/// earlier member of its run, within [`MAX_RUN_COMPARISONS`].
+fn has_zero_width_repeat(subs: &[Hir]) -> bool {
+    let mut start = 0;
+    subs.iter().enumerate().any(|(i, sub)| {
+        if is_zero_width(sub) {
+            run_has(&subs[start..i], sub)
+        } else {
+            start = i + 1;
+            false
+        }
+    })
+}
+
 /// Whether `run` holds `sub`, looking at its last
 /// [`MAX_RUN_COMPARISONS`] members only.
 fn run_has(run: &[Hir], sub: &Hir) -> bool {
     run.iter().rev().take(MAX_RUN_COMPARISONS).any(|r| r == sub)
-}
-
-/// Remove duplicate branches from an alternation in place.
-///
-/// Uses `Hir`'s `PartialEq` to detect equal sub-trees.  Preserves
-/// the first occurrence of each unique branch and the relative order.
-/// The branches go through a hash set ([`BranchKey`]), so a wide
-/// alternation costs time linear in its size (Bug 85): comparing each
-/// branch with every earlier one took minutes on a pattern of 200,000
-/// branches, before the compile limit rejected it.  The hasher is seeded
-/// at random, so a pattern cannot be built to make every branch collide.
-/// Nested alternations hash their branches again at each level: time
-/// O(size × depth), the depth bounded by the parser's nesting limit.
-fn dedup_branches(subs: &mut Vec<Hir>) {
-    if subs.len() < 2 {
-        return;
-    }
-    let unique: IndexSet<BranchKey, ahash::RandomState> = subs.drain(..).map(BranchKey).collect();
-    subs.extend(unique.into_iter().map(|key| key.0));
-}
-
-/// A branch as a hash set key: `Hir`'s equality, and a [`structural_hash`]
-/// that agrees with it (`regex-syntax` implements no `Hash` for its HIR).
-struct BranchKey(Hir);
-
-impl PartialEq for BranchKey {
-    fn eq(&self, other: &Self) -> bool {
-        #[cfg(test)]
-        tests::BRANCH_COMPARISONS.set(tests::BRANCH_COMPARISONS.get() + 1);
-        self.0 == other.0
-    }
-}
-
-impl Eq for BranchKey {}
-
-impl Hash for BranchKey {
-    fn hash<H: Hasher>(&self, hasher: &mut H) {
-        structural_hash(&self.0, hasher);
-    }
 }
 
 /// Feed `hir` to `hasher` so that equal expressions (`Hir`'s `PartialEq`,
@@ -350,14 +524,7 @@ fn structural_hash(hir: &Hir, hasher: &mut impl Hasher) {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::cell::Cell;
-
     use super::*;
-
-    thread_local! {
-        /// Comparisons of two [`BranchKey`]s made on this thread.
-        pub(super) static BRANCH_COMPARISONS: Cell<usize> = const { Cell::new(0) };
-    }
 
     /// Helper: parse a pattern to HIR (without optimization), then
     /// optimize and return the result.
@@ -618,23 +785,93 @@ pub(crate) mod tests {
 
     /// Bug 85: an alternation of 200,000 branches, half of them repeats.
     /// Each repeat is compared with its first occurrence, and distinct
-    /// branches rarely (the hash set compares entries whose short tags
-    /// collide, a few per cent): comparing each branch with every earlier
-    /// one made 10^10 comparisons.
+    /// branches only when their 64-bit hashes collide: comparing each
+    /// branch with every earlier one made 10^10 comparisons.
     #[test]
     fn test_dedup_wide_alternation() {
         const DISTINCT: usize = 100_000;
         let branch = |i: usize| Hir::literal(format!("x{i:06}y").into_bytes());
         let mut subs: Vec<Hir> = (0..DISTINCT).chain(0..DISTINCT).map(branch).collect();
-        BRANCH_COMPARISONS.set(0);
-        dedup_branches(&mut subs);
-        let comparisons = BRANCH_COMPARISONS.get();
+        let mut optimizer = HirOptimizer::new();
+        optimizer.dedup_branches(&mut subs);
+        let comparisons = optimizer.branch_comparisons;
         assert_eq!(subs.len(), DISTINCT);
         assert!(subs.iter().enumerate().all(|(i, sub)| *sub == branch(i)));
         assert!(
             (DISTINCT..2 * DISTINCT).contains(&comparisons),
             "{comparisons} comparisons"
         );
+    }
+
+    // ── Optimal subtrees ──
+
+    /// `hir` optimized with every node rebuilt, whatever the analysis says.
+    fn rewrite_all(hir: Hir) -> Hir {
+        let mut optimizer = HirOptimizer::new();
+        optimizer.rewrite_all = true;
+        optimizer.optimize(hir)
+    }
+
+    /// Patterns for the rules that the corpora and the zero-width grammar
+    /// reach rarely or not at all.
+    const RULE_PATTERNS: [&str; 22] = [
+        "(a)",
+        "((a))",
+        "(a)(b)",
+        "(a){3}",
+        "(a?)?",
+        "(a+)+",
+        "((a*)*)*",
+        "(a{2,4})+",
+        "(?:a+)*",
+        "(?:a{2,4})+",
+        "ab|ab|cd",
+        "(||||a)",
+        "a|a|a",
+        "ab|cd|ab|ef|cd|gh|ab",
+        "ab|(ab|cd)",
+        "x(?:ab|(?:ab)?)",
+        r"\b(\b)x",
+        r"(?:\b?\b$|\b$^)",
+        "(?:)?",
+        "x(?:(?:)?y)*",
+        r"[^\x00-\xff]",
+        r"(?u:[^\x00-\x{10FFFF}])",
+    ];
+
+    /// Skipping the subtrees the analysis finds optimal gives what
+    /// rebuilding every node gives, on the corpora, the zero-width grammar
+    /// and [`RULE_PATTERNS`].  On the corpora, the analysis also finds every
+    /// pattern optimal that comes out unchanged, so that it misses nothing
+    /// it could skip.
+    #[test]
+    fn test_analysis_agrees_with_full_rewrite() {
+        let corpus: Vec<String> = ["et-open", "owasp-crs", "snort-community"]
+            .into_iter()
+            .flat_map(crate::test_corpus::corpus_patterns)
+            .collect();
+        let others = zero_width_patterns()
+            .into_iter()
+            .chain(RULE_PATTERNS.map(String::from));
+        let mut unchanged = 0;
+        for (pattern, in_corpus) in corpus
+            .into_iter()
+            .map(|p| (p, true))
+            .chain(others.map(|p| (p, false)))
+        {
+            let Ok(hir) = crate::parse_hir_raw(&pattern) else {
+                continue;
+            };
+            let expected = rewrite_all(hir.clone());
+            assert_eq!(optimize(hir.clone()), expected, "`{pattern}`");
+            if in_corpus {
+                let optimal = HirOptimizer::new().analyze(&hir);
+                assert_eq!(optimal, expected == hir, "`{pattern}`: analysis");
+                unchanged += usize::from(optimal);
+            }
+        }
+        // 85% of them.
+        assert!(unchanged > 5000, "only {unchanged} optimal patterns");
     }
 
     // ── Combined: capture strip + quantifier collapse ──
@@ -822,11 +1059,23 @@ pub(crate) mod tests {
         }
     }
 
+    /// The patterns of [`zero_width_patterns`] that `optimize` rewrites.
+    pub(crate) fn rewritten_zero_width_patterns() -> Vec<String> {
+        let mut patterns = zero_width_patterns();
+        patterns.retain(|pattern| opt(pattern) != raw(pattern));
+        // Most patterns hold a no-op or a duplicate; the tests must reach them.
+        assert!(
+            patterns.len() > 5000,
+            "only {} patterns were rewritten",
+            patterns.len()
+        );
+        patterns
+    }
+
     /// A grammar of zero-width expressions, wrapped in every quantifier,
     /// next to another and on both sides of a piece that may consume.  It
     /// mixes no-ops, members of runs and look-alikes that are neither.
-    /// Only the patterns that `optimize` rewrites are returned.
-    pub(crate) fn rewritten_zero_width_patterns() -> Vec<String> {
+    fn zero_width_patterns() -> Vec<String> {
         const ATOMS: [&str; 11] = [
             r"\b",
             r"\B",
@@ -869,13 +1118,6 @@ pub(crate) mod tests {
                 }
             }
         }
-        patterns.retain(|pattern| opt(pattern) != raw(pattern));
-        // Most patterns hold a no-op or a duplicate; the tests must reach them.
-        assert!(
-            patterns.len() > 5000,
-            "only {} patterns were rewritten",
-            patterns.len()
-        );
         patterns
     }
 
