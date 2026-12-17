@@ -373,6 +373,12 @@ pub(crate) struct Tier4DfaCache {
     regex_id: u64,
     /// Start DFA state (at_start=true, position 0).
     start_id: DfaStateId,
+    /// The state with no NFA state and no match: nothing is left but
+    /// what the seed closure starts at the next byte.  Interned by
+    /// [`prepare()`](Self::prepare) like any other state, so its
+    /// transitions are cached.  For a regex anchored at the start of
+    /// input it is final: the matcher stops there.
+    empty_id: DfaStateId,
     /// Start counter program (applied to the initial seed context).
     start_program: CounterProgramIdx,
     /// Whether the start state can match directly.
@@ -386,6 +392,8 @@ impl fmt::Debug for Tier4DfaCache {
         f.debug_struct("Tier4DfaCache")
             .field("num_states", &self.states.len())
             .field("num_programs", &self.programs.len())
+            .field("num_origin_tables", &self.origin_program_tables.len())
+            .field("empty_id", &self.empty_id)
             .finish()
     }
 }
@@ -410,6 +418,7 @@ impl Tier4DfaCache {
             stride: 256,
             regex_id: 0,
             start_id: DfaStateId::DEAD,
+            empty_id: DfaStateId::DEAD,
             start_program: CounterProgramIdx(0),
             start_is_match: false,
             start_is_match_at_end: false,
@@ -891,10 +900,6 @@ impl Tier4DfaCache {
     /// byte-class compression (stride < 256).
     #[inline(always)]
     fn transition(&mut self, from: DfaStateId, byte: u8, regex: &Regex) -> CountingTransition {
-        if from == DfaStateId::DEAD {
-            let t = self.populate(from, byte, regex);
-            return t;
-        }
         let slot = from.0 as usize * self.stride + regex.byte_classes[byte as usize] as usize;
         let t = self.transitions[slot];
         if !t.is_unpopulated() {
@@ -914,10 +919,6 @@ impl Tier4DfaCache {
         byte: u8,
         regex: &Regex,
     ) -> CountingTransition {
-        if from == DfaStateId::DEAD {
-            let t = self.populate(from, byte, regex);
-            return t;
-        }
         let slot = from.0 as usize * 256 + byte as usize;
         let t = self.transitions[slot];
         if !t.is_unpopulated() {
@@ -940,64 +941,63 @@ impl Tier4DfaCache {
         // Collect (origin_nfa_state, nfa_target) pairs.
         let mut origin_targets: Vec<(StateIdx, StateIdx)> = Vec::new();
 
-        if from != DfaStateId::DEAD {
-            let nfa_states = self.states[from.idx()].nfa_states.clone();
-            for &idx in nfa_states.iter() {
-                match regex.states[idx] {
-                    State::Byte {
-                        byte: b2,
-                        out,
-                        out_exit,
-                    } if byte == b2 => {
-                        origin_targets.push((idx, out));
-                        if out_exit != StateIdx::NONE {
-                            origin_targets.push((idx, out_exit));
-                        }
+        debug_assert!(from != DfaStateId::DEAD, "Tier 4 interns the empty state");
+        let nfa_states = self.states[from.idx()].nfa_states.clone();
+        for &idx in nfa_states.iter() {
+            match regex.states[idx] {
+                State::Byte {
+                    byte: b2,
+                    out,
+                    out_exit,
+                } if byte == b2 => {
+                    origin_targets.push((idx, out));
+                    if out_exit != StateIdx::NONE {
+                        origin_targets.push((idx, out_exit));
                     }
-                    State::ByteCI {
-                        byte: b2,
-                        out,
-                        out_exit,
-                    } if byte_match_ci(byte, b2) => {
-                        origin_targets.push((idx, out));
-                        if out_exit != StateIdx::NONE {
-                            origin_targets.push((idx, out_exit));
-                        }
-                    }
-                    State::Wildcard { out, out_exit } => {
-                        origin_targets.push((idx, out));
-                        if out_exit != StateIdx::NONE {
-                            origin_targets.push((idx, out_exit));
-                        }
-                    }
-                    State::ByteClassStatic {
-                        table,
-                        out,
-                        out_exit,
-                    } if table[byte as usize] => {
-                        origin_targets.push((idx, out));
-                        if out_exit != StateIdx::NONE {
-                            origin_targets.push((idx, out_exit));
-                        }
-                    }
-                    State::ByteClassCustom {
-                        class,
-                        out,
-                        out_exit,
-                    } if regex.classes[class.idx()].contains(byte) => {
-                        origin_targets.push((idx, out));
-                        if out_exit != StateIdx::NONE {
-                            origin_targets.push((idx, out_exit));
-                        }
-                    }
-                    State::ByteTable { table } => {
-                        let t = regex.byte_tables[table][byte];
-                        if t != StateIdx::NONE {
-                            origin_targets.push((idx, t));
-                        }
-                    }
-                    _ => {}
                 }
+                State::ByteCI {
+                    byte: b2,
+                    out,
+                    out_exit,
+                } if byte_match_ci(byte, b2) => {
+                    origin_targets.push((idx, out));
+                    if out_exit != StateIdx::NONE {
+                        origin_targets.push((idx, out_exit));
+                    }
+                }
+                State::Wildcard { out, out_exit } => {
+                    origin_targets.push((idx, out));
+                    if out_exit != StateIdx::NONE {
+                        origin_targets.push((idx, out_exit));
+                    }
+                }
+                State::ByteClassStatic {
+                    table,
+                    out,
+                    out_exit,
+                } if table[byte as usize] => {
+                    origin_targets.push((idx, out));
+                    if out_exit != StateIdx::NONE {
+                        origin_targets.push((idx, out_exit));
+                    }
+                }
+                State::ByteClassCustom {
+                    class,
+                    out,
+                    out_exit,
+                } if regex.classes[class.idx()].contains(byte) => {
+                    origin_targets.push((idx, out));
+                    if out_exit != StateIdx::NONE {
+                        origin_targets.push((idx, out_exit));
+                    }
+                }
+                State::ByteTable { table } => {
+                    let t = regex.byte_tables[table][byte];
+                    if t != StateIdx::NONE {
+                        origin_targets.push((idx, t));
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -1029,6 +1029,14 @@ impl Tier4DfaCache {
                 false,
                 Some(byte),
             );
+        // The matcher stops on the empty state of an anchored regex
+        // (`stop_at`): that needs a seed that starts nothing after a byte.
+        // Its program may still open a counter whose body emits nothing
+        // (`(?:^a{1,40}b){1,5}` starts with the outer counter's `Init`).
+        debug_assert!(
+            !regex.start_anchored || (seed_nfa.is_empty() && !seed_match && !seed_match_at_end),
+            "an anchored regex seeds after a byte"
+        );
         let seed_program = self.intern_program(seed_ops);
         is_match = is_match || seed_match;
         is_match_at_end = is_match_at_end || seed_match_at_end;
@@ -1040,13 +1048,8 @@ impl Tier4DfaCache {
 
         let origin_table_idx = self.intern_origin_table(origin_table);
 
-        if merged.is_empty() && !is_match && !is_match_at_end {
-            return CountingTransition {
-                next: DfaStateId::DEAD,
-                origin_table: origin_table_idx,
-                seed_program,
-            };
-        }
+        // With nothing left this is `empty_id`, a cached state like the
+        // others: its transitions are computed once per byte class.
         let next = self.intern_state(&merged, is_match, is_match_at_end);
         CountingTransition {
             next,
@@ -1078,6 +1081,7 @@ impl Tier4DfaCache {
         self.stride = stride;
         self.regex_id = 0;
         self.start_id = DfaStateId::DEAD;
+        self.empty_id = DfaStateId::DEAD;
         self.start_program = CounterProgramIdx(0);
         self.start_is_match = false;
         self.start_is_match_at_end = false;
@@ -1099,6 +1103,7 @@ impl Tier4DfaCache {
             None,
         );
         self.start_id = self.intern_state(&nfa_set, is_match, is_match_at_end);
+        self.empty_id = self.intern_state(&[], false, false);
         self.start_program = self.intern_program(ops);
         self.start_is_match = is_match;
         self.start_is_match_at_end = is_match_at_end;
@@ -1168,6 +1173,11 @@ pub struct Tier4DfaMatcher<'a> {
     /// patterns where the seed program is pure `EmitContinue`.
     /// The index points into `cache.seed_emit_origins`.
     seed_origins_idx: Option<CounterProgramIdx>,
+    /// The state where the search ends without a match: the cache's
+    /// empty state when the regex is anchored at the start of input
+    /// (nothing is left and nothing can start again), otherwise
+    /// [`DfaStateId::DEAD`], which the matcher never stands on.
+    stop_at: DfaStateId,
 }
 
 impl<'a> Tier4DfaMatcher<'a> {
@@ -1213,8 +1223,14 @@ impl<'a> Tier4DfaMatcher<'a> {
             match_at_end = true;
         }
 
+        let stop_at = if regex.start_anchored {
+            cache.empty_id
+        } else {
+            DfaStateId::DEAD
+        };
         Tier4DfaMatcher {
             current: cache.start_id,
+            stop_at,
             ever_matched,
             match_at_end,
             seed_origins_idx,
@@ -1435,7 +1451,7 @@ impl<'a> Tier4DfaMatcher<'a> {
     #[inline(never)]
     pub fn chunk(&mut self, input: &[u8]) {
         for &b in input {
-            if self.ever_matched {
+            if self.ever_matched || self.current == self.stop_at {
                 return;
             }
             self.step(b);
@@ -1479,12 +1495,11 @@ impl fmt::Debug for Tier4DfaMatcher<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = f.debug_struct("Tier4DfaMatcher");
         s.field("current", &self.current);
-        if self.current != DfaStateId::DEAD {
-            let st = &self.cache.states[self.current.idx()];
-            s.field("nfa_states", &st.nfa_states);
-            s.field("is_match", &st.is_match);
-            s.field("is_match_at_end", &st.is_match_at_end);
-        }
+        let st = &self.cache.states[self.current.idx()];
+        s.field("nfa_states", &st.nfa_states);
+        s.field("is_match", &st.is_match);
+        s.field("is_match_at_end", &st.is_match_at_end);
+        s.field("stop_at", &self.stop_at);
         s.field("num_contexts", &self.contexts.len());
         s.field("match_at_end", &self.match_at_end);
         s.field("seed_origins_idx", &self.seed_origins_idx);
@@ -1495,9 +1510,6 @@ impl fmt::Debug for Tier4DfaMatcher<'_> {
 
 impl fmt::Display for Tier4DfaMatcher<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.current == DfaStateId::DEAD {
-            return write!(f, "DFA[T4] state=DEAD matched={}", self.ever_matched);
-        }
         let state = &self.cache.states[self.current.idx()];
         write!(
             f,
@@ -1527,6 +1539,9 @@ impl fmt::Display for Tier4DfaMatcher<'_> {
         }
         if self.seed_origins_idx.is_some() {
             write!(f, " +seed")?;
+        }
+        if self.current == self.stop_at {
+            write!(f, " stopped")?;
         }
         Ok(())
     }
@@ -1625,6 +1640,82 @@ mod tests {
             // One context per count in `0..=40` on the loop body, plus the
             // one waiting on the byte after the loop.
             assert!(most <= 42, "{pattern}: {most} live contexts");
+        }
+    }
+
+    /// Both table layouts: one column per byte (small NFAs) and byte
+    /// classes, which go through different transition functions.
+    fn build_both_layouts(pattern: &str) -> [Regex; 2] {
+        let [direct, classes] =
+            [crate::RegexConfig::default().byte_class_min_states, 0].map(|byte_class_min_states| {
+                let config = crate::RegexConfig {
+                    byte_class_min_states,
+                    ..Default::default()
+                };
+                Regex::with_config(pattern, config).expect("pattern compiles")
+            });
+        assert_eq!(direct.num_byte_classes, 256, "`{pattern}`: direct layout");
+        assert!(classes.num_byte_classes < 256, "`{pattern}`: byte classes");
+        for re in [&direct, &classes] {
+            assert_eq!(re.engine(), crate::Engine::Tier4, "`{pattern}`");
+        }
+        [direct, classes]
+    }
+
+    /// Bug 84: with nothing left, the matcher stands on the empty state,
+    /// whose transitions are cached like any other's.  Before, each byte
+    /// recomputed the transition and appended a program and an origin
+    /// table, so the cache grew with the input.  `(?m:^)` can start again
+    /// after a `\n`, so the matcher keeps stepping there.
+    #[test]
+    fn test_empty_state_does_not_grow_the_cache() {
+        let pattern = "(?m:^)(?:(?:ab){1,40}c){1,5}d";
+        for re in build_both_layouts(pattern) {
+            let mut cache = Tier4DfaCache::new(re.states.len());
+            cache.prepare(&re);
+            let mut pool = CounterPool::default();
+            let mut m = Tier4DfaMatcher::new(&mut cache, &re, &mut pool);
+            m.chunk(b"xx\nabcx");
+            let sizes = |m: &Tier4DfaMatcher<'_>| {
+                (
+                    m.cache.states.len(),
+                    m.cache.programs.len(),
+                    m.cache.origin_program_tables.len(),
+                )
+            };
+            let before = sizes(&m);
+            for _ in 0..1_000 {
+                m.chunk(b"xxxx\nabcx");
+            }
+            assert_eq!(m.current, m.cache.empty_id, "`{pattern}`");
+            assert_ne!(m.current, m.stop_at, "`{pattern}` is not anchored");
+            assert_eq!(sizes(&m), before, "`{pattern}`: (states, programs, tables)");
+            m.chunk(b"\nababcd");
+            assert!(m.ismatch(), "`{pattern}`: a line can still start");
+        }
+    }
+
+    /// A regex anchored at the start of input stops on the empty state:
+    /// nothing is left and nothing can start again.
+    #[test]
+    fn test_anchored_regex_stops_on_the_empty_state() {
+        let pattern = "^(?:(?:ab){1,40}c){1,5}d";
+        for re in build_both_layouts(pattern) {
+            let mut cache = Tier4DfaCache::new(re.states.len());
+            cache.prepare(&re);
+            let mut pool = CounterPool::default();
+            let mut m = Tier4DfaMatcher::new(&mut cache, &re, &mut pool);
+            m.chunk(b"ab");
+            assert_ne!(m.current, m.stop_at, "`{pattern}`: still on the first lap");
+            m.chunk(b"x");
+            assert_eq!(m.current, m.stop_at, "`{pattern}`");
+            // No byte is stepped: the empty state's row stays as it was,
+            // without a transition for these bytes.
+            let programs = m.cache.programs.len();
+            m.chunk(b"abcd");
+            assert_eq!(m.cache.programs.len(), programs, "`{pattern}`: stepped");
+            assert_eq!(m.current, m.stop_at, "`{pattern}`");
+            assert!(!m.finish(), "`{pattern}`");
         }
     }
 }

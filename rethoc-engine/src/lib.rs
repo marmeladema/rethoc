@@ -14336,6 +14336,50 @@ mod tests {
             min_tier: 1,
             inputs: [("b\n", true), ("b", false), ("b\nb", false), ("", false)],
         }
+        // Bug 84: with nothing left, Tier 4 recomputed every transition
+        // and kept what it built, so its cache grew with the input.  The
+        // empty state is now cached; anchored at the start of input, the
+        // search ends there; `(?m:^)` starts again after a `\n`.
+        test_tier4_empty_state_anchored {
+            pattern: "^(?:(?:ab){1,40}c){1,5}d",
+            memory: 1204,
+            min_tier: 4,
+            inputs: [
+                ("abcd", true),
+                ("ababcabcdx", true),
+                ("xabcd", false),
+                ("abxabcd", false),
+                ("abc\nabcd", false),
+                ("", false),
+            ],
+        }
+        // A counter opens before the `^`: the seed after a byte still
+        // builds that counter's `Init`, with nothing in it.
+        test_tier4_empty_state_anchored_inside_counter {
+            pattern: "(?:^a{1,40}b){1,5}",
+            memory: 1138,
+            min_tier: 4,
+            inputs: [("ab", true), ("aab", true), ("a", false), ("xab", false), ("", false)],
+        }
+        test_tier4_empty_state_anchored_both_ends {
+            pattern: "^(?:(?:ab){1,40}c){1,5}$",
+            memory: 1204,
+            min_tier: 4,
+            inputs: [("abc", true), ("ababcabc", true), ("abcx", false), ("xabc", false)],
+        }
+        test_tier4_empty_state_line_start {
+            pattern: "(?m:^)(?:(?:ab){1,40}c){1,5}d",
+            memory: 1204,
+            min_tier: 4,
+            inputs: [
+                ("xx\nabcd", true),
+                ("x\nab\nabcd", true),
+                ("xabcd", false),
+                ("x\nxabcd", false),
+                ("abx\n", false),
+                ("\n", false),
+            ],
+        }
         // Bug 62: a transition resolved the `\b` in front of the counter
         // while the space after the counter took the byte.  That was
         // mistaken for the counter's own first byte, so the finished count
