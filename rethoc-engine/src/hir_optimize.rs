@@ -67,7 +67,6 @@
 //! as they are and rebuilds only the nodes above the ones that change.
 
 use std::hash::{BuildHasher, Hash, Hasher};
-use std::mem;
 
 use hashbrown::HashTable;
 use regex_syntax::hir::{Class, Hir, HirKind, Repetition};
@@ -222,12 +221,24 @@ impl HirOptimizer {
                 members.finish()
             }
 
-            // Alternation — optimize children in place, deduplicate,
-            // reconstruct.
-            HirKind::Alternation(mut subs) => {
-                self.rewrite_children(&mut subs);
-                self.dedup_branches(&mut subs);
-                Hir::alternation(subs)
+            // Alternation — optimize the children, flatten them as
+            // `Hir::alternation` would, so that a branch is also compared
+            // with those of a child alternation, deduplicate, build.
+            HirKind::Alternation(subs) => {
+                let mut branches = Vec::with_capacity(subs.len());
+                for sub in subs {
+                    let sub = self.rewrite(sub);
+                    if !matches!(sub.kind(), HirKind::Alternation(_)) {
+                        branches.push(sub);
+                        continue;
+                    }
+                    let HirKind::Alternation(inner) = sub.into_kind() else {
+                        unreachable!("checked above");
+                    };
+                    branches.extend(inner);
+                }
+                self.dedup_branches(&mut branches);
+                Hir::alternation(branches)
             }
 
             // Repetition — optimize sub, then try to collapse nested
@@ -236,15 +247,6 @@ impl HirOptimizer {
                 let sub = self.rewrite(*rep.sub);
                 collapse_repetition(rep.min, rep.max, rep.greedy, sub)
             }
-        }
-    }
-
-    /// [`rewrite`](Self::rewrite) each child in `subs` in place, reusing
-    /// the Vec allocation.
-    fn rewrite_children(&mut self, subs: &mut [Hir]) {
-        for sub in subs.iter_mut() {
-            let owned = mem::replace(sub, Hir::empty());
-            *sub = self.rewrite(owned);
         }
     }
 
@@ -752,6 +754,17 @@ pub(crate) mod tests {
     #[test]
     fn test_dedup_alternation_far_apart() {
         assert_opt("ab|cd|ab|ef|cd|gh|ab", "ab|cd|ef|gh");
+    }
+
+    /// A capture group that goes leaves an alternation inside another,
+    /// which is flattened before the repeats are found: the branches of
+    /// both are compared.
+    #[test]
+    fn test_dedup_alternation_across_captures() {
+        assert_opt("ab|(ab|cd)", "ab|cd");
+        assert_opt("(ab|cd)|ab", "ab|cd");
+        assert_opt("(ab|cd)|(cd|ef)", "ab|cd|ef");
+        assert_opt("x(?:ab|(cd|ab))", "x(?:ab|cd)");
     }
 
     /// Equal expressions hash equally, written in different ways that
