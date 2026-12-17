@@ -54,17 +54,18 @@
 //!    that consumes nothing adds no byte, and only tests the position
 //!    again.  An unbounded loop whose body is an alternation of branches
 //!    that only match the empty string (`Z`), branches that consume on
-//!    every path (`P`) and `X{0,k}` of a consuming `X` (`X{1,k}` in `P`,
-//!    the empty string in `Z`) becomes a loop over `P`: `(?:\b|a)*` →
-//!    `a*`, `(?:\B|a)+` → `(?:a+|\B)`, `(?:a?){2,}` → `a*`.  Where `Z`
-//!    is not used, a branch of zero-width parts and one `X{0,k}` goes to
-//!    `P` with `X{1,k}`: `(?:a?\b)*` → `(?:a\b)*`.  The loop then has no
-//!    zero-width cycle, which the counting engines reject.  Left as
-//!    written: bounded loops, which the builder may unroll; `{n,}` with
-//!    `n >= 2` when `Z` holds only where an assertion does
-//!    (`(?:\b|a){2,}`); such a branch where `Z` is used (`(?:a?\b)+`);
-//!    any other branch that can match empty (`(?:a?\ba?)*`).  Proof and
-//!    measurements: `plans/zero-width-repeats.md`.
+//!    every path (`P`) and `X{0,k}` of a consuming `X` (`X` in `P`, the
+//!    empty string in `Z`) becomes a loop over `P`, where `X{1,k}` is `X`
+//!    too: `(?:\b|a)*` → `a*`, `(?:\B|a)+` → `(?:a+|\B)`, `(?:a?){2,}` →
+//!    `a*`, `(?:\b|a{0,2}|b)+` → `(?:a|b)*`.  Where `Z` is not used, a
+//!    branch of zero-width parts and one `X{0,k}` goes to `P` with
+//!    `X{1,k}`: `(?:a?\b)*` → `(?:a\b)*`.  The loop then has no zero-width
+//!    cycle, which the counting engines reject.  Left as written: bounded
+//!    loops, which the builder may unroll; `{n,}` with `n >= 2` when `Z`
+//!    holds only where an assertion does (`(?:\b|a){2,}`); such a branch
+//!    where `Z` is used (`(?:a?\b)+`); any other branch that can match
+//!    empty (`(?:a?\ba?)*`).  Proof and measurements:
+//!    `plans/zero-width-repeats.md`.
 //!
 //! The pass is bottom-up: children are optimized before their parents,
 //! so nested redundancies are caught in a single traversal.  The
@@ -661,11 +662,12 @@ impl HirOptimizer {
     ///
     /// Applies when `max` is unbounded, `sub` has a zero-width path, and every
     /// branch of `sub` (its alternatives, or `sub` itself) is zero-width (goes
-    /// to `Z`), consuming on every path (goes to `P`), `X{0,k}` of a
-    /// consuming `X` (`X{1,k}` goes to `P`, the empty string to `Z`), or a
-    /// guarded lap, zero-width parts and one `X{0,k}` of a consuming `X`,
-    /// where `Z` is not used (the concatenation with `X{1,k}` goes to `P`).
-    /// Then, with `Z` and `P` the alternations of their branches:
+    /// to `Z`), consuming on every path (goes to `P`, as `X` if it is
+    /// `X{1,k}`), `X{0,k}` of a consuming `X` (`X` goes to `P`, the empty
+    /// string to `Z`), or a guarded lap, zero-width parts and one `X{0,k}`
+    /// of a consuming `X`, where `Z` is not used (the concatenation with
+    /// `X{1,k}` goes to `P`).  Then, with `Z` and `P` the alternations of
+    /// their branches:
     ///
     /// - `S*` is `P*`, and so is `S{n,}` for every `n` when `Z` matches the
     ///   empty string everywhere;
@@ -680,6 +682,11 @@ impl HirOptimizer {
     /// it.  Nothing is copied, no count grows, and the estimate does not grow.
     /// Bounded repetitions are left alone: the builder may unroll them, and a
     /// rewrite there can cost an unroll (section 3.9).
+    ///
+    /// A lap `X{0,k}` or `X{1,k}` of a consuming `X` is `X` in a loop:
+    /// `(…|X{1,k}|…)*` is `(…|X|…)*`, and `+` the same, since a run of
+    /// `X{1,k}` laps is a run of `X` laps and an `X` lap is an `X{1,k}` one.
+    /// `X` costs less than `X{0,k}`, and no more than `X{1,k}`.
     ///
     /// A guarded lap `G1…X{0,k}…Gj`, with zero-width `Gi`, splits as the
     /// plan's `p` and `z` of a concatenation (section 3.1): no part in front
@@ -734,15 +741,24 @@ impl HirOptimizer {
         for branch in into_branches(sub) {
             match Lap::of(&branch) {
                 Some(Lap::ZeroWidth) => zero_width.push(branch),
-                Some(Lap::Consuming) => consuming.push(branch),
-                // Its empty string makes `Z` hold everywhere: `Z` is not used.
+                // `X{1,k}` is `X`, which an alternation joins branch by branch.
+                Some(Lap::Consuming) => match branch.kind() {
+                    HirKind::Repetition(rep) if rep.min == 1 => {
+                        let HirKind::Repetition(rep) = branch.into_kind() else {
+                            unreachable!("checked above");
+                        };
+                        consuming.extend(into_branches(*rep.sub));
+                        may_repeat = true;
+                    }
+                    _ => consuming.push(branch),
+                },
+                // `X{0,k}` is `X` too; its empty string makes `Z` hold
+                // everywhere: `Z` is not used.
                 Some(Lap::Optional) => {
                     let HirKind::Repetition(rep) = branch.into_kind() else {
                         unreachable!("an optional lap is a repetition");
                     };
-                    // `X{1,1}` is `X`: an alternation joins `P` branch by branch.
-                    let x = collapse_repetition(1, rep.max, rep.greedy, *rep.sub);
-                    consuming.extend(into_branches(x));
+                    consuming.extend(into_branches(*rep.sub));
                     may_repeat = true;
                 }
                 // `Z` is not used ([`zero_width_laps`]): the concatenation
@@ -770,10 +786,11 @@ impl HirOptimizer {
                 None => unreachable!("zero_width_laps checked every branch"),
             }
         }
-        // The branches of `sub` are distinct, but `X{1,k}` of an optional lap,
-        // or a branch of it, and a guarded lap with `X{1,k}` can equal another
-        // branch of `P`: `(?:ab|(?:ab)?)*` is `(?:ab)*`, `(?:ab|(?:ab|cd)?)*`
-        // is `(?:ab|cd)*`, `(?:a?\b|a\b)*` is `(?:a\b)*`.
+        // The branches of `sub` are distinct, but `X` of a lap `X{0,k}` or
+        // `X{1,k}`, or a branch of it, and a guarded lap with `X{1,k}` can
+        // equal another branch of `P`: `(?:ab|(?:ab)?)*` is `(?:ab)*`,
+        // `(?:ab|(?:ab|cd)?)*` is `(?:ab|cd)*`, `(?:a{1,2}|a{0,2}|\b)+` is
+        // `a*`, `(?:a?\b|a\b)*` is `(?:a\b)*`.
         if may_repeat {
             consuming = self.without_repeats(consuming);
         }
@@ -783,9 +800,8 @@ impl HirOptimizer {
         }
         // `S+` with a `Z` that holds only where an assertion does.  The body
         // has a zero-width path and no optional or guarded lap, so `Z` is not
-        // empty, and `P` holds distinct branches of `sub`.  The branches of `Z`
-        // are distinct branches of `sub` too, and none equals `P+`, which
-        // consumes: the alternation has no repeat.
+        // empty.  The branches of `Z` are distinct branches of `sub`, and none
+        // equals `P+`, which consumes: the alternation has no repeat.
         debug_assert!(!zero_width.is_empty(), "no zero-width branch");
         match p {
             Some(p) => {
@@ -861,8 +877,8 @@ enum Lap {
     ZeroWidth,
     /// Consumes on every path: goes to `P`.
     Consuming,
-    /// `X{0,k}` of a consuming `X`: `X{1,k}` goes to `P`, the empty
-    /// string to `Z`.
+    /// `X{0,k}` of a consuming `X`: `X` goes to `P`, the empty string to
+    /// `Z`.
     Optional,
     /// A concatenation of zero-width parts and one `X{0,k}` of a consuming
     /// `X`, the part at this index, such as `a?\b`: the concatenation with
@@ -1805,16 +1821,21 @@ pub(crate) mod tests {
             (r"(?:$|a|b)*", "(?:a|b)*"),
             (r"(?:\B|a)+", r"(?:a+|\B)"),
             (r"(?:\b|(?m:^)|ab)+x", r"(?:(?:ab)+|\b|(?m:^))x"),
-            (r"(?:\b|a{0,2}|b)+", "(?:a{1,2}|b)*"),
+            (r"(?:\b|a{0,2}|b)+", "(?:a|b)*"),
             (r"(?:\B|(?:ab)*)+", "(?:ab)*"),
             (r"(?:\b|a|b?){3,}", "(?:a|b)*"),
-            ("(?:a{0,2})+", "(?:a{1,2})*"),
-            ("(?:a{0,2}){5,}", "(?:a{1,2})*"),
+            ("(?:a{0,2})+", "a*"),
+            ("(?:a{0,2}){5,}", "a*"),
             // `Z` holds everywhere through the empty string of `a{0,2}`.
-            (r"(?:\b|a{0,2}){3,}x", "(?:a{1,2})*x"),
+            (r"(?:\b|a{0,2}){3,}x", "a*x"),
             ("(?:a?){2,}", "a*"),
             ("(?:e|){2,}", "e*"),
-            ("(?:e*|y){40,}", "(?:e+|y)*"),
+            ("(?:e*|y){40,}", "(?:e|y)*"),
+            // `X{1,k}` is `X` in the loop too.
+            (r"(?:\b|a{1,5})*", "a*"),
+            (r"(?:\b|a{0,500})*x", "a*x"),
+            (r"(?:\B|(?:ab)+|c)+x", r"(?:(?:ab|c)+|\B)x"),
+            (r"(?:\B|(?:ab){1,3}|(?:ab)?)+x", "(?:ab)*x"),
             // A lazy loop stays lazy.
             (r"(?:\b|a)*?x", "a*?x"),
             // The body's own loops first, then the loop: `(?:\b|a)*` is
@@ -1829,7 +1850,7 @@ pub(crate) mod tests {
             (r"(?:(?:\B|a)?)+?x", "a*?x"),
             // `X{1,k}` of an optional lap equal to another branch of `P`.
             ("(?:ab|(?:ab)?)*", "(?:ab)*"),
-            (r"(?:a{1,2}|a{0,2}|\b)+", "(?:a{1,2})*"),
+            (r"(?:a{1,2}|a{0,2}|\b)+", "a*"),
             (r"(?:(?:|b)+|(?:\B|b)+)+", "b*"),
             ("(?:ab|(?:ab|cd)?)*", "(?:ab|cd)*"),
             // A guarded lap where `Z` is not used: `…X{1,k}…` goes to `P`,
@@ -2268,8 +2289,6 @@ pub(crate) mod tests {
             "(?:{}|a)*",
             "(?:{}|a)+",
             "(?:{}|a?)+",
-            // `(?:a{1,2})*`, printed `a{1,2}*`: the `regex` crate reads the
-            // stacked repetition as the oracle needs it.
             "(?:{}|a{0,2})+",
             "(?:{}|a){2,}",
             "(?:{}|a{0,2}| )*",

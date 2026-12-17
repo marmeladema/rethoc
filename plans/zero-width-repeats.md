@@ -335,6 +335,15 @@ alternation takes its branches into its chain like any other.
 | `(?:e*\|y){40,}` | `(?:e+\|y)*` |
 | `(?:\b\|a){2,}`, `(?:a?\b)+`, `(?:\b\|a){1,5}` | unchanged |
 
+Implemented (2026-12-17) with `X` in `P` for `X{0,k}`, and for a consuming
+branch `X{1,k}`, instead of `X{1,k}`: in a loop, `(…|X{1,k}|…)*` is
+`(…|X|…)*`, and `+` the same, since a run of `X{1,k}` laps is a run of `X`
+laps and an `X` lap is an `X{1,k}` one. `X` costs less than `X{0,k}` and
+no more than `X{1,k}`, so 4.3 holds, and every part of a sequence (5.1)
+then saves a state. The table's `(?:a{1,2}|b)*`, `(?:a{1,2})*` and
+`(?:e+|y)*` are `(?:a|b)*`, `a*` and `(?:e|y)*`; `(?:a{1,2}|a{0,2}|\b)+`
+is `a*`.
+
 ### 4.2 Exact
 
 Theorem 2 with `m = ∞` (3.3): `S* = P*`, `S+ = P+ | Z`, and
