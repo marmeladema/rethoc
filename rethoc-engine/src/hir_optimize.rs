@@ -101,7 +101,7 @@ struct HirOptimizer {
     /// analysis is tested against.
     #[cfg(test)]
     rewrite_all: bool,
-    /// Comparisons of two branches made by [`Self::is_repeat`].
+    /// Comparisons of two branches made by [`Self::mark_repeats`].
     #[cfg(test)]
     branch_comparisons: usize,
 }
@@ -253,32 +253,72 @@ impl HirOptimizer {
     /// Remove duplicate branches from an alternation in place.
     ///
     /// Uses `Hir`'s `PartialEq` to detect equal sub-trees.  Preserves the
-    /// first occurrence of each unique branch and the relative order.  The
-    /// branches go through a hash table ([`Self::is_repeat`]), so a wide
-    /// alternation costs time linear in its size (Bug 85): comparing each
-    /// branch with every earlier one took minutes on a pattern of 200,000
-    /// branches, before the compile limit rejected it.  Nested alternations
-    /// hash their branches again at each level: time O(size × depth), the
-    /// depth bounded by the parser's nesting limit.
+    /// first occurrence of each unique branch and the relative order.
     fn dedup_branches(&mut self, subs: &mut Vec<Hir>) {
-        if subs.len() < 2 {
-            return;
+        if self.mark_repeats(subs, false) {
+            let mut duplicate = self.duplicate.iter();
+            subs.retain(|_| !*duplicate.next().expect("a flag per branch"));
         }
-        self.clear_branches(subs.len());
-        self.duplicate.clear();
-        for i in 0..subs.len() {
-            let repeat = self.is_repeat(subs, i);
-            self.duplicate.push(repeat);
-        }
-        let mut duplicate = self.duplicate.iter();
-        subs.retain(|_| !*duplicate.next().expect("a flag per branch"));
     }
 
     /// Whether two branches of `subs` are equal, by the same test as
     /// [`dedup_branches`](Self::dedup_branches).
     fn has_duplicate_branch(&mut self, subs: &[Hir]) -> bool {
-        self.clear_branches(subs.len());
-        (0..subs.len()).any(|i| self.is_repeat(subs, i))
+        self.mark_repeats(subs, true)
+    }
+
+    /// Set `duplicate[i]` for each branch `subs[i]` equal to an earlier
+    /// one, and return whether there is one; with `first_only`, stop at
+    /// the first.
+    ///
+    /// Up to [`MAX_PAIRWISE_BRANCHES`] branches, each is compared with the
+    /// earlier ones ([`Self::equals_earlier`]).  Wider alternations go
+    /// through a hash table ([`Self::is_repeat`]), so that they cost time
+    /// linear in their size (Bug 85): comparing each branch with every
+    /// earlier one took minutes on a pattern of 200,000 branches, before
+    /// the compile limit rejected it.  Nested alternations hash their
+    /// branches again at each level: time O(size × depth), the depth
+    /// bounded by the parser's nesting limit.
+    fn mark_repeats(&mut self, subs: &[Hir], first_only: bool) -> bool {
+        self.duplicate.clear();
+        let pairwise = subs.len() <= MAX_PAIRWISE_BRANCHES;
+        if !pairwise {
+            self.clear_branches(subs.len());
+        }
+        let mut found = false;
+        for i in 0..subs.len() {
+            let repeat = if pairwise {
+                self.equals_earlier(subs, i)
+            } else {
+                self.is_repeat(subs, i)
+            };
+            self.duplicate.push(repeat);
+            if repeat {
+                found = true;
+                if first_only {
+                    break;
+                }
+            }
+        }
+        found
+    }
+
+    /// Whether `subs[i]` equals an earlier branch of `subs`, compared with
+    /// those that are not repeats themselves (`duplicate`).
+    fn equals_earlier(&mut self, subs: &[Hir], i: usize) -> bool {
+        for j in 0..i {
+            if self.duplicate[j] {
+                continue;
+            }
+            #[cfg(test)]
+            {
+                self.branch_comparisons += 1;
+            }
+            if subs[j] == subs[i] {
+                return true;
+            }
+        }
+        false
     }
 
     /// Empty `branches`, with room for the `n` branches of an alternation:
@@ -315,6 +355,13 @@ impl HirOptimizer {
         false
     }
 }
+
+/// Alternations of at most this many branches are deduplicated by
+/// comparing each branch with the earlier ones, without hashing: two
+/// different branches usually differ at their first node, where hashing
+/// goes through every branch whole, at every level of nested alternations.
+/// At most 120 comparisons; past that, a hash table keeps the time linear.
+const MAX_PAIRWISE_BRANCHES: usize = 16;
 
 /// Build a `Hir::repetition` from parts, attempting to collapse
 /// nested quantifiers first.
@@ -855,6 +902,29 @@ pub(crate) mod tests {
         );
     }
 
+    /// Up to [`MAX_PAIRWISE_BRANCHES`] branches, each branch is compared
+    /// with every earlier one; one more, and only the repeat is compared,
+    /// with its first occurrence, through the hash table.  The repeat is
+    /// dropped either way.
+    #[test]
+    fn test_dedup_pairwise_up_to_the_threshold() {
+        let branch = |i: usize| Hir::literal(format!("b{i:02}").into_bytes());
+        for n in [MAX_PAIRWISE_BRANCHES, MAX_PAIRWISE_BRANCHES + 1] {
+            // `n - 1` distinct branches, then the first one again.
+            let mut subs: Vec<Hir> = (0..n - 1).chain([0]).map(branch).collect();
+            let mut optimizer = HirOptimizer::new();
+            optimizer.dedup_branches(&mut subs);
+            assert_eq!(subs, (0..n - 1).map(branch).collect::<Vec<_>>(), "{n}");
+            let pairwise = (n - 2) * (n - 1) / 2 + 1;
+            let expected = if n <= MAX_PAIRWISE_BRANCHES {
+                pairwise
+            } else {
+                1
+            };
+            assert_eq!(optimizer.branch_comparisons, expected, "{n} branches");
+        }
+    }
+
     // ── Optimal subtrees ──
 
     /// `hir` optimized with every node rebuilt, whatever the analysis says.
@@ -866,7 +936,7 @@ pub(crate) mod tests {
 
     /// Patterns for the rules that the corpora and the zero-width grammar
     /// reach rarely or not at all.
-    const RULE_PATTERNS: [&str; 22] = [
+    const RULE_PATTERNS: [&str; 24] = [
         "(a)",
         "((a))",
         "(a)(b)",
@@ -889,6 +959,10 @@ pub(crate) mod tests {
         "x(?:(?:)?y)*",
         r"[^\x00-\xff]",
         r"(?u:[^\x00-\x{10FFFF}])",
+        // A repeat far apart, compared pairwise (16 branches) and through
+        // the hash table (17 branches, `MAX_PAIRWISE_BRANCHES`).
+        "b00|b01|b02|b03|b04|b05|b06|b07|b08|b09|b10|b11|b12|b13|b14|b00",
+        "b00|b01|b02|b03|b04|b05|b06|b07|b08|b09|b10|b11|b12|b13|b14|b15|b00",
     ];
 
     /// Skipping the subtrees the analysis finds optimal gives what
