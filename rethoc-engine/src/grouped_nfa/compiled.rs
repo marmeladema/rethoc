@@ -1396,6 +1396,11 @@ struct Explorer<'a> {
     reps: Vec<u8>,
     /// The consuming nodes that accept each class (`a` words per class).
     accept: Vec<u64>,
+    /// The consuming nodes that are tables (`a` words), and a number for
+    /// each class: the classes with the same targets in every table share
+    /// one.
+    tables: Vec<u64>,
+    table_class: Vec<u64>,
     /// The assertion kinds that pass before a byte of each class
     /// (`[prev * classes + class]`), before an unknown byte and at the end
     /// of the input (`[prev]`).
@@ -1484,6 +1489,28 @@ impl<'a> Explorer<'a> {
                 }
             }
         }
+        let mut tables = vec![0u64; a];
+        let mut table_nodes = Vec::new();
+        for (i, node) in nodes.iter().enumerate() {
+            if let Op::Table(t) = node.op {
+                set(&mut tables, i as u32);
+                table_nodes.push(t);
+            }
+        }
+        let table_class: Vec<u64> = if table_nodes.is_empty() {
+            vec![0; n]
+        } else {
+            let mut targets = Interner::new(table_nodes.len());
+            let mut of_class = vec![0u64; table_nodes.len()];
+            reps.iter()
+                .map(|&b| {
+                    for (to, &t) in of_class.iter_mut().zip(&table_nodes) {
+                        *to = u64::from(byte_tables[t][b].0);
+                    }
+                    targets.intern(&of_class).0 as u64
+                })
+                .collect()
+        };
         let mut ex = Explorer {
             byte_tables,
             plan,
@@ -1494,6 +1521,8 @@ impl<'a> Explorer<'a> {
             class_of,
             reps,
             accept,
+            tables,
+            table_class,
             before: Vec::new(),
             unknown: Vec::new(),
             at_end: Vec::new(),
@@ -2004,8 +2033,11 @@ impl Sim {
     }
 }
 
-/// The raw states met so far: each is a set of nodes and a previous-byte
-/// class, `a + 1` words in one arena.
+/// Keys of a fixed number of words, each numbered in the order it was
+/// first met, in one arena: the raw states (a set of nodes and a
+/// previous-byte class, `a + 1` words), the successors of a state by what
+/// consuming a class reads ([`explore`]), and the targets of the tables
+/// on each class ([`Explorer::new`]).
 struct Interner {
     /// Words of a key.
     key: usize,
@@ -2025,6 +2057,12 @@ impl Interner {
 
     fn len(&self) -> usize {
         self.arena.len() / self.key
+    }
+
+    /// Forget every key, keeping the memory.
+    fn clear(&mut self) {
+        self.arena.clear();
+        self.slots.fill(0);
     }
 
     fn get(&self, i: usize) -> &[u64] {
@@ -2173,6 +2211,14 @@ pub(crate) fn explore(
     let mut masks: Vec<u64> = Vec::new();
     let mut matches: Vec<bool> = Vec::new();
     let mut closures: Vec<u64> = Vec::new();
+    // The successors of the state being explored, by what consuming a
+    // class from a closure reads (the consumers of the closure that accept
+    // it, and the targets of those that are tables), and the class of its
+    // byte as the previous byte: most classes of a state share one with
+    // another class.
+    let mut steps = Interner::new(a + 2);
+    let mut step_rows: Vec<u32> = Vec::new();
+    let mut step = vec![0u64; a + 2];
     let mut done = 0;
     while done < rows.set_of.len() {
         raw.copy_from_slice(rows.sets.get(rows.set_of[done] as usize));
@@ -2180,6 +2226,8 @@ pub(crate) fn explore(
         let p = raw[a] as usize;
         masks.clear();
         matches.clear();
+        steps.clear();
+        step_rows.clear();
         for c in 0..k {
             let mask = ex.before[p * k + c];
             let m = match masks.iter().position(|m| *m == mask) {
@@ -2195,13 +2243,31 @@ pub(crate) fn explore(
             let target = if matches[m] {
                 u32::from(MATCH)
             } else {
-                key.fill(0);
-                ex.consume(&closures[m * a..(m + 1) * a], c, &mut key[..a]);
-                if let Some(sim) = &sim {
-                    sim.prune(&ex, &mut key[..a], &mut seen);
+                let closure = &closures[m * a..(m + 1) * a];
+                let accept = &ex.accept[c * a..(c + 1) * a];
+                let mut tabled = false;
+                for (w, (&live, &acc)) in closure.iter().zip(accept).enumerate() {
+                    step[w] = live & acc;
+                    tabled |= step[w] & ex.tables[w] != 0;
                 }
-                key[a] = u64::from(ex.prev_class[ex.reps[c] as usize]);
-                rows.row(&ex, &key, limits)?
+                let prev = u64::from(ex.prev_class[ex.reps[c] as usize]);
+                step[a] = prev;
+                step[a + 1] = if tabled { ex.table_class[c] } else { u64::MAX };
+                ex.work.set(ex.work.get() + (a + 2) as u64);
+                match steps.intern(&step) {
+                    (i, false) => step_rows[i],
+                    (_, true) => {
+                        key.fill(0);
+                        ex.consume(closure, c, &mut key[..a]);
+                        if let Some(sim) = &sim {
+                            sim.prune(&ex, &mut key[..a], &mut seen);
+                        }
+                        key[a] = prev;
+                        let row = rows.row(&ex, &key, limits)?;
+                        step_rows.push(row);
+                        row
+                    }
+                }
             };
             next.push(target);
         }
