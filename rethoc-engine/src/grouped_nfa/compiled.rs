@@ -2370,8 +2370,15 @@ pub(crate) fn minimise(next: &[u32], stride: usize, finals: &[bool]) -> (Vec<u32
     minimise_from(next, stride, &initial, 2)
 }
 
+/// No transition, in the automaton of [`minimise_from`].
+pub(crate) const NO_STEP: u32 = u32::MAX;
+
 /// [`minimise`] from any first partition: `initial[state]`, below `kinds`,
-/// is what tells states apart before any step.
+/// is what tells states apart before any step.  A transition may be
+/// [`NO_STEP`] if the states of the same kind have none on that class
+/// either: then the classes without one tell no states apart that
+/// `initial` does not, and are left out.  The numbers of the blocks are
+/// arbitrary: only which states share one is meant.
 pub(crate) fn minimise_from(
     next: &[u32],
     stride: usize,
@@ -2380,24 +2387,47 @@ pub(crate) fn minimise_from(
 ) -> (Vec<u32>, usize) {
     let n = initial.len();
     debug_assert_eq!(next.len(), n * stride);
+    if cfg!(debug_assertions) {
+        // The classes without a transition, by the first state of each kind.
+        let mut first_of_kind = vec![usize::MAX; kinds];
+        for (s, &kind) in initial.iter().enumerate() {
+            let first = &mut first_of_kind[kind as usize];
+            if *first == usize::MAX {
+                *first = s;
+            }
+            let row = |s: usize| {
+                next[s * stride..(s + 1) * stride]
+                    .iter()
+                    .map(|&t| t == NO_STEP)
+            };
+            assert!(
+                row(*first).eq(row(s)),
+                "states {first} and {s} of kind {kind} lack different transitions"
+            );
+        }
+    }
     // Predecessors of each state on each class, `[state * stride + class]`,
     // in increasing order: the ends of the lists counted first, then each
     // list filled from its end, the states taken from the last.
     let mut pred_off = vec![0u32; n * stride + 1];
     for s in 0..n {
         for (c, &t) in next[s * stride..(s + 1) * stride].iter().enumerate() {
-            pred_off[t as usize * stride + c] += 1;
+            if t != NO_STEP {
+                pred_off[t as usize * stride + c] += 1;
+            }
         }
     }
     for i in 0..n * stride {
         pred_off[i + 1] += pred_off[i];
     }
-    let mut preds = vec![0u32; n * stride];
+    let mut preds = vec![0u32; pred_off[n * stride] as usize];
     for s in (0..n).rev() {
         for (c, &t) in next[s * stride..(s + 1) * stride].iter().enumerate() {
-            let at = &mut pred_off[t as usize * stride + c];
-            *at -= 1;
-            preds[*at as usize] = s as u32;
+            if t != NO_STEP {
+                let at = &mut pred_off[t as usize * stride + c];
+                *at -= 1;
+                preds[*at as usize] = s as u32;
+            }
         }
     }
 
