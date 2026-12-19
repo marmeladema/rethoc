@@ -765,13 +765,15 @@ impl Needles {
     fn new(leaves: &[bool; 256]) -> Option<Self> {
         let bytes: Vec<u8> = (0..=255u8).filter(|&b| leaves[b as usize]).collect();
         let (&lo, &hi) = (bytes.first()?, bytes.last()?);
-        if bytes.len() <= 3 {
+        if !Self::can_look_for(bytes.len(), lo, hi) {
+            None
+        } else if bytes.len() <= 3 {
             let mut found = [bytes.len() as u8, 0, 0, 0];
             found[1..=bytes.len()].copy_from_slice(&bytes);
             Some(Self::Bytes(found))
-        } else if usize::from(hi - lo) + 1 == bytes.len() && bytes.len() <= SCAN_RANGE {
+        } else if usize::from(hi - lo) + 1 == bytes.len() {
             Some(Self::Range(lo, hi))
-        } else if bytes.len() <= 8 {
+        } else {
             let mut list = [0u8; 8];
             list[..bytes.len()].copy_from_slice(&bytes);
             Some(Self::Class(
@@ -779,9 +781,14 @@ impl Needles {
                 list,
                 bytes.len() as u8,
             ))
-        } else {
-            None
         }
+    }
+
+    /// Whether a set of `bytes` bytes from `lo` to `hi` is one that can be
+    /// looked for: up to eight bytes, or a range of no more than
+    /// [`SCAN_RANGE`].
+    fn can_look_for(bytes: usize, lo: u8, hi: u8) -> bool {
+        bytes != 0 && (bytes <= 8 || (usize::from(hi - lo) + 1 == bytes && bytes <= SCAN_RANGE))
     }
 
     /// As [`new`](Self::new), or for a set that is all bytes but a few:
@@ -1095,10 +1102,16 @@ fn scans_of(
     for &c in classes {
         sizes[c as usize] += 1;
     }
+    // The lowest and the highest byte of each class.
+    let mut spans = vec![(u8::MAX, 0u8); sizes.len()];
+    for (b, &c) in (0..=255u8).zip(classes) {
+        let span = &mut spans[c as usize];
+        *span = (span.0.min(b), span.1.max(b));
+    }
     let found: Vec<Option<Scan>> = (0..states)
         .map(|state| {
             plain(state)
-                .then(|| scan_of(state, classes, &sizes, successor, plain))
+                .then(|| scan_of(state, classes, &sizes, &spans, successor, plain))
                 .flatten()
         })
         .collect();
@@ -1143,6 +1156,7 @@ fn scan_of(
     state: usize,
     classes: &[u8; 256],
     sizes: &[usize],
+    spans: &[(u8, u8)],
     successor: &dyn Fn(usize, usize) -> usize,
     plain: &dyn Fn(usize) -> bool,
 ) -> Option<Scan> {
@@ -1165,18 +1179,37 @@ fn scan_of(
     next.sort_by_key(|&(other, bytes)| (std::cmp::Reverse(bytes), other));
     let mut others = Vec::new();
     let mut leaving = vec![false; sizes.len()];
+    // The bytes that lead to `state` or to one of `others`: every byte
+    // not looked for is one of them.
+    let mut kept: usize = to
+        .iter()
+        .zip(sizes)
+        .filter(|&(&t, _)| t == state)
+        .map(|(_, &bytes)| bytes)
+        .sum();
     for more in 0..SCAN_GROUP {
         if more > 0 {
-            others.push(next.get(more - 1)?.0);
+            let (other, bytes) = *next.get(more - 1)?;
+            others.push(other);
+            kept += bytes;
+        }
+        // No set of more bytes is looked for: known before the classes
+        // are gone through when too few bytes can be kept.
+        if 256 - kept > SCAN_RANGE {
+            continue;
         }
         let mut bytes = 0;
+        let (mut lo, mut hi) = (u8::MAX, 0u8);
         for (c, &t) in to.iter().enumerate() {
             leaving[c] = (t != state && !others.contains(&t))
                 || others.iter().any(|&other| successor(other, c) != t);
-            bytes += usize::from(leaving[c]) * sizes[c];
+            if leaving[c] {
+                bytes += sizes[c];
+                (lo, hi) = (lo.min(spans[c].0), hi.max(spans[c].1));
+            }
         }
-        // No set of more bytes is looked for.
-        if bytes > SCAN_RANGE {
+        // Nor any other set that cannot be looked for.
+        if !Needles::can_look_for(bytes, lo, hi) {
             continue;
         }
         // Each of the others is to be reached by a byte that is not
