@@ -1288,6 +1288,29 @@ fn has(bits: &[u64], n: u32) -> bool {
     bits[n as usize / 64] >> (n % 64) & 1 != 0
 }
 
+/// The bytes the single-byte predicate of `state` accepts, as
+/// [`accepts`] says, read from the predicate.
+fn accepted_bytes(classes: &[ByteClassBits], state: &State) -> [u64; 4] {
+    let mut bits = [0u64; 4];
+    match *state {
+        State::Byte { byte, .. } => set(&mut bits, u32::from(byte)),
+        // A lower-case ASCII letter, and its upper case.
+        State::ByteCI { byte, .. } => {
+            set(&mut bits, u32::from(byte));
+            set(&mut bits, u32::from(byte & !0x20));
+        }
+        State::Wildcard { .. } => bits = [u64::MAX; 4],
+        State::ByteClassStatic { table, .. } => bits = ByteClassBits::from_bools(table).0,
+        State::ByteClassCustom { class, .. } => bits = classes[class.idx()].0,
+        ref state => unreachable!("not a single-byte consuming state: {state:?}"),
+    }
+    debug_assert!(
+        (0..=255u8).all(|b| has(&bits, u32::from(b)) == accepts(classes, state, b)),
+        "{state:?}"
+    );
+    bits
+}
+
 /// The numbers set in `bits`, in order.
 fn ones(bits: &[u64]) -> impl Iterator<Item = u32> + '_ {
     bits.iter().enumerate().flat_map(|(w, &word)| {
@@ -1484,28 +1507,30 @@ impl<'a> Explorer<'a> {
         let mut class_of = [0u16; 256];
         let mut n = 1;
         refine(&mut class_of, &mut n, |b| u32::from(prev_class[b as usize]));
-        // The bytes each consumer accepts, once for each set: many
-        // consumers accept the same.
+        // The bytes each consumer accepts, found once for each state
+        // (unrolling makes many nodes of one), and refined by once for
+        // each set (many consumers accept the same).
+        const UNSEEN: u32 = u32::MAX;
+        let mut set_of_state = vec![UNSEEN; states.len()];
         let mut sets: Vec<[u64; 4]> = Vec::new();
-        for node in nodes.iter() {
-            if let Op::Edge { .. } = node.op {
-                let mut accepted = [0u64; 4];
-                match states[node.state] {
-                    State::Byte { byte, .. } => set(&mut accepted, u32::from(byte)),
-                    ref state => {
-                        for b in 0..=255u8 {
-                            if accepts(classes, state, b) {
-                                set(&mut accepted, u32::from(b));
-                            }
-                        }
-                    }
+        let set_of_node: Vec<u32> = nodes
+            .iter()
+            .map(|node| {
+                if !matches!(node.op, Op::Edge { .. }) {
+                    return UNSEEN;
                 }
-                sets.push(accepted);
-            }
-        }
-        sets.sort_unstable();
-        sets.dedup();
-        refine_by_sets(&mut class_of, &mut n, &sets);
+                let at = &mut set_of_state[node.state.idx()];
+                if *at == UNSEEN {
+                    *at = sets.len() as u32;
+                    sets.push(accepted_bytes(classes, &states[node.state]));
+                }
+                *at
+            })
+            .collect();
+        let mut distinct = sets.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        refine_by_sets(&mut class_of, &mut n, &distinct);
         for node in nodes.iter() {
             if let Op::Table(t) = node.op {
                 refine(&mut class_of, &mut n, |b| byte_tables[t][b].0);
@@ -1528,7 +1553,7 @@ impl<'a> Explorer<'a> {
         for (i, node) in nodes.iter().enumerate() {
             for (c, &b) in reps.iter().enumerate() {
                 let fires = match node.op {
-                    Op::Edge { .. } => accepts(classes, &states[node.state], b),
+                    Op::Edge { .. } => has(&sets[set_of_node[i] as usize], u32::from(b)),
                     Op::Table(t) => byte_tables[t][b] != StateIdx::NONE,
                     _ => false,
                 };
