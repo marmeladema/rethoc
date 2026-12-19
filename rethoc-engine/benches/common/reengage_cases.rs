@@ -21,6 +21,8 @@ pub struct Case {
     pub pattern: &'static str,
     /// Tier the pattern must compile to.  Checked in [`Case::compile`] so
     /// that a tier-selection change cannot silently change what is measured.
+    /// The cases of Tier 3 request it, which only reports the tier: the
+    /// scans use automatic selection, which never runs Tier 3.
     pub tier: u8,
     /// Divides the haystack size.  Greater than 1 for cases that are slow
     /// by nature (live counter instances on every byte).
@@ -202,7 +204,11 @@ impl Case {
     /// Panics if the pattern does not compile to the expected tier or if
     /// the stream matches: either would make the numbers meaningless.
     pub fn compile(&self, size: usize) -> (Regex, Vec<u8>) {
-        let re = Regex::new(self.pattern).expect("benchmark pattern compiles");
+        let config = RegexConfig {
+            tier3: self.tier == 3,
+            ..Default::default()
+        };
+        let re = Regex::with_config(self.pattern, config).expect("benchmark pattern compiles");
         assert_eq!(
             re.min_tier(),
             self.tier,

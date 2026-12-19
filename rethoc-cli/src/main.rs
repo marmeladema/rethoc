@@ -166,6 +166,10 @@ enum Opts {
         /// grouped NFA and report its admission (selection is unchanged)
         #[bpaf(long)]
         compiled_control: bool,
+        /// Also analyse Tier 3 and report its eligibility (it is never
+        /// selected automatically)
+        #[bpaf(long("tier3"))]
+        tier3: bool,
         #[bpaf(external(compile_args))]
         compile: CompileArgs,
         #[bpaf(positional("PATTERN"))]
@@ -258,6 +262,10 @@ enum Opts {
         /// grouped NFA and report its admission (selection is unchanged)
         #[bpaf(long)]
         compiled_control: bool,
+        /// Also analyse Tier 3 and report its eligibility (it is never
+        /// selected automatically)
+        #[bpaf(long("tier3"))]
+        tier3: bool,
         #[bpaf(external(compile_args))]
         compile: CompileArgs,
         #[bpaf(positional("PATTERN"))]
@@ -352,6 +360,7 @@ impl Forced {
             Self::Grouped => config.grouped_nfa = GroupedNfaMode::Always,
             Self::Sparse => config.sparse_counting = true,
             Self::Compiled => config.compiled_control = true,
+            Self::Tier(3) => config.tier3 = true,
             Self::Auto | Self::Tier(_) => {}
         }
     }
@@ -609,6 +618,7 @@ fn main() {
             grouped_nfa,
             sparse_counting,
             compiled_control,
+            tier3,
             compile,
             pattern,
         } => {
@@ -618,6 +628,7 @@ fn main() {
             }
             config.sparse_counting = sparse_counting;
             config.compiled_control = compiled_control;
+            config.tier3 = tier3;
             run_info(&pattern, config, format)
         }
         Opts::Dot { compile, pattern } => run_dot(&pattern, compile.config()),
@@ -675,6 +686,7 @@ fn main() {
             grouped_nfa,
             sparse_counting,
             compiled_control,
+            tier3,
             compile,
             pattern,
         } => {
@@ -684,6 +696,7 @@ fn main() {
             }
             config.sparse_counting = sparse_counting;
             config.compiled_control = compiled_control;
+            config.tier3 = tier3;
             run_dump(&pattern, config, format, dfa)
         }
         Opts::Brute(args) => {
@@ -708,5 +721,35 @@ fn main() {
             validate_grouped(args.variant(), args.tier, args.skip_tier);
             process::exit(check::sweep::run(&args))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `match --tier 3` requests Tier 3, which is not analysed otherwise.
+    #[test]
+    fn forced_tier3_requests_it() {
+        let pattern = "(?:a|bb){2,3}c";
+        // Not unrolled, so that it keeps its counter.
+        let default = RegexConfig {
+            max_unroll_states: 0,
+            ..Default::default()
+        };
+        let mut memory = MatcherMemory::default();
+        let plain = Regex::with_config(pattern, default.clone()).unwrap();
+        assert!(Forced::Tier(3).matcher(&mut memory, &plain).is_err());
+        let mut config = default.clone();
+        Forced::Tier(3).configure(&mut config);
+        assert!(config.tier3);
+        let regex = Regex::with_config(pattern, config).unwrap();
+        assert!(matches!(
+            Forced::Tier(3).matcher(&mut memory, &regex),
+            Ok(AnyMatcher::Tier3Dfa(_))
+        ));
+        let mut config = default;
+        Forced::Tier(4).configure(&mut config);
+        assert!(!config.tier3);
     }
 }

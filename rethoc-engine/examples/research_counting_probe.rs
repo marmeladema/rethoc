@@ -121,6 +121,8 @@ fn main() {
             GroupedNfaMode::Auto
         },
         sparse_counting: sparse,
+        // Tier 3 runs only when requested.
+        tier3: tier == 3,
         ..RegexConfig::default()
     };
     let start = Instant::now();

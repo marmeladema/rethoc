@@ -42,12 +42,17 @@ Eligibility is decided per tier at compile time from pattern analysis,
 and so is the engine automatic selection runs (`Regex::engine()`,
 `MatcherMemory::matcher()`): Tier 1, Tier 2, the grouped NFA when it
 admits the pattern, Tier 4, the NFA, in that order. **Tier 3 is never
-selected automatically** (it is unsound, see below); it stays eligible and
-`MatcherMemory::matcher_for_tier()` still runs it, for research and
-differential testing. `Regex::min_tier()` is the legacy numbered
-eligibility query: the lowest-numbered eligible tier, not the selected
-engine and not a speed ranking. `matcher_for_tier()` refuses an
-ineligible tier.
+selected automatically** (it is unsound, see below), and is analysed only
+on request: `RegexConfig::tier3` (hidden, off by default; the analysis can
+cost more than the rest of the compilation).  Then
+`MatcherMemory::matcher_for_tier()` runs it, for research and
+differential testing.  Every test (the ignored proptests too), checking
+command, cargo-fuzz target and bench that checks or forces Tier 3
+requests it. `Regex::min_tier()` is
+the legacy numbered eligibility query: the lowest-numbered eligible tier
+(Tier 3 only when requested), not the selected engine and not a speed
+ranking. `matcher_for_tier()` refuses an ineligible tier, and Tier 3 when
+it was not requested.
 
 - **0** — NFA simulation. Always available; the reference.
 - **1** — lazy DFA, counter-free patterns.
@@ -172,6 +177,7 @@ cargo run --release -- info '<pattern>'        # tier, memory, counters
 cargo run --release -- match --debug --chunk-size 1 '<pattern>' '<input>'
 cargo run --release -- match --tier 3 --unroll-limit 0 --no-merge '<pattern>' '<input>'
 cargo run --release -- dump --dfa '<pattern>'  # NFA, classes, tier analysis
+cargo run --release -- info --tier3 '<pattern>'  # also analyse Tier 3 (`dump --tier3` too; `match --tier 3` requests it)
 cargo run --release -- match --grouped-nfa --debug --chunk-size 1 '<pattern>' '<input>'  # grouped rows per step
 cargo run --release -- info --grouped-nfa '<pattern>'  # selected engine, grouped admission, plan and stream sizes
 cargo run --release -- match --sparse-counting --debug --chunk-size 1 '<pattern>' '<input>'  # sparse rows per step
@@ -190,7 +196,9 @@ Options go after the command name; `rethoc <command> --help` lists them.
 `brute`, `fuzz`, `shrink` and `sweep` check rethoc against the `regex`
 crate: the NFA, every eligible tier and the grouped NFA when it admits
 the pattern (`grouped` in the backend lists, with the rejection reason
-when it does not), each fed whole and byte by byte. `--grouped-nfa`
+when it does not), each fed whole and byte by byte.  They request Tier 3
+unless `--skip-tier 3` (or another `--tier`) leaves it out, so the
+`min_tier=` they print counts Tier 3 only then. `--grouped-nfa`
 checks only the NFA and the grouped NFA. The experimental sparse counting
 variant is checked only on request: `--sparse-counting` checks the NFA and
 that variant (`sparse`), and nothing else compiles its analysis.

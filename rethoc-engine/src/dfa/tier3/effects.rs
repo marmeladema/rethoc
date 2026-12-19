@@ -1832,7 +1832,12 @@ mod tests {
     /// Build a regex with the counting-tier reachability used by these
     /// synthetic effect tests, even when the pattern has no counters.
     fn build_regex(pattern: &str) -> crate::Regex {
-        let mut regex = crate::Regex::new(pattern).expect("builder should accept the pattern");
+        let config = crate::RegexConfig {
+            tier3: true,
+            ..Default::default()
+        };
+        let mut regex =
+            crate::Regex::with_config(pattern, config).expect("builder should accept the pattern");
         if regex.state_can_reach_match.is_empty() {
             regex.state_can_reach_match =
                 crate::RegexBuilder::compute_can_reach_match(&regex.states.0);
@@ -1846,6 +1851,7 @@ mod tests {
             pattern,
             crate::RegexConfig {
                 max_unroll_states: unroll,
+                tier3: true,
                 ..Default::default()
             },
         )

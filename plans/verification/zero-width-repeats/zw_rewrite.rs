@@ -247,6 +247,7 @@ fn config(unroll: Option<usize>) -> RegexConfig {
     let mut c = RegexConfig {
         grouped_nfa: GroupedNfaMode::Always,
         compiled_control: true,
+        tier3: true,
         ..RegexConfig::default()
     };
     if let Some(u) = unroll {

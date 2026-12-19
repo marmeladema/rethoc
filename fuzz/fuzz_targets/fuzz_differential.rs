@@ -91,6 +91,8 @@ fuzz_target!(|data: &[u8]| {
     builder.config_mut().grouped_nfa = GroupedNfaMode::Always;
     builder.config_mut().sparse_counting = true;
     builder.config_mut().compiled_control = true;
+    // Tier 3 runs only when requested.
+    builder.config_mut().tier3 = true;
     set_phase("compilation (default unroll)");
     let re = match builder.build(&hir) {
         Ok(r) => r,

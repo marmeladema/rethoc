@@ -8,17 +8,21 @@ use crate::{
     AnyMatcher, Engine, GroupedNfaError, GroupedNfaMode, MatcherMemory, Regex, RegexConfig,
 };
 
+/// The configuration of [`build`]: Tier 3 requested, so that its
+/// eligibility is known.
+fn build_config(unroll: usize, mode: GroupedNfaMode) -> RegexConfig {
+    RegexConfig {
+        max_unroll_states: unroll,
+        merge_repetitions: unroll != 0,
+        grouped_nfa: mode,
+        tier3: true,
+        ..Default::default()
+    }
+}
+
 fn build(pattern: &str, unroll: usize, mode: GroupedNfaMode) -> Regex {
-    Regex::with_config(
-        pattern,
-        RegexConfig {
-            max_unroll_states: unroll,
-            merge_repetitions: unroll != 0,
-            grouped_nfa: mode,
-            ..Default::default()
-        },
-    )
-    .unwrap_or_else(|e| panic!("`{pattern}`: {e}"))
+    Regex::with_config(pattern, build_config(unroll, mode))
+        .unwrap_or_else(|e| panic!("`{pattern}`: {e}"))
 }
 
 /// Tier eligibility as compiled: (1, 2, 3, 4).
@@ -125,6 +129,19 @@ fn tier3_is_never_selected() {
                         Ok(AnyMatcher::Tier3Dfa(_))
                     ));
                 }
+                // Without the request, it is not analysed and cannot be
+                // forced.
+                let plain = Regex::with_config(
+                    pattern,
+                    RegexConfig {
+                        tier3: false,
+                        ..build_config(unroll, mode)
+                    },
+                )
+                .unwrap();
+                assert!(!plain.tier3_eligible && plain.tier3_analysis.is_none());
+                assert!(memory.matcher_for_tier(&plain, 3).is_err());
+                assert_eq!(plain.engine(), re.engine(), "`{pattern}` {mode:?}");
             }
         }
     }
@@ -207,11 +224,44 @@ fn diagnostics_report_the_selected_engine() {
     let text = info.to_string();
     assert!(text.contains("Execution: Grouped NFA"), "{text}");
     assert!(
-        text.contains("Eligible engines: nfa, tier3, tier4, grouped"),
+        text.contains("Eligible engines: nfa, tier3, tier4, grouped (legacy min_tier 3)"),
         "{text}"
     );
     let dump = re.dump(false).to_string();
     assert!(dump.contains("Selected engine: grouped"), "{dump}");
+    assert!(
+        dump.contains("tier3 (conditional trans.):     true"),
+        "{dump}"
+    );
+    // Without the request, Tier 3 is reported as such and cannot be forced.
+    let plain = Regex::with_config(
+        "(?:a|bb){2,3}c",
+        RegexConfig {
+            tier3: false,
+            ..build_config(0, GroupedNfaMode::Auto)
+        },
+    )
+    .unwrap();
+    assert_eq!(plain.min_tier(), 4);
+    let info = plain.info();
+    assert_eq!(info.execution.engine, "grouped");
+    assert_eq!(info.execution.eligible, ["nfa", "tier4", "grouped"]);
+    let text = info.to_string();
+    assert!(
+        text.contains(
+            "Eligible engines: nfa, tier4, grouped (legacy min_tier 4; tier3 not requested)"
+        ),
+        "{text}"
+    );
+    let dump = plain.dump(false).to_string();
+    assert!(
+        dump.contains("tier3 (conditional trans.):     not requested"),
+        "{dump}"
+    );
+    let Err(error) = MatcherMemory::default().matcher_for_tier(&plain, 3) else {
+        panic!("Tier 3 must not be forced without the request");
+    };
+    assert!(error.contains("RegexConfig::tier3"), "{error}");
     let re = build("^((a|bc){1,2}){2,3}$", 0, GroupedNfaMode::Auto);
     let info = re.info();
     assert_eq!(info.execution.engine, "tier4");

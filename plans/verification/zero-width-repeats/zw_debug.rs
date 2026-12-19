@@ -12,7 +12,7 @@ fn main() {
     for (name, unroll, merge) in [("default", 32, true), ("counters kept", 0, true), ("counters kept, no merge", 0, false)] {
         for on in [false, true] {
             ZERO_WIDTH_REWRITE.store(on, Ordering::Relaxed);
-            let c = RegexConfig { grouped_nfa: GroupedNfaMode::Always, compiled_control: true, max_unroll_states: unroll, merge_repetitions: merge, ..RegexConfig::default() };
+            let c = RegexConfig { grouped_nfa: GroupedNfaMode::Always, compiled_control: true, tier3: true, max_unroll_states: unroll, merge_repetitions: merge, ..RegexConfig::default() };
             let re = Regex::with_config(pat, c).unwrap();
             let mut memory = MatcherMemory::default();
             let mut out = Vec::new();

@@ -109,10 +109,15 @@ pub struct ExecutionInfo {
     pub engine_name: String,
     /// Every engine the regex can run on, the NFA first (`nfa`, `tier1`
     /// to `tier4`, `grouped` when its plan was built and admitted).
+    /// `tier3` only when it was requested (`RegexConfig::tier3`).
     pub eligible: Vec<String>,
     /// Legacy numbered eligibility (`Regex::min_tier`): not the selected
-    /// engine.
+    /// engine.  Tier 3 counts only when it was requested.
     pub min_tier: u8,
+    /// Whether Tier 3 was requested (`RegexConfig::tier3`): without it,
+    /// [`eligible`](Self::eligible) and [`min_tier`](Self::min_tier) leave
+    /// Tier 3 out.
+    pub tier3_requested: bool,
 }
 
 /// Grouped NFA diagnostics, present when its analysis ran (see
@@ -494,9 +499,14 @@ impl fmt::Display for RegexInfo {
         writeln!(f, "Execution: {}", self.execution.engine_name)?;
         writeln!(
             f,
-            "Eligible engines: {} (legacy min_tier {})",
+            "Eligible engines: {} (legacy min_tier {}{})",
             self.execution.eligible.join(", "),
-            self.execution.min_tier
+            self.execution.min_tier,
+            if self.execution.tier3_requested {
+                ""
+            } else {
+                "; tier3 not requested"
+            }
         )?;
 
         // Start closure
