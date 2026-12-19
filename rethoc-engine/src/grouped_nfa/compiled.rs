@@ -133,7 +133,11 @@ pub(crate) struct CompiledLimits {
     /// offsets of the inverse, twice) beside the explored sets.
     pub(crate) max_raw_entries: usize,
     /// Work of the exploration, which bounds its time: nodes visited by
-    /// the closures, consumers fired, and bitmap words scanned.
+    /// the closures, consumers fired, and bitmap words scanned.  It also
+    /// bounds the closures the exploration of a plan with counters keeps
+    /// for the state it explores (one for each pass mask and combination
+    /// of increment reports): each word kept was counted when the closure
+    /// was computed.
     pub(crate) max_work: u64,
     /// Work of computing which nodes make which redundant in a raw set
     /// ([`Sim`]). Above it the relation is given up and the sets are
