@@ -338,6 +338,9 @@ const PATTERNS: &[(&str, &[u8])] = &[
     (r"a(?:$|b)", b"ab"),
     (r"(?:^|b)a", b"ab"),
     (r"(?s:.)*a(?s:.){3}", b"ab"),
+    // Two byte tables live at once after `ab`: `a` and `c` fire the same
+    // consumers there, with different targets in both.
+    (r"(?:ab|cd|ef)(?:ac|ca|ee)", b"abcd"),
 ];
 
 #[test]
