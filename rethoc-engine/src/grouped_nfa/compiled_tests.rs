@@ -5,8 +5,8 @@
 use std::collections::BTreeSet;
 
 use super::compiled::{
-    CompiledControlError, CompiledLimits, CompiledRejection, CompiledStream, build, explore,
-    minimise, refine, refine_by_sets,
+    CompiledControlError, CompiledLimits, CompiledRejection, CompiledStream, NO_STEP, build,
+    explore, minimise, minimise_from, refine, refine_by_sets,
 };
 use super::tests::Rng;
 use super::{GroupedScratch, GroupedStream};
@@ -928,6 +928,86 @@ fn minimise_agrees_with_refinement_on_random_automata() {
         assert!(
             same_partition(&block, &expected),
             "round {round}: {next:?} {finals:?}: {block:?} is not {expected:?}"
+        );
+    }
+}
+
+/// [`moore`] from the kinds `initial`, a missing transition ([`NO_STEP`])
+/// telling states apart like a target of its own.
+fn moore_from(next: &[u32], stride: usize, initial: &[u32]) -> (Vec<u32>, usize) {
+    let n = initial.len();
+    let mut block = initial.to_vec();
+    let mut blocks = 0;
+    loop {
+        let mut seen: std::collections::HashMap<Vec<u32>, u32> = std::collections::HashMap::new();
+        let mut refined = Vec::with_capacity(n);
+        for s in 0..n {
+            let mut sig = vec![block[s]];
+            sig.extend(next[s * stride..(s + 1) * stride].iter().map(|&t| {
+                if t == NO_STEP {
+                    u32::MAX
+                } else {
+                    block[t as usize]
+                }
+            }));
+            let fresh = seen.len() as u32;
+            refined.push(*seen.entry(sig).or_insert(fresh));
+        }
+        if seen.len() == blocks {
+            return (refined, blocks);
+        }
+        blocks = seen.len();
+        block = refined;
+    }
+}
+
+#[test]
+fn minimise_leaves_out_the_classes_a_kind_has_no_transition_on() {
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    for round in 0..4000 {
+        let n = 1 + rng.below(40);
+        let stride = 1 + rng.below(5);
+        let kinds = 1 + rng.below(4);
+        // The classes each kind has a transition on: at least one.
+        let has: Vec<Vec<bool>> = (0..kinds)
+            .map(|_| {
+                let mut has: Vec<bool> = (0..stride).map(|_| rng.below(2) == 0).collect();
+                has[rng.below(stride)] = true;
+                has
+            })
+            .collect();
+        let initial: Vec<u32> = (0..n).map(|_| rng.below(kinds) as u32).collect();
+        let targets = 1 + rng.below(n);
+        let next: Vec<u32> = (0..n * stride)
+            .map(|i| {
+                if has[initial[i / stride] as usize][i % stride] {
+                    rng.below(targets) as u32
+                } else {
+                    NO_STEP
+                }
+            })
+            .collect();
+        let (block, blocks) = minimise_from(&next, stride, &initial, kinds);
+        let (expected, expected_blocks) = moore_from(&next, stride, &initial);
+        assert_eq!(
+            blocks, expected_blocks,
+            "round {round}: {next:?} {initial:?}"
+        );
+        assert!(
+            same_partition(&block, &expected),
+            "round {round}: {next:?} {initial:?}: {block:?} is not {expected:?}"
+        );
+        // What padding to a real state gave: the same blocks.
+        let to = rng.below(n) as u32;
+        let padded: Vec<u32> = next
+            .iter()
+            .map(|&t| if t == NO_STEP { to } else { t })
+            .collect();
+        let (padded_block, padded_blocks) = minimise_from(&padded, stride, &initial, kinds);
+        assert_eq!(blocks, padded_blocks, "round {round}: {next:?} {initial:?}");
+        assert!(
+            same_partition(&block, &padded_block),
+            "round {round}: {next:?} {initial:?}: {block:?} is not {padded_block:?}"
         );
     }
 }

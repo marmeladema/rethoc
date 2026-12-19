@@ -58,8 +58,8 @@ use super::super::{Increment, Op, Row, Scope, Succ};
 #[cfg(test)]
 use super::has;
 use super::{
-    CompiledLimits, CompiledPlan, CompiledRejection, DEAD, Explorer, Interner, MATCH, Needles, Sim,
-    minimise_from, ones, scan_arrays, scans_of, set,
+    CompiledLimits, CompiledPlan, CompiledRejection, DEAD, Explorer, Interner, MATCH, NO_STEP,
+    Needles, Sim, minimise_from, ones, scan_arrays, scans_of, set,
 };
 use crate::StateIdx;
 
@@ -1754,7 +1754,9 @@ fn merge_rows(raw: &Raw, limits: &CompiledLimits) -> Result<(Vec<u32>, usize), C
     let n = raw.rows();
     let l = raw.k + 2;
     // A column per letter and combination: as many as the letter has
-    // anywhere.  Rows of one block have the same, by their operations.
+    // anywhere.  Rows of one block have the same, by their operations, so
+    // the columns a row lacks tell nothing (most columns, when one letter
+    // has many combinations somewhere).
     let mut slots = vec![1usize; l];
     for row in 0..n {
         for (letter, slots) in slots.iter_mut().enumerate() {
@@ -1769,7 +1771,7 @@ fn merge_rows(raw: &Raw, limits: &CompiledLimits) -> Result<(Vec<u32>, usize), C
             limit: limits.max_raw_entries,
         });
     }
-    let mut next = vec![u32::from(DEAD); entries];
+    let mut next = vec![NO_STEP; entries];
     let mut initial = Vec::with_capacity(n);
     let mut kinds: HashMap<(&[Span], bool), u32> = HashMap::new();
     // The operations of a row, without the places of its targets.
@@ -1792,7 +1794,26 @@ fn merge_rows(raw: &Raw, limits: &CompiledLimits) -> Result<(Vec<u32>, usize), C
                 .or_insert(kind),
         );
     }
-    Ok(minimise_from(&next, stride, &initial, kinds.len()))
+    let merged = minimise_from(&next, stride, &initial, kinds.len());
+    #[cfg(test)]
+    {
+        // Padding to `DEAD`, a row like any other, merges the same rows:
+        // every block of the merge lies in one of those of the padded
+        // rows, and there are as many.
+        let padded: Vec<u32> = next
+            .iter()
+            .map(|&t| if t == NO_STEP { u32::from(DEAD) } else { t })
+            .collect();
+        let (block, blocks) = minimise_from(&padded, stride, &initial, kinds.len());
+        assert_eq!(blocks, merged.1, "the padding tells rows apart");
+        let mut of_merged = vec![u32::MAX; blocks];
+        for (&m, &b) in merged.0.iter().zip(&block) {
+            let of = &mut of_merged[m as usize];
+            assert!(*of == u32::MAX || *of == b, "the padding tells rows apart");
+            *of = b;
+        }
+    }
+    Ok(merged)
 }
 
 // ---------------------------------------------------------------------------
