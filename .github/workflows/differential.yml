@@ -183,6 +183,12 @@ jobs:
           manifest.write_text(text)
           PY
           cd "$RUNNER_TEMP/base"
+          if ! CARGO_TARGET_DIR="$RUNNER_TEMP/base-target" \
+            cargo --config "build.build-dir=\"$RUNNER_TEMP/base-build\"" \
+              bench --locked --bench tier1_assertions_profile --bench tier2_profile --no-run; then
+            echo "::warning::Candidate fixtures could not build on the base branch. Using base fixtures."
+            git restore -- rethoc-engine/benches/
+          fi
           CARGO_TARGET_DIR="$RUNNER_TEMP/base-target" \
             cargo --config "build.build-dir=\"$RUNNER_TEMP/base-build\"" \
               bench --locked --bench tier1_assertions_profile --bench tier2_profile -- --save-baseline=main

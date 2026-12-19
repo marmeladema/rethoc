@@ -4620,12 +4620,14 @@ mod tests {
     use super::*;
     use crate::RegexConfig;
 
-    /// Compile without unrolling so small repetitions keep their counters.
+    /// Compile without unrolling so small repetitions keep their counters,
+    /// with Tier 3 requested.
     fn build(pattern: &str) -> Regex {
         Regex::with_config(
             pattern,
             RegexConfig {
                 max_unroll_states: 0,
+                tier3: true,
                 ..Default::default()
             },
         )

@@ -10,7 +10,7 @@ use rethoc_engine::zero_width::ZERO_WIDTH_REWRITE;
 use rethoc_engine::{CompiledControlInfo, GroupedNfaInfo, GroupedNfaMode, MatcherMemory, Regex, RegexConfig};
 
 fn config(unroll: Option<usize>, decompose: bool) -> RegexConfig {
-    let mut c = RegexConfig { grouped_nfa: GroupedNfaMode::Always, compiled_control: true, decompose_unbounded: decompose, ..RegexConfig::default() };
+    let mut c = RegexConfig { grouped_nfa: GroupedNfaMode::Always, compiled_control: true, tier3: true, decompose_unbounded: decompose, ..RegexConfig::default() };
     if let Some(u) = unroll {
         c.max_unroll_states = u;
     }

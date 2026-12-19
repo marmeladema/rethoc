@@ -252,6 +252,18 @@ impl TierChoice {
         self == Self::Sparse
     }
 
+    /// Whether `tier` is among the backends to check, when the pattern is
+    /// eligible for it.  Tier 0, the NFA, always is: it is the reference.
+    fn wants_tier(self, tier: u8) -> bool {
+        tier == 0
+            || match self {
+                Self::All => true,
+                Self::Only(t) => t == tier,
+                Self::Except(skip) => skip != tier,
+                Self::Grouped | Self::Sparse | Self::Compiled => false,
+            }
+    }
+
     /// Whether the grouped NFA is among the backends to check.
     fn wants_grouped(self) -> bool {
         matches!(self, Self::All | Self::Except(_) | Self::Grouped)
@@ -295,19 +307,12 @@ impl Subject {
         };
         compiled.sparse_counting = choice.wants_sparse();
         compiled.compiled_control = choice.wants_compiled();
+        // Tier 3 is never selected automatically and its analysis is
+        // costly: the engine analyses it only on request.
+        compiled.tier3 = choice.wants_tier(3);
         let regex = Regex::with_config(pattern, compiled).map_err(Rejection::Compile)?;
-        let candidates: Vec<u8> = match choice {
-            TierChoice::All => (0..=4).collect(),
-            TierChoice::Only(0)
-            | TierChoice::Grouped
-            | TierChoice::Sparse
-            | TierChoice::Compiled => vec![0],
-            TierChoice::Only(t) => vec![0, t],
-            TierChoice::Except(skip) => (0..=4).filter(|&t| t == 0 || t != skip).collect(),
-        };
-        let mut backends: Vec<Backend> = candidates
-            .into_iter()
-            .filter(|&t| memory.matcher_for_tier(&regex, t).is_ok())
+        let mut backends: Vec<Backend> = (0..=4)
+            .filter(|&t| choice.wants_tier(t) && memory.matcher_for_tier(&regex, t).is_ok())
             .map(Backend::Tier)
             .collect();
         if let TierChoice::Only(t) = choice
@@ -352,6 +357,7 @@ impl Subject {
         config.grouped_nfa = GroupedNfaMode::Auto;
         config.sparse_counting = false;
         config.compiled_control = false;
+        config.tier3 = false;
         Ok(Self {
             config,
             regex,
@@ -675,7 +681,12 @@ mod tests {
             tiers("(?:a|bb)c+", TierChoice::Compiled).as_deref(),
             Ok("[0, compiled]")
         );
-        assert!(tiers(p, TierChoice::Only(2)).is_err());
+        // Tier 3 is requested only when it is checked, and `min_tier`
+        // counts it only then.
+        assert_eq!(
+            tiers(p, TierChoice::Only(2)).unwrap_err(),
+            "not eligible for tier 2 (min_tier=4)"
+        );
         // A nested counter: not admitted by the grouped NFA.
         let nested = "x((a|aa){2,3}){2,3}z";
         assert_eq!(tiers(nested, TierChoice::All).as_deref(), Ok("[0, 4]"));

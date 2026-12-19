@@ -65,6 +65,9 @@ fuzz_target!(|data: &[u8]| {
     };
 
     let mut builder = RegexBuilder::default();
+    // Tier 3 is analysed only when requested; its analysis must not panic
+    // either.
+    builder.config_mut().tier3 = true;
     set_phase("compilation (default unroll)");
     match builder.build(&hir) {
         Ok(re) => {

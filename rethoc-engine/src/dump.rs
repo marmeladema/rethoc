@@ -443,7 +443,11 @@ impl fmt::Display for DumpRegex<'_> {
         writeln!(f, "Tier Eligibility:")?;
         writeln!(f, "  tier1 (lazy DFA):              {}", r.dfa_eligible)?;
         writeln!(f, "  tier2 (differential counters): {}", r.tier2_eligible)?;
-        writeln!(f, "  tier3 (conditional trans.):     {}", r.tier3_eligible)?;
+        if r.tier3_requested {
+            writeln!(f, "  tier3 (conditional trans.):     {}", r.tier3_eligible)?;
+        } else {
+            writeln!(f, "  tier3 (conditional trans.):     not requested")?;
+        }
         writeln!(f, "  tier4 (counter programs):       {}", r.tier4_eligible)?;
         writeln!(f)?;
 

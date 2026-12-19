@@ -1080,13 +1080,17 @@ pub struct Regex {
     /// differential counters).  `None` when the pattern is not tier 2
     /// eligible.
     pub(crate) tier2_analysis: Option<Tier2Analysis>,
-    /// `true` when this pattern has non-nested counters and can use the
-    /// Tier 3 conditional-transition DFA.
+    /// `true` when Tier 3 was requested ([`RegexConfig::tier3`]) and this
+    /// pattern has non-nested counters and can use the Tier 3
+    /// conditional-transition DFA.
     tier3_eligible: bool,
     /// Precomputed NFA analysis for Tier 3 (per-target actions, CI seed
-    /// origins, break-path seeds).  `None` when the pattern is not tier 3
-    /// eligible.
+    /// origins, break-path seeds).  `None` when Tier 3 was not requested
+    /// or the pattern fails its pre-check; present but unused when the
+    /// soundness check (Bug 53) rejects it.
     pub(crate) tier3_analysis: Option<Tier3Analysis>,
+    /// Whether Tier 3 was requested ([`RegexConfig::tier3`]).
+    tier3_requested: bool,
     /// `true` when this pattern has counters but can use the counting DFA
     /// (Tier 4: no complex assertions).
     tier4_eligible: bool,
@@ -1274,7 +1278,8 @@ impl Regex {
 
     /// Legacy eligibility code for callers using numbered engine selection.
     /// This is neither the automatically selected engine nor a speed ranking.
-    /// Use [`engine`](Self::engine) to inspect automatic selection.
+    /// Use [`engine`](Self::engine) to inspect automatic selection.  Tier 3
+    /// counts only when it was requested ([`RegexConfig::tier3`]).
     pub fn min_tier(&self) -> u8 {
         if self.dfa_eligible {
             1
@@ -1400,6 +1405,7 @@ impl Regex {
                 engine_name: self.engine.description().to_string(),
                 eligible,
                 min_tier: self.min_tier(),
+                tier3_requested: self.tier3_requested,
             },
             start_closure: StartClosureInfo {
                 len: self.start_closure.len(),
@@ -1700,6 +1706,15 @@ pub struct RegexConfig {
     /// compiles as usual.  Default: `false`.
     #[doc(hidden)]
     pub compiled_control: bool,
+    /// Research: also analyse Tier 3, the conditional-transition DFA, so
+    /// that [`MatcherMemory::matcher_for_tier`] can force it.  Automatic
+    /// selection never runs Tier 3 (it is known to be unsound), and its
+    /// analysis can cost more than the rest of the compilation.  Without
+    /// this, neither [`Regex::min_tier`] nor [`Regex::info`] reports
+    /// Tier 3, and `matcher_for_tier(3)` refuses the regex.  Default:
+    /// `false`.
+    #[doc(hidden)]
+    pub tier3: bool,
 }
 
 /// Whether the grouped NFA (`plans/grouped-nfa.md`) takes part in
@@ -1725,7 +1740,8 @@ pub enum GroupedNfaMode {
 ///
 /// The order: Tier 1, Tier 2, the grouped NFA when it admits the pattern,
 /// Tier 4, the NFA.  Tier 3 is never selected automatically (it is known
-/// to be unsound); [`MatcherMemory::matcher_for_tier`] still runs it.
+/// to be unsound); [`MatcherMemory::matcher_for_tier`] runs it when it was
+/// requested ([`RegexConfig::tier3`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Engine {
     /// Tier 1: lazy DFA.
@@ -1789,6 +1805,7 @@ impl Default for RegexConfig {
             grouped_nfa: GroupedNfaMode::Auto,
             sparse_counting: false,
             compiled_control: false,
+            tier3: false,
         }
     }
 }
@@ -3302,8 +3319,9 @@ impl RegexBuilder {
             dfa::DfaAssertions::default()
         });
 
-        // Precompute Tier 3 analysis if eligible.
-        let (tier3_eligible, tier3_analysis) = if tier3_eligible {
+        // Precompute Tier 3 analysis if eligible and requested: automatic
+        // selection never runs Tier 3.
+        let (tier3_eligible, tier3_analysis) = if tier3_eligible && self.config.tier3 {
             let analysis = compute_tier3_analysis(
                 self.states.as_slice(),
                 &byte_tables_slice,
@@ -3456,6 +3474,7 @@ impl RegexBuilder {
             tier2_analysis,
             tier3_eligible,
             tier3_analysis,
+            tier3_requested: self.config.tier3,
             tier4_eligible,
             counter_info,
             byte_classes,
@@ -4253,7 +4272,8 @@ impl MatcherMemory {
     ///
     /// Tier 0 = NFA simulator (always available), tiers 1–4 = DFA tiers.
     /// Returns `Err` with a message if the pattern is not eligible for the
-    /// requested tier.
+    /// requested tier, or for Tier 3 when the regex was compiled without
+    /// [`RegexConfig::tier3`].
     pub fn matcher_for_tier<'a>(
         &'a mut self,
         regex: &'a Regex,
@@ -4276,6 +4296,11 @@ impl MatcherMemory {
                 Ok(AnyMatcher::Tier2Dfa(self.tier2_matcher(regex)))
             }
             3 => {
+                if !regex.tier3_requested {
+                    return Err("tier 3 was not analysed for this regex (compile with \
+                         RegexConfig::tier3)"
+                        .into());
+                }
                 if !regex.tier3_eligible {
                     return Err(
                         "pattern is not eligible for tier 3 (conditional-transition DFA)".into(),
@@ -6049,7 +6074,7 @@ mod tests {
     /// asserting a specific memory size.  Used by dedup tests that
     /// compare sizes relatively rather than absolutely.
     fn build_regex_unchecked(pattern: &str) -> Regex {
-        Regex::new(pattern).expect("our builder should accept the pattern")
+        build_regex_with_config(pattern, tier3_config())
     }
 
     /// Build a compiled [`Regex`] with a specific unroll limit and the
@@ -6059,9 +6084,18 @@ mod tests {
             pattern,
             RegexConfig {
                 max_unroll_states,
-                ..Default::default()
+                ..tier3_config()
             },
         )
+    }
+
+    /// The default configuration with Tier 3 requested, for the tests that
+    /// check every eligible tier.
+    fn tier3_config() -> RegexConfig {
+        RegexConfig {
+            tier3: true,
+            ..Default::default()
+        }
     }
 
     /// Build a compiled [`Regex`] with `config`.  Tests keep the default
@@ -6430,7 +6464,7 @@ mod tests {
             max_unroll_states,
             merge_repetitions,
             max_estimated_states: max_states,
-            ..Default::default()
+            ..tier3_config()
         };
         let re = build_regex_with_config(pattern, config(unroll_limit, true));
 
@@ -15704,7 +15738,8 @@ mod tests {
 
     /// Bug 64: a full DFA cache must not change an answer — neither for
     /// the stream that filled it, nor for the next stream that reuses the
-    /// same `MatcherMemory`.  Default settings, tiers 1, 2 and 3.
+    /// same `MatcherMemory`.  Default settings (Tier 3 requested), tiers
+    /// 1, 2 and 3.
     #[test]
     fn test_full_dfa_cache_does_not_change_answers() {
         let filler = every_ab_word_of_length_12();
@@ -15723,7 +15758,7 @@ mod tests {
             ),
         ];
         for (pattern, tier, tail) in cases {
-            let re = Regex::new(pattern).unwrap();
+            let re = Regex::with_config(pattern, tier3_config()).unwrap();
             assert_eq!(compute_min_tier(&re), tier, "{pattern}");
             let mut long = filler.clone();
             long.extend_from_slice(tail);
@@ -16826,6 +16861,7 @@ mod tests {
         builder.config_mut().grouped_nfa = GroupedNfaMode::Always;
         builder.config_mut().sparse_counting = true;
         builder.config_mut().compiled_control = true;
+        builder.config_mut().tier3 = true;
         let re = match builder.build(&hir) {
             Ok(r) => r,
             Err(_) => return,
@@ -17059,6 +17095,7 @@ mod tests {
             builder.config_mut().grouped_nfa = GroupedNfaMode::Always;
             builder.config_mut().sparse_counting = true;
             builder.config_mut().compiled_control = true;
+            builder.config_mut().tier3 = true;
             let re = match builder.build(&hir) {
                 Ok(r) => r,
                 Err(_) => return Ok(()),
@@ -17557,7 +17594,7 @@ mod tests {
                 max_unroll_states,
                 merge_repetitions,
                 decompose_unbounded: decompose,
-                ..Default::default()
+                ..tier3_config()
             }
         })
     }

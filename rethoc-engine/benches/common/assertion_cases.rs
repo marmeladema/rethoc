@@ -166,6 +166,8 @@ impl Case {
             RegexConfig {
                 byte_class_min_states: if classes { 0 } else { usize::MAX },
                 max_unroll_states: if self.tier == 1 { 32 } else { 0 },
+                // Tier 3 runs only when requested.
+                tier3: self.tier == 3,
                 ..RegexConfig::default()
             },
         )

@@ -932,12 +932,14 @@ mod tests {
     // -----------------------------------------------------------------------
 
     /// Compile with unrolling disabled so that small repetitions keep
-    /// their counters.
+    /// their counters, and with Tier 3 requested so that its eligibility
+    /// is known.
     fn build_counting(pattern: &str) -> Regex {
         Regex::with_config(
             pattern,
             crate::RegexConfig {
                 max_unroll_states: 0,
+                tier3: true,
                 ..Default::default()
             },
         )

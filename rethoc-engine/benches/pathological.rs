@@ -28,7 +28,7 @@ use std::time::Duration;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 
-use rethoc_engine::{MatcherMemory, RegexBuilder};
+use rethoc_engine::{MatcherMemory, RegexBuilder, RegexConfig};
 
 const PATTERN: &str = r".{0,1000}.{0,1000}.{0,1000}a";
 
@@ -108,11 +108,15 @@ fn bench_no_match(c: &mut Criterion) {
     assert_eq!(rethoc_merged.min_tier(), 2);
     // No-merge compilation: preserves 3 separate counters for tier3/tier4/nfa
     // benchmarks that need the multi-counter structure.
-    let rethoc_re = RegexBuilder::default()
-        .merge_repetitions(false)
-        .max_estimated_states(FLAT_STATE_LIMIT)
-        .build(&hir)
-        .unwrap();
+    let rethoc_re = RegexBuilder::with_config(RegexConfig {
+        merge_repetitions: false,
+        max_estimated_states: FLAT_STATE_LIMIT,
+        // Tier 3 runs only when requested.
+        tier3: true,
+        ..Default::default()
+    })
+    .build(&hir)
+    .unwrap();
     let regex_re = regex::bytes::RegexBuilder::new(PATTERN)
         .unicode(false)
         .dot_matches_new_line(true)
@@ -215,11 +219,15 @@ fn bench_match_at_end(c: &mut Criterion) {
         .build(&hir)
         .unwrap();
     assert_eq!(rethoc_merged.min_tier(), 2);
-    let rethoc_re = RegexBuilder::default()
-        .merge_repetitions(false)
-        .max_estimated_states(FLAT_STATE_LIMIT)
-        .build(&hir)
-        .unwrap();
+    let rethoc_re = RegexBuilder::with_config(RegexConfig {
+        merge_repetitions: false,
+        max_estimated_states: FLAT_STATE_LIMIT,
+        // Tier 3 runs only when requested.
+        tier3: true,
+        ..Default::default()
+    })
+    .build(&hir)
+    .unwrap();
     let regex_re = regex::bytes::RegexBuilder::new(PATTERN)
         .unicode(false)
         .dot_matches_new_line(true)

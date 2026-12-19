@@ -195,6 +195,8 @@ fn main() {
             GroupedNfaMode::Auto
         },
         sparse_counting: sparse || common,
+        // Tier 3 runs only when requested.
+        tier3: tier == Some(3),
         ..defaults
     };
     let mut excluded: BTreeMap<(&str, String), usize> = BTreeMap::new();
