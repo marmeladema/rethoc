@@ -1205,6 +1205,110 @@ impl Combos {
     }
 }
 
+/// The closures of the state being explored, for every combination, by
+/// pass mask: a closure does not depend on the byte, and the classes of
+/// one state share a few masks.  A closure is kept as what consuming a
+/// byte reads of [`Sym`]: its live nodes and the terms of each node.
+#[derive(Default)]
+struct Closures {
+    /// The masks met so far, and for each the closure of its first
+    /// combination and the combinations.
+    masks: Vec<u64>,
+    first: Vec<usize>,
+    combos: Vec<Combos>,
+    /// Of each closure: whether it reaches `Match`, its live nodes (`a`
+    /// words each), and its terms (`terms[terms_at[i]..terms_at[i + 1]]`,
+    /// a node and a range of `words`).
+    matched: Vec<bool>,
+    live: Vec<u64>,
+    terms_at: Vec<usize>,
+    terms: Vec<(u32, u32, u32)>,
+    words: Vec<u32>,
+}
+
+impl Closures {
+    /// Forget the closures of the previous state.
+    fn clear(&mut self) {
+        self.masks.clear();
+        self.first.clear();
+        self.combos.clear();
+        self.matched.clear();
+        self.live.clear();
+        self.terms_at.clear();
+        self.terms.clear();
+        self.words.clear();
+    }
+
+    /// The index of the closures of `raw` under `pass`, closed for every
+    /// combination when the mask is new.
+    fn of(
+        &mut self,
+        sym: &mut Sym,
+        raw: &[u64],
+        pass: u64,
+        limits: &CompiledLimits,
+    ) -> Result<usize, CompiledRejection> {
+        if let Some(m) = self.masks.iter().position(|&m| m == pass) {
+            return Ok(m);
+        }
+        let first = self.matched.len();
+        let (mut combos, mut matched) = Combos::first(sym, raw, pass, limits)?;
+        loop {
+            sym.note(&combos, matched);
+            self.keep(sym, matched);
+            within_work(sym.ex, limits)?;
+            match combos.next(sym, raw, pass)? {
+                Some(m) => matched = m,
+                None => break,
+            }
+        }
+        self.masks.push(pass);
+        self.first.push(first);
+        self.combos.push(combos);
+        Ok(self.masks.len() - 1)
+    }
+
+    /// Keep the closure `sym` holds: its terms only if it does not reach
+    /// `Match`, since only such a closure consumes.
+    fn keep(&mut self, sym: &Sym, matched: bool) {
+        if self.terms_at.is_empty() {
+            self.terms_at.push(0);
+        }
+        self.matched.push(matched);
+        self.live.extend_from_slice(&sym.live);
+        let touched: &[u32] = if matched { &[] } else { &sym.touched };
+        for &n in touched {
+            let terms = &sym.terms[n as usize];
+            let from = self.words.len() as u32;
+            self.words.extend_from_slice(terms);
+            self.terms.push((n, from, self.words.len() as u32));
+        }
+        self.terms_at.push(self.terms.len());
+    }
+
+    /// Put closure `i`, which does not reach `Match`, back in `sym`.
+    fn restore(&self, sym: &mut Sym, i: usize) {
+        debug_assert!(!self.matched[i], "a closure that matches is not consumed");
+        let a = sym.live.len();
+        for t in sym.touched.drain(..) {
+            sym.terms[t as usize].clear();
+        }
+        sym.live.copy_from_slice(&self.live[i * a..(i + 1) * a]);
+        let terms = &self.terms[self.terms_at[i]..self.terms_at[i + 1]];
+        let mut work = a as u64;
+        for &(n, from, to) in terms {
+            // A node listed twice was kept twice with the same terms.
+            let row = &mut sym.terms[n as usize];
+            if row.is_empty() {
+                row.extend_from_slice(&self.words[from as usize..to as usize]);
+                sym.touched.push(n);
+            }
+            work += 1 + u64::from(to - from);
+        }
+        sym.ex.work.set(sym.ex.work.get() + work);
+    }
+}
+
 /// The rows of the raw automaton as exploration finds them.
 struct Rows {
     sets: Interner,
@@ -1501,19 +1605,22 @@ fn explore(ex: &Explorer, limits: &CompiledLimits) -> Result<Raw, CompiledReject
     let start = rows.row(&mut sym, &mut out, &key, limits)?;
     let mut raw = vec![0u64; a + 1];
     let mut found: Vec<(Option<Vec<u64>>, Vec<u32>)> = Vec::new();
+    let mut closures = Closures::default();
     let mut done = 0;
     while done < rows.set_of.len() {
         raw.copy_from_slice(rows.sets.get(rows.set_of[done] as usize));
         let p = raw[a] as usize;
+        closures.clear();
         for c in 0..k {
             let pass = ex.before[p * k + c];
-            let (mut combos, mut matched) = Combos::first(&mut sym, &raw[..a], pass, limits)?;
+            let m = closures.of(&mut sym, &raw[..a], pass, limits)?;
+            let combos = &closures.combos[m];
             found.clear();
-            loop {
-                sym.note(&combos, matched);
-                if matched {
+            for i in closures.first[m]..closures.first[m] + combos.total {
+                if closures.matched[i] {
                     found.push((None, Vec::new()));
                 } else {
+                    closures.restore(&mut sym, i);
                     sym.consume(c);
                     key[..a].copy_from_slice(&sym.next);
                     if let Some(sim) = &sim {
@@ -1528,10 +1635,6 @@ fn explore(ex: &Explorer, limits: &CompiledLimits) -> Result<Raw, CompiledReject
                 ex.work
                     .set(ex.work.get() + COMBO_WORK + (2 * a + code) as u64);
                 within_work(ex, limits)?;
-                match combos.next(&mut sym, &raw[..a], pass)? {
-                    Some(m) => matched = m,
-                    None => break,
-                }
             }
             let mut all = Vec::with_capacity(found.len());
             for (key, code) in found.drain(..) {

@@ -1807,8 +1807,8 @@ fn counted_limits_are_exact() {
         with(&|l| l.max_work = work - 1),
         Err(CompiledRejection::TooMuchWork { limit: work - 1 })
     );
-    // A combination is charged beside its closure: 53,122 with the
-    // charge, 24,514 without.
+    // A combination is charged beside its closure: 46,420 with the
+    // charge, 15,244 without.
     assert!(work > 40_000, "{work}");
 }
 
