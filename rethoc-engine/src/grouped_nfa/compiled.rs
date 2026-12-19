@@ -130,7 +130,8 @@ pub(crate) struct CompiledLimits {
     /// Entries of the raw table (raw states times byte classes): bounds
     /// the transient memory of the construction, at its peak about 12
     /// bytes an entry for minimisation (the table, its inverse and the
-    /// offsets of the inverse) beside the explored sets.
+    /// offsets of the inverse) beside the explored sets (and, while they
+    /// are explored, the closures of those not explored yet).
     pub(crate) max_raw_entries: usize,
     /// Work of the exploration, which bounds its time: nodes visited by
     /// the closures, consumers fired, and bitmap words scanned.  It also
@@ -2164,6 +2165,10 @@ struct RawRows {
     finals: Vec<bool>,
     /// Scratch of a closure.
     closure: Vec<u64>,
+    /// The closures before an unknown byte of the rows not yet explored,
+    /// `a` words each, in the order of the rows: the exploration starts
+    /// from it, most classes passing what an unknown byte passes.
+    pending: std::collections::VecDeque<u64>,
 }
 
 impl RawRows {
@@ -2195,6 +2200,7 @@ impl RawRows {
                     limit: limits.max_raw_entries,
                 });
             }
+            self.pending.extend(&self.closure);
             let is_final = ex.close(set, ex.at_end[p], &mut self.closure);
             self.finals.push(is_final);
             self.set_of.push(i as u32);
@@ -2244,6 +2250,7 @@ pub(crate) fn explore(
         set_of: Vec::new(),
         finals: vec![true, false],
         closure: vec![0; a],
+        pending: std::collections::VecDeque::new(),
     };
     let mut next: Vec<u32> = Vec::new();
     next.extend(std::iter::repeat_n(u32::from(MATCH), k));
@@ -2279,6 +2286,14 @@ pub(crate) fn explore(
         let p = raw[a] as usize;
         masks.clear();
         matches.clear();
+        // The closure before an unknown byte, found with the row (it does
+        // not match, or the row would be `MATCH`).
+        closures.resize(closures.len().max(a), 0);
+        for (to, from) in closures[..a].iter_mut().zip(rows.pending.drain(..a)) {
+            *to = from;
+        }
+        masks.push(ex.unknown[p]);
+        matches.push(false);
         steps.clear();
         step_rows.clear();
         for c in 0..k {
