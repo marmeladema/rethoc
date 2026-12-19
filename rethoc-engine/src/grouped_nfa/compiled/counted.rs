@@ -1062,6 +1062,10 @@ struct Letters {
     op_ids: HashMap<Vec<u32>, u32>,
     /// Words of the operations kept, for the limit on the table.
     op_words: usize,
+    /// The targets a letter that classes share would have again for
+    /// each class but the first: [`CompiledLimits::max_raw_entries`]
+    /// bounds the targets of every class.
+    shared: usize,
 }
 
 impl Letters {
@@ -1114,10 +1118,23 @@ impl Letters {
         self.fits(limits).map(|()| (op, at))
     }
 
+    /// The letter `letter`, of `targets` targets, again: for a class that
+    /// reads what an earlier class of the state read.
+    fn again(
+        &mut self,
+        (letter, targets): ((u32, u32), usize),
+        limits: &CompiledLimits,
+    ) -> Result<(), CompiledRejection> {
+        self.letters.push(letter);
+        self.shared += targets;
+        self.fits(limits)
+    }
+
     fn fits(&self, limits: &CompiledLimits) -> Result<(), CompiledRejection> {
-        if self.targets.len() > limits.max_raw_entries {
+        let entries = self.targets.len() + self.shared;
+        if entries > limits.max_raw_entries {
             return Err(CompiledRejection::RawTableTooLarge {
-                entries: self.targets.len(),
+                entries,
                 limit: limits.max_raw_entries,
             });
         }
@@ -1216,6 +1233,10 @@ struct Closures {
     masks: Vec<u64>,
     first: Vec<usize>,
     combos: Vec<Combos>,
+    /// Of each mask, the live nodes of the closures that do not reach
+    /// `Match`, together (`a` words each): what consuming any class from
+    /// them reads.
+    unions: Vec<u64>,
     /// Of each closure: whether it reaches `Match`, its live nodes (`a`
     /// words each), and its terms (`terms[terms_at[i]..terms_at[i + 1]]`,
     /// a node and a range of `words`).
@@ -1232,6 +1253,7 @@ impl Closures {
         self.masks.clear();
         self.first.clear();
         self.combos.clear();
+        self.unions.clear();
         self.matched.clear();
         self.live.clear();
         self.terms_at.clear();
@@ -1260,6 +1282,16 @@ impl Closures {
             match combos.next(sym, raw, pass)? {
                 Some(m) => matched = m,
                 None => break,
+            }
+        }
+        let a = sym.live.len();
+        let at = self.unions.len();
+        self.unions.resize(at + a, 0);
+        for i in first..self.matched.len() {
+            if !self.matched[i] {
+                for (union, &live) in self.unions[at..].iter_mut().zip(&self.live[i * a..]) {
+                    *union |= live;
+                }
             }
         }
         self.masks.push(pass);
@@ -1584,6 +1616,7 @@ fn explore(ex: &Explorer, limits: &CompiledLimits) -> Result<Raw, CompiledReject
         ops: Vec::new(),
         op_ids: HashMap::new(),
         op_words: 0,
+        shared: 0,
     };
     // `MATCH` and `DEAD` loop, and neither probe of theirs has a shift.
     for row in [MATCH, DEAD] {
@@ -1606,15 +1639,44 @@ fn explore(ex: &Explorer, limits: &CompiledLimits) -> Result<Raw, CompiledReject
     let mut raw = vec![0u64; a + 1];
     let mut found: Vec<(Option<Vec<u64>>, Vec<u32>)> = Vec::new();
     let mut closures = Closures::default();
+    // The letters of the state being explored, by what consuming a class
+    // reads: the mask's closures, the consumers among them that accept the
+    // class, the targets of those that are tables, and the class of its
+    // byte as the previous byte.  Every closure of a mask that does not
+    // reach `Match` lies in their union, so classes that read the same of
+    // the union read the same of each such closure, and most classes of a
+    // state share a letter.  Only a class that shares one is charged for
+    // reading it, and less than a combination costs: the work is never
+    // more than without the sharing.
+    let mut steps = Interner::new(a + 3);
+    let mut step_letters: Vec<((u32, u32), usize)> = Vec::new();
+    let mut step = vec![0u64; a + 3];
     let mut done = 0;
     while done < rows.set_of.len() {
         raw.copy_from_slice(rows.sets.get(rows.set_of[done] as usize));
         let p = raw[a] as usize;
         closures.clear();
+        steps.clear();
+        step_letters.clear();
         for c in 0..k {
             let pass = ex.before[p * k + c];
             let m = closures.of(&mut sym, &raw[..a], pass, limits)?;
             let combos = &closures.combos[m];
+            let mut tabled = false;
+            for (w, s) in step[..a].iter_mut().enumerate() {
+                *s = closures.unions[m * a + w] & ex.accept[c * a + w];
+                tabled |= *s & ex.tables[w] != 0;
+            }
+            step[a] = u64::from(ex.prev_class[ex.reps[c] as usize]);
+            step[a + 1] = if tabled { ex.table_class[c] } else { u64::MAX };
+            step[a + 2] = m as u64;
+            let (s, new) = steps.intern(&step);
+            if !new {
+                ex.work.set(ex.work.get() + (a + 3) as u64);
+                within_work(ex, limits)?;
+                out.again(step_letters[s], limits)?;
+                continue;
+            }
             found.clear();
             for i in closures.first[m]..closures.first[m] + combos.total {
                 if closures.matched[i] {
@@ -1645,6 +1707,7 @@ fn explore(ex: &Explorer, limits: &CompiledLimits) -> Result<Raw, CompiledReject
                 all.push((target, code));
             }
             let letter = out.letter(&combos.shifts, all, limits)?;
+            step_letters.push((letter, out.targets.len() - letter.1 as usize));
             out.letters.push(letter);
         }
         out.letters.extend(rows.probes[done]);
