@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use super::compiled::{
     CompiledControlError, CompiledLimits, CompiledRejection, CompiledStream, build, explore,
-    minimise,
+    minimise, refine, refine_by_sets,
 };
 use super::tests::Rng;
 use super::{GroupedScratch, GroupedStream};
@@ -1787,6 +1787,54 @@ fn counted_states_without_a_match_ahead_are_dead() {
     s.chunk(&re, b"a");
     assert_eq!(s.parts().0, 1, "{s}");
     assert!(!s.finish(&re));
+}
+
+/// Cutting the byte classes by several sets at once gives the classes,
+/// numbered alike, that cutting them by one set at a time does: from any
+/// first partition, whatever the sets, their order and their repetitions.
+#[test]
+fn refining_by_sets_agrees_with_one_set_at_a_time() {
+    let mut rng = Rng(0x3c6e_f372_fe94_f82b);
+    for round in 0..500 {
+        // A first partition, as the previous-byte classes give one.
+        let (mut first, mut classes) = ([0u16; 256], 1);
+        let (parts, seed) = (rng.below(4) as u64 + 1, rng.next());
+        refine(&mut first, &mut classes, |b| {
+            ((u64::from(b).wrapping_mul(seed) >> 32) % parts) as u32
+        });
+        let mut sets: Vec<[u64; 4]> = vec![[0; 4], [u64::MAX; 4]];
+        for _ in 0..rng.below(12) {
+            let mut set = [0u64; 4];
+            match rng.below(4) {
+                0 => set[rng.below(4)] |= 1 << rng.below(64),
+                1 => {
+                    let (lo, hi) = (rng.below(256), rng.below(256));
+                    for b in lo.min(hi)..=lo.max(hi) {
+                        set[b / 64] |= 1 << (b % 64);
+                    }
+                }
+                2 => set = std::array::from_fn(|_| rng.next() & rng.next() & rng.next()),
+                _ => set = std::array::from_fn(|_| rng.next()),
+            }
+            sets.push(set);
+            if rng.below(4) == 0 {
+                sets.push(set);
+            }
+        }
+        let (mut one, mut one_classes) = (first, classes);
+        for set in &sets {
+            refine(&mut one, &mut one_classes, |b| {
+                u32::from(set[usize::from(b) / 64] >> (b % 64) & 1 != 0)
+            });
+        }
+        let (mut all, mut all_classes) = (first, classes);
+        refine_by_sets(&mut all, &mut all_classes, &sets);
+        assert_eq!(
+            (all_classes, all),
+            (one_classes, one),
+            "round {round}: {sets:x?}"
+        );
+    }
 }
 
 /// The limits of a counted build at their exact values.
