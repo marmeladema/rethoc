@@ -54,8 +54,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use regex_syntax::hir::{self, HirKind};
 
-use ahash::HashMap;
-
 /// Global counter for assigning unique IDs to compiled regexes.
 static NEXT_REGEX_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -177,7 +175,9 @@ impl std::error::Error for Error {}
 
 /// A 256-entry boolean lookup table indicating which byte values belong
 mod classes;
-pub(crate) use classes::{ByteClass, ByteClassBits, ClassIdx, static_classes};
+pub(crate) use classes::{
+    ByteClass, ByteClassBits, ClassIdx, refine, refine_by_sets, static_classes,
+};
 
 /// Index into the byte-dispatch tables ([`Regex::byte_tables`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1980,10 +1980,16 @@ impl RegexBuilder {
 
     /// Compute byte equivalence classes for DFA transition table compression.
     ///
-    /// Two bytes are in the same class when, for every NFA consuming state,
-    /// they produce the same match outcome (both match to the same target,
-    /// or both fail).  Additionally, when deferred assertions are present,
-    /// bytes with different word-ness are always in different classes.
+    /// Two bytes are in the same class when nothing in the pattern tells
+    /// them apart: every consuming state accepts both or neither (a state
+    /// that accepts a byte always goes to the same place), every byte
+    /// table sends both to the same target, and they have the same
+    /// properties among those the pattern's assertions read (see
+    /// [`AssertKind::byte_props`]).  A DFA transition computed for one
+    /// byte is reused for every byte of its class, and that computation
+    /// evaluates assertions with the byte as their previous or next byte.
+    /// The classes are the fewest that do this, numbered by their lowest
+    /// byte.
     ///
     /// The purpose is to reduce the DFA transition table stride from 256 to
     /// the number of classes, shrinking each state row and allowing more
@@ -1992,6 +1998,14 @@ impl RegexBuilder {
     /// byte.  The win comes from keeping the table small enough to stay in
     /// L1/L2 cache when the DFA has many states.
     ///
+    /// Starting from one class, the classes are cut by each thing that
+    /// tells bytes apart, once: large patterns repeat the same few sets
+    /// (`\w`, `\s`, a letter in both cases) many times.  The single bytes
+    /// of `Byte` states are cut in one pass (one value per byte, the same
+    /// for all the bytes outside), and so are the case pairs of `ByteCI`
+    /// states; the other sets once per distinct set, the byte tables once
+    /// per table.  A wildcard accepts every byte and cuts nothing.
+    ///
     /// Returns `(mapping, num_classes)` where `mapping[byte]` is the class
     /// index for that byte and `num_classes` is the total count.
     fn compute_byte_classes(
@@ -1999,142 +2013,86 @@ impl RegexBuilder {
         classes: &[ByteClassBits],
         byte_tables: &[ByteMap],
     ) -> ([u8; 256], usize) {
-        // For each byte, build a signature: a compact key that captures
-        // its behavior across all consuming states and all assertions.
-        // Bytes with identical signatures are placed in the same
-        // equivalence class.
-        //
-        // First element: the byte's properties that some assertion of
-        // the pattern reads (see `AssertKind::byte_props`).  A DFA
-        // transition computed for one byte is reused for every byte of
-        // its class, and that computation evaluates assertions with the
-        // byte as their previous or next byte.
-        //
-        // Signature element per consuming state:
-        //   0            → byte does not match this state
-        //   1 + out.idx  → byte matches, transitions to `out`
-        //   (for ByteTable: 1 + table_target.idx, or 0 if NONE)
+        const OUTSIDE: u32 = u32::MAX;
+        let bit = |bits: &mut [u64; 4], b: u8| bits[b as usize / 64] |= 1 << (b % 64);
+        let has = |bits: &[u64; 4], b: u8| bits[b as usize / 64] >> (b % 64) & 1 != 0;
 
-        // The byte properties read by the pattern's assertions.
-        let assert_props = states.iter().fold(ByteProps::NONE, |props, s| match s {
-            State::Assert { kind, .. } => props.union(kind.byte_props()),
-            _ => props,
-        });
-
-        // Collect consuming state indices.
-        let consuming: Vec<usize> = states
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| match s {
-                State::Byte { .. }
-                | State::ByteCI { .. }
-                | State::Wildcard { .. }
-                | State::ByteClassStatic { .. }
-                | State::ByteClassCustom { .. }
-                | State::ByteTable { .. } => Some(i),
-                _ => None,
-            })
-            .collect();
-
-        // Build signature for each byte.
-        // To keep things efficient, we hash signatures on the fly.
-        let mut class_map: HashMap<Vec<u32>, u8> = HashMap::default();
-        let mut mapping = [0u8; 256];
-
-        for b in 0..=255u8 {
-            let mut sig: Vec<u32> = Vec::with_capacity(consuming.len() + 1);
-
-            sig.push(u32::from(ByteProps::of(b).intersection(assert_props).0));
-
-            for &si in &consuming {
-                let action = match states[si] {
-                    State::Byte {
-                        byte,
-                        out,
-                        out_exit,
-                    } => {
-                        if b == byte {
-                            // Push (out, out_exit) pair to differentiate
-                            // states with different exit targets.
-                            sig.push(1 + out.0);
-                            sig.push(out_exit.0);
-                        } else {
-                            sig.push(0);
-                            sig.push(0);
-                        }
-                        continue;
+        let mut assert_props = ByteProps::NONE;
+        let mut singles = [0u64; 4];
+        let mut pairs = [0u64; 4];
+        let mut statics: Vec<*const [bool; 256]> = Vec::new();
+        let mut custom_seen = vec![false; classes.len()];
+        let mut tables_seen = vec![false; byte_tables.len()];
+        let mut sets: Vec<[u64; 4]> = Vec::new();
+        for state in states {
+            match *state {
+                State::Assert { kind, .. } => assert_props = assert_props.union(kind.byte_props()),
+                State::Byte { byte, .. } => bit(&mut singles, byte),
+                // A lower-case ASCII letter (`byte_match_ci`), and its
+                // upper case.
+                State::ByteCI { byte, .. } => {
+                    debug_assert!(byte.is_ascii_lowercase());
+                    bit(&mut pairs, byte);
+                    bit(&mut pairs, byte & !0x20);
+                }
+                State::ByteClassStatic { table, .. } => {
+                    if !statics.contains(&std::ptr::from_ref(table)) {
+                        statics.push(table);
+                        sets.push(ByteClassBits::from_bools(table).0);
                     }
-                    State::ByteCI {
-                        byte,
-                        out,
-                        out_exit,
-                    } => {
-                        if byte_match_ci(b, byte) {
-                            sig.push(1 + out.0);
-                            sig.push(out_exit.0);
-                        } else {
-                            sig.push(0);
-                            sig.push(0);
-                        }
-                        continue;
+                }
+                State::ByteClassCustom { class, .. } => {
+                    if !std::mem::replace(&mut custom_seen[class.idx()], true) {
+                        sets.push(classes[class.idx()].0);
                     }
-                    State::Wildcard { out, out_exit } => {
-                        // Wildcard always matches.
-                        sig.push(1 + out.0);
-                        sig.push(out_exit.0);
-                        continue;
-                    }
-                    State::ByteClassStatic {
-                        table,
-                        out,
-                        out_exit,
-                    } => {
-                        if table[b as usize] {
-                            sig.push(1 + out.0);
-                            sig.push(out_exit.0);
-                        } else {
-                            sig.push(0);
-                            sig.push(0);
-                        }
-                        continue;
-                    }
-                    State::ByteClassCustom {
-                        class,
-                        out,
-                        out_exit,
-                    } => {
-                        if classes[class.idx()].contains(b) {
-                            sig.push(1 + out.0);
-                            sig.push(out_exit.0);
-                        } else {
-                            sig.push(0);
-                            sig.push(0);
-                        }
-                        continue;
-                    }
-                    State::ByteTable { table } => {
-                        let t = byte_tables[table][b];
-                        if t != StateIdx::NONE { 1 + t.0 } else { 0 }
-                    }
-                    _ => 0,
-                };
-                sig.push(action);
-            }
-
-            if let Some(&class) = class_map.get(&sig) {
-                mapping[b as usize] = class;
-            } else {
-                // One class per distinct signature, and one signature per
-                // byte: at most 256 classes, numbered 0..=255.  The count
-                // itself can be 256 (every byte in a class of its own),
-                // which does not fit a `u8`.
-                let class = u8::try_from(class_map.len()).expect("at most 256 byte classes");
-                class_map.insert(sig, class);
-                mapping[b as usize] = class;
+                }
+                State::ByteTable { table } => tables_seen[table.idx()] = true,
+                // Every byte alike, or no byte read.  Named one by one: a
+                // new state that reads bytes must be added above.
+                State::Wildcard { .. }
+                | State::Split { .. }
+                | State::CounterInstance { .. }
+                | State::CounterIncrement { .. }
+                | State::Match => {}
             }
         }
 
-        (mapping, class_map.len())
+        let mut class_of = [0u16; 256];
+        let mut n = 1;
+        if assert_props != ByteProps::NONE {
+            refine(&mut class_of, &mut n, |b| {
+                u32::from(ByteProps::of(b).intersection(assert_props).0)
+            });
+        }
+        // Disjoint singletons, and disjoint pairs: one value for each.
+        if singles != [0; 4] {
+            refine(&mut class_of, &mut n, |b| {
+                if has(&singles, b) {
+                    u32::from(b)
+                } else {
+                    OUTSIDE
+                }
+            });
+        }
+        if pairs != [0; 4] {
+            refine(&mut class_of, &mut n, |b| {
+                if has(&pairs, b) {
+                    u32::from(b | 0x20)
+                } else {
+                    OUTSIDE
+                }
+            });
+        }
+        for (t, _) in tables_seen.iter().enumerate().filter(|&(_, &seen)| seen) {
+            refine(&mut class_of, &mut n, |b| byte_tables[t][b].0);
+        }
+        sets.sort_unstable();
+        sets.dedup();
+        refine_by_sets(&mut class_of, &mut n, &sets);
+        // At most 256 classes, numbered 0..=255; the count itself can be
+        // 256 (every byte in a class of its own), which does not fit a
+        // `u8`.
+        (class_of.map(|c| c as u8), n)
     }
 
     /// Recursively lower a `regex-syntax` HIR node into a postfix sequence
@@ -5088,6 +5046,243 @@ impl<'a> NfaMatcher<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
+
+    // -----------------------------------------------------------------------
+    // Byte equivalence classes
+    // -----------------------------------------------------------------------
+
+    /// Check byte classes against their definition
+    /// (`compute_byte_classes`) for the pattern made of `states`: two bytes
+    /// share a class exactly when nothing in `states` tells them apart,
+    /// and the classes are numbered by their lowest byte.  Returns the
+    /// kinds of states that tell bytes apart.
+    fn check_classes(
+        states: &[State],
+        classes: &[ByteClassBits],
+        byte_tables: &[ByteMap],
+        (class_of, count): ([u8; 256], usize),
+        what: &str,
+    ) -> BTreeSet<&'static str> {
+        let props = states.iter().fold(ByteProps::NONE, |props, s| match s {
+            State::Assert { kind, .. } => props.union(kind.byte_props()),
+            _ => props,
+        });
+        let mut kinds = BTreeSet::new();
+        if props != ByteProps::NONE {
+            kinds.insert("assert");
+        }
+        // Whether something in the pattern tells `a` and `b` apart.  Every
+        // state is named: a new one that reads bytes must be added here.
+        let apart = |a: u8, b: u8| {
+            ByteProps::of(a).intersection(props) != ByteProps::of(b).intersection(props)
+                || states.iter().any(|s| match *s {
+                    State::Byte { byte, .. } => (a == byte) != (b == byte),
+                    State::ByteCI { byte, .. } => byte_match_ci(a, byte) != byte_match_ci(b, byte),
+                    State::ByteClassStatic { table, .. } => table[a as usize] != table[b as usize],
+                    State::ByteClassCustom { class, .. } => {
+                        let class = &classes[class.idx()];
+                        class.contains(a) != class.contains(b)
+                    }
+                    State::ByteTable { table } => byte_tables[table][a] != byte_tables[table][b],
+                    State::Wildcard { .. }
+                    | State::Split { .. }
+                    | State::CounterInstance { .. }
+                    | State::CounterIncrement { .. }
+                    | State::Assert { .. }
+                    | State::Match => false,
+                })
+        };
+        for state in states {
+            kinds.insert(match state {
+                State::Byte { .. } => "byte",
+                State::ByteCI { .. } => "case pair",
+                State::ByteClassStatic { .. } => "static class",
+                State::ByteClassCustom { .. } => "custom class",
+                State::ByteTable { .. } => "table",
+                State::Wildcard { .. }
+                | State::Split { .. }
+                | State::CounterInstance { .. }
+                | State::CounterIncrement { .. }
+                | State::Assert { .. }
+                | State::Match => continue,
+            });
+        }
+        // Numbered by lowest byte: the lowest byte of each class.
+        let mut lowest: Vec<u8> = Vec::new();
+        for b in 0..=255u8 {
+            let class = class_of[b as usize] as usize;
+            assert!(
+                class <= lowest.len(),
+                "{what}: class {class} of {b:#04x} out of order"
+            );
+            if class == lowest.len() {
+                lowest.push(b);
+            }
+        }
+        assert_eq!(lowest.len(), count, "{what}: class count");
+        // Telling apart is comparing features, so agreeing with the lowest
+        // byte of its class is agreeing with every byte of it.
+        for b in 0..=255u8 {
+            let low = lowest[class_of[b as usize] as usize];
+            assert!(
+                !apart(b, low),
+                "{what}: {b:#04x} and {low:#04x} share a class"
+            );
+        }
+        for (i, &x) in lowest.iter().enumerate() {
+            for &y in &lowest[i + 1..] {
+                assert!(
+                    apart(x, y),
+                    "{what}: {x:#04x} and {y:#04x} could share a class"
+                );
+            }
+        }
+        kinds
+    }
+
+    /// The configurations the checking commands compile a pattern in,
+    /// byte classes always on.
+    fn byte_class_configs() -> impl Iterator<Item = (String, RegexConfig)> {
+        [(true, true), (false, true), (false, false)]
+            .map(|(unroll, merge)| {
+                let config = RegexConfig {
+                    byte_class_min_states: 0,
+                    max_unroll_states: if unroll { DEFAULT_MAX_UNROLL_STATES } else { 0 },
+                    merge_repetitions: merge,
+                    ..Default::default()
+                };
+                (format!("unroll={unroll} merge={merge}"), config)
+            })
+            .into_iter()
+    }
+
+    /// Check the byte classes of `pattern` in every configuration it
+    /// compiles in.  Returns the kinds of states that tell bytes apart and
+    /// the most classes, or `None` when no configuration compiles it.
+    fn check_byte_classes_of(pattern: &str) -> Option<(BTreeSet<&'static str>, usize)> {
+        let (mut kinds, mut most, mut compiled) = (BTreeSet::new(), 0, false);
+        for (label, config) in byte_class_configs() {
+            let Ok(re) = Regex::with_config(pattern, config) else {
+                continue;
+            };
+            compiled = true;
+            let classes = (re.byte_classes, re.num_byte_classes);
+            let what = format!("`{pattern}` {label}");
+            kinds.extend(check_classes(
+                &re.states,
+                &re.classes,
+                &re.byte_tables,
+                classes,
+                &what,
+            ));
+            most = most.max(re.num_byte_classes);
+        }
+        compiled.then_some((kinds, most))
+    }
+
+    #[test]
+    fn byte_classes_are_the_fewest_that_keep_bytes_apart() {
+        // A class cut off each byte by nested ranges: 256 classes.
+        let nested: String = (0..=0xfeu32)
+            .map(|b| format!(r"[\x00-\x{b:02x}]"))
+            .collect();
+        let nested = format!("(?-u:{nested})");
+        let (mut kinds, mut most) = (BTreeSet::new(), 0);
+        for pattern in [
+            "",
+            "foo[0-9]+",
+            "(?i)foo|bar",
+            r"\bword\b|(?m:^)line$|\r\n",
+            // What `(?m:^)` and `$` read of `\n`, and CRLF mode of `\r`,
+            // with no literal `\r` or `\n` to cut them off.
+            "(?m)^x$",
+            "(?mR)^x$",
+            r"\w+\s\d{3,5}",
+            "(?s).a",
+            "[^a-z]x|[a-cx-z]+",
+            "é|ü|€|\\xff",
+            "abc|bcd|cde|def|efg|fgh|ghi|hij",
+            "(?i)[a-f]{2,4}q|z{3}",
+            &nested,
+        ] {
+            let (k, m) = check_byte_classes_of(pattern)
+                .unwrap_or_else(|| panic!("`{pattern}` does not compile"));
+            kinds.extend(k);
+            most = most.max(m);
+        }
+        assert_eq!(most, 256, "every byte in a class of its own");
+        for seed in 0u64..2_000 {
+            let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let data: Vec<u8> = (0..256)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x as u8
+                })
+                .collect();
+            let (pattern, _) =
+                crate::fuzz_gen::generate_pattern(&mut crate::fuzz_gen::FuzzRng::new(&data));
+            // A generated pattern may be rejected in every configuration.
+            if let Some((k, _)) = check_byte_classes_of(&pattern) {
+                kinds.extend(k);
+            }
+        }
+        // Every way of telling bytes apart was met.
+        let all = [
+            "assert",
+            "byte",
+            "case pair",
+            "custom class",
+            "static class",
+            "table",
+        ];
+        assert_eq!(kinds, all.into_iter().collect());
+    }
+
+    /// The byte tables cut the classes by themselves: building them
+    /// leaves the `Byte` states of the branches they replace in the NFA,
+    /// unreachable, and those cut the same bytes apart.  Here the classes
+    /// are computed from the tables alone.
+    #[test]
+    fn byte_classes_keep_apart_what_byte_tables_send_apart() {
+        for pattern in [
+            "abc|bcd|cde|def|efg|fgh|ghi|hij",
+            "select|update|delete|insert|drop",
+            r"ab\d|cd\w|ef\s|gh[xyz]",
+        ] {
+            for (label, config) in byte_class_configs() {
+                let re = Regex::with_config(pattern, config).expect("compiles");
+                let tables: Vec<State> = re
+                    .states
+                    .iter()
+                    .filter(|s| matches!(s, State::ByteTable { .. }))
+                    .copied()
+                    .collect();
+                assert!(!tables.is_empty(), "`{pattern}` {label}: a byte table");
+                let classes =
+                    RegexBuilder::compute_byte_classes(&tables, &re.classes, &re.byte_tables);
+                // A table sends at least three bytes to three places, and
+                // the others nowhere.
+                assert!(classes.1 >= 4, "`{pattern}` {label}: {} classes", classes.1);
+                let what = format!("`{pattern}` {label}, tables only");
+                check_classes(&tables, &re.classes, &re.byte_tables, classes, &what);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "every corpus pattern in three configurations: seconds in release"]
+    fn byte_classes_are_the_fewest_on_the_corpora() {
+        for name in ["owasp-crs", "et-open", "snort-community"] {
+            for pattern in crate::test_corpus::corpus_patterns(name) {
+                // Some are rejected in every configuration.
+                check_byte_classes_of(&pattern);
+            }
+        }
+    }
+
     // -----------------------------------------------------------------------
     // CounterCtx + CounterPool unit tests
     // -----------------------------------------------------------------------

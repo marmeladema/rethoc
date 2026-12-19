@@ -72,7 +72,9 @@ use super::{GroupedNfaPlan, Op, Scope, Succ};
 use crate::memclass::{MemclassTable, memclass, memclass_inv};
 use crate::memclass_pair::{MemclassPairTable, memclass_pair};
 use crate::memrange::{memrange, memrange_inv, memrange_pair};
-use crate::{AssertEval, AssertKind, ByteClassBits, ByteMap, Regex, State, StateIdx};
+use crate::{
+    AssertEval, AssertKind, ByteClassBits, ByteMap, Regex, State, StateIdx, refine, refine_by_sets,
+};
 
 /// A scan needs at least this many bytes ahead.
 const SCAN_MIN: usize = 16;
@@ -1323,62 +1325,6 @@ fn ones(bits: &[u64]) -> impl Iterator<Item = u32> + '_ {
             })
         })
     })
-}
-
-/// Split the classes of `class_of` by `value`: two bytes stay together
-/// when they were together and have the same value.  Classes are numbered
-/// by their lowest byte.
-pub(super) fn refine(class_of: &mut [u16; 256], classes: &mut usize, value: impl Fn(u8) -> u32) {
-    const NONE: u16 = u16::MAX;
-    // The new classes cut from each old one, chained: `(value, next)`,
-    // indexed by new class.  An old class is rarely cut in more than two.
-    let mut head = [NONE; 256];
-    let mut cut: [(u32, u16); 256] = [(0, NONE); 256];
-    let mut n = 0u16;
-    for b in 0..=255u8 {
-        let (old, v) = (class_of[b as usize] as usize, value(b));
-        let mut id = head[old];
-        while id != NONE && cut[id as usize].0 != v {
-            id = cut[id as usize].1;
-        }
-        if id == NONE {
-            id = n;
-            cut[n as usize] = (v, head[old]);
-            head[old] = n;
-            n += 1;
-        }
-        class_of[b as usize] = id;
-    }
-    *classes = n as usize;
-}
-
-/// [`refine`] by each of `sets` (bitmaps of bytes): two bytes stay
-/// together when they were together and every set has both or neither.
-/// The classes are numbered by their lowest byte, as `refine` numbers
-/// them, so the result does not depend on the order of the sets.
-pub(super) fn refine_by_sets(class_of: &mut [u16; 256], classes: &mut usize, sets: &[[u64; 4]]) {
-    let mut parts = vec![[0u64; 4]; *classes];
-    for (b, &c) in class_of.iter().enumerate() {
-        set(&mut parts[c as usize], b as u32);
-    }
-    for s in sets {
-        // A part cut off lies on one side of `s`: the range stops before.
-        for i in 0..parts.len() {
-            let inside: [u64; 4] = std::array::from_fn(|w| parts[i][w] & s[w]);
-            let outside: [u64; 4] = std::array::from_fn(|w| parts[i][w] & !s[w]);
-            if inside != [0; 4] && outside != [0; 4] {
-                parts[i] = inside;
-                parts.push(outside);
-            }
-        }
-    }
-    parts.sort_unstable_by_key(|part| ones(part).next().expect("a class has a byte"));
-    for (id, part) in parts.iter().enumerate() {
-        for b in ones(part) {
-            class_of[b as usize] = id as u16;
-        }
-    }
-    *classes = parts.len();
 }
 
 /// Tables of [`says_after`]: at least one per assertion kind.

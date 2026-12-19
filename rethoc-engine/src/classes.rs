@@ -12,6 +12,10 @@
 //! The [`ClassIdx`] newtype indexes into `Regex::classes` (a
 //! `Box<[ByteClassBits]>`) for custom classes only — wildcard and
 //! predefined classes are stored directly on the NFA state.
+//!
+//! [`refine`] and [`refine_by_sets`] partition the 256 bytes: the byte
+//! equivalence classes of the DFA tiers and of compiled control are cut
+//! with them.
 
 use std::ops::Index;
 
@@ -366,9 +370,125 @@ impl ClassIdx {
     }
 }
 
+/// Split the classes of `class_of` by `value`: two bytes stay together
+/// when they were together and have the same value.  Classes are numbered
+/// by their lowest byte.
+pub(crate) fn refine(class_of: &mut [u16; 256], classes: &mut usize, value: impl Fn(u8) -> u32) {
+    const NONE: u16 = u16::MAX;
+    // The new classes cut from each old one, chained: `(value, next)`,
+    // indexed by new class.  An old class is rarely cut in more than two.
+    let mut head = [NONE; 256];
+    let mut cut: [(u32, u16); 256] = [(0, NONE); 256];
+    let mut n = 0u16;
+    for b in 0..=255u8 {
+        let (old, v) = (class_of[b as usize] as usize, value(b));
+        let mut id = head[old];
+        while id != NONE && cut[id as usize].0 != v {
+            id = cut[id as usize].1;
+        }
+        if id == NONE {
+            id = n;
+            cut[n as usize] = (v, head[old]);
+            head[old] = n;
+            n += 1;
+        }
+        class_of[b as usize] = id;
+    }
+    *classes = n as usize;
+}
+
+/// [`refine`] by each of `sets` (bitmaps of bytes): two bytes stay
+/// together when they were together and every set has both or neither.
+/// The classes are numbered by their lowest byte, as `refine` numbers
+/// them, so the result does not depend on the order of the sets.
+pub(crate) fn refine_by_sets(class_of: &mut [u16; 256], classes: &mut usize, sets: &[[u64; 4]]) {
+    let mut parts = vec![[0u64; 4]; *classes];
+    for (b, &c) in class_of.iter().enumerate() {
+        parts[c as usize][b / 64] |= 1 << (b % 64);
+    }
+    for s in sets {
+        // A part cut off lies on one side of `s`: the range stops before.
+        for i in 0..parts.len() {
+            let inside: [u64; 4] = std::array::from_fn(|w| parts[i][w] & s[w]);
+            let outside: [u64; 4] = std::array::from_fn(|w| parts[i][w] & !s[w]);
+            if inside != [0; 4] && outside != [0; 4] {
+                parts[i] = inside;
+                parts.push(outside);
+            }
+        }
+    }
+    let lowest = |part: &[u64; 4]| {
+        let w = part
+            .iter()
+            .position(|&w| w != 0)
+            .expect("a class has a byte");
+        w as u32 * 64 + part[w].trailing_zeros()
+    };
+    parts.sort_unstable_by_key(lowest);
+    for (id, part) in parts.iter().enumerate() {
+        for (w, &word) in part.iter().enumerate() {
+            let mut word = word;
+            while word != 0 {
+                class_of[w * 64 + word.trailing_zeros() as usize] = id as u16;
+                word &= word - 1;
+            }
+        }
+    }
+    *classes = parts.len();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::grouped_nfa::tests::Rng;
+
+    /// Cutting the byte classes by several sets at once gives the classes,
+    /// numbered alike, that cutting them by one set at a time does: from any
+    /// first partition, whatever the sets, their order and their repetitions.
+    #[test]
+    fn refining_by_sets_agrees_with_one_set_at_a_time() {
+        let mut rng = Rng(0x3c6e_f372_fe94_f82b);
+        for round in 0..500 {
+            // A first partition, as the previous-byte classes give one.
+            let (mut first, mut classes) = ([0u16; 256], 1);
+            let (parts, seed) = (rng.below(4) as u64 + 1, rng.next());
+            refine(&mut first, &mut classes, |b| {
+                ((u64::from(b).wrapping_mul(seed) >> 32) % parts) as u32
+            });
+            let mut sets: Vec<[u64; 4]> = vec![[0; 4], [u64::MAX; 4]];
+            for _ in 0..rng.below(12) {
+                let mut set = [0u64; 4];
+                match rng.below(4) {
+                    0 => set[rng.below(4)] |= 1 << rng.below(64),
+                    1 => {
+                        let (lo, hi) = (rng.below(256), rng.below(256));
+                        for b in lo.min(hi)..=lo.max(hi) {
+                            set[b / 64] |= 1 << (b % 64);
+                        }
+                    }
+                    2 => set = std::array::from_fn(|_| rng.next() & rng.next() & rng.next()),
+                    _ => set = std::array::from_fn(|_| rng.next()),
+                }
+                sets.push(set);
+                if rng.below(4) == 0 {
+                    sets.push(set);
+                }
+            }
+            let (mut one, mut one_classes) = (first, classes);
+            for set in &sets {
+                refine(&mut one, &mut one_classes, |b| {
+                    u32::from(set[usize::from(b) / 64] >> (b % 64) & 1 != 0)
+                });
+            }
+            let (mut all, mut all_classes) = (first, classes);
+            refine_by_sets(&mut all, &mut all_classes, &sets);
+            assert_eq!(
+                (all_classes, all),
+                (one_classes, one),
+                "round {round}: {sets:x?}"
+            );
+        }
+    }
 
     // ── ByteClassBits: bit manipulation ──
 
