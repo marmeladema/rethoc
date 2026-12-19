@@ -1895,6 +1895,24 @@ fn counted_limits_are_exact() {
     assert!(work > 40_000, "{work}");
 }
 
+/// The work limit is exact too where the build ends on classes that read
+/// what an earlier class of their state read, and take its letter.
+#[test]
+fn counted_work_limit_is_exact_on_shared_letters() {
+    let re = compile_with("^y{9}b|[yz]{2,5}a", counters());
+    let work = build_with(&re, &CompiledLimits::DEFAULT)
+        .expect("admitted")
+        .work();
+    let limits = CompiledLimits {
+        max_work: work - 1,
+        ..CompiledLimits::DEFAULT
+    };
+    assert_eq!(
+        build_with(&re, &limits).map(|p| p.states()),
+        Err(CompiledRejection::TooMuchWork { limit: work - 1 })
+    );
+}
+
 /// A step with many classes and many combinations stops at the work
 /// limit within the step, not after it: the build is rejected soon after
 /// the limit is passed.
