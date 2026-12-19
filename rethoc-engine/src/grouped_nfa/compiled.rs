@@ -128,9 +128,9 @@ pub(crate) struct CompiledLimits {
     /// Raw states explored before minimisation.
     pub(crate) max_raw_states: usize,
     /// Entries of the raw table (raw states times byte classes): bounds
-    /// the transient memory of the construction, at its peak about 16
+    /// the transient memory of the construction, at its peak about 12
     /// bytes an entry for minimisation (the table, its inverse and the
-    /// offsets of the inverse, twice) beside the explored sets.
+    /// offsets of the inverse) beside the explored sets.
     pub(crate) max_raw_entries: usize,
     /// Work of the exploration, which bounds its time: nodes visited by
     /// the closures, consumers fired, and bitmap words scanned.  It also
@@ -2380,22 +2380,26 @@ pub(crate) fn minimise_from(
 ) -> (Vec<u32>, usize) {
     let n = initial.len();
     debug_assert_eq!(next.len(), n * stride);
-    // Predecessors of each state on each class, `[state * stride + class]`.
+    // Predecessors of each state on each class, `[state * stride + class]`,
+    // in increasing order: the ends of the lists counted first, then each
+    // list filled from its end, the states taken from the last.
     let mut pred_off = vec![0u32; n * stride + 1];
-    for (i, &t) in next.iter().enumerate() {
-        pred_off[t as usize * stride + i % stride + 1] += 1;
+    for s in 0..n {
+        for (c, &t) in next[s * stride..(s + 1) * stride].iter().enumerate() {
+            pred_off[t as usize * stride + c] += 1;
+        }
     }
     for i in 0..n * stride {
         pred_off[i + 1] += pred_off[i];
     }
     let mut preds = vec![0u32; n * stride];
-    let mut fill = pred_off.clone();
-    for (i, &t) in next.iter().enumerate() {
-        let at = &mut fill[t as usize * stride + i % stride];
-        preds[*at as usize] = (i / stride) as u32;
-        *at += 1;
+    for s in (0..n).rev() {
+        for (c, &t) in next[s * stride..(s + 1) * stride].iter().enumerate() {
+            let at = &mut pred_off[t as usize * stride + c];
+            *at -= 1;
+            preds[*at as usize] = s as u32;
+        }
     }
-    drop(fill);
 
     // The partition: the states of block `b` are `elems[first[b]..end[b]]`,
     // those marked in the current round first.  At first a block per kind

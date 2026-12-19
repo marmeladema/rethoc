@@ -309,7 +309,7 @@ Deterministic limits, not time:
 | Limit | Default to start with | Basis |
 |---|---|---|
 | Raw control states explored | 16,384 | CRS curve below; Hyperscan's DFA threshold is the same value |
-| Raw table entries (raw states × byte classes) | 2^21 | Bounds the construction's transient memory, about 16 bytes an entry at the peak of minimisation (raw table, its inverse and offsets), beside the explored sets; never the binding limit on CRS |
+| Raw table entries (raw states × byte classes) | 2^21 | Bounds the construction's transient memory, about 12 bytes an entry at the peak of minimisation (raw table, its inverse and offsets), beside the explored sets; never the binding limit on CRS |
 | Exploration work (nodes closed, consumers fired, words scanned; with counted scopes also 48 a combination, plus its set and code) | 2^25 | Bounds build time: 0.2 to 0.4 s when reached. Counter-free, 12 times the largest admitted CRS build; with counters it is the binding limit for 3 to 6 CRS patterns |
 | Final control states | 65,535 (`u16` id) | |
 | Table bytes | 4 MiB | states × classes × entry size, plus actions |
