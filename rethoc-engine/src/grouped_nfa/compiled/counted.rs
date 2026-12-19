@@ -51,7 +51,7 @@
 //! stream looks for the next byte of the other classes, no further than
 //! the count allows, and adds the distance to the count.
 
-use std::collections::{HashMap, HashSet};
+use ahash::{AHashMap as HashMap, AHashSet as HashSet};
 
 use super::super::exact::increment;
 use super::super::{Increment, Op, Row, Scope, Succ};
