@@ -2205,7 +2205,11 @@ impl RawRows {
                 });
             }
             self.pending.extend(&self.closure);
-            let is_final = ex.close(set, ex.at_end[p], &mut self.closure);
+            // Where the end of input passes what an unknown byte passes
+            // (no assertion tells them apart), its closure is the one
+            // above, which did not match.
+            let is_final =
+                ex.at_end[p] != ex.unknown[p] && ex.close(set, ex.at_end[p], &mut self.closure);
             self.finals.push(is_final);
             self.set_of.push(i as u32);
             row as u32
