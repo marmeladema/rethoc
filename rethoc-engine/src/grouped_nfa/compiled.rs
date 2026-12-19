@@ -2266,6 +2266,12 @@ pub(crate) fn explore(
     let mut steps = Interner::new(a + 2);
     let mut step_rows: Vec<u32> = Vec::new();
     let mut step = vec![0u64; a + 2];
+    // A class that no consumer of the closure accepts leads to the empty
+    // set, whatever the state: its successor depends on the class of its
+    // byte as the previous byte only, and is kept for the whole
+    // exploration (most classes of a small plan are such).
+    const UNSEEN: u32 = u32::MAX;
+    let mut empty_rows = vec![UNSEEN; ex.prev_reps.len()];
     let mut done = 0;
     while done < rows.set_of.len() {
         raw.copy_from_slice(rows.sets.get(rows.set_of[done] as usize));
@@ -2292,27 +2298,39 @@ pub(crate) fn explore(
             } else {
                 let closure = &closures[m * a..(m + 1) * a];
                 let accept = &ex.accept[c * a..(c + 1) * a];
-                let mut tabled = false;
+                let (mut fired, mut tabled) = (false, false);
                 for (w, (&live, &acc)) in closure.iter().zip(accept).enumerate() {
                     step[w] = live & acc;
+                    fired |= step[w] != 0;
                     tabled |= step[w] & ex.tables[w] != 0;
                 }
-                let prev = u64::from(ex.prev_class[ex.reps[c] as usize]);
-                step[a] = prev;
-                step[a + 1] = if tabled { ex.table_class[c] } else { u64::MAX };
-                ex.work.set(ex.work.get() + (a + 2) as u64);
-                match steps.intern(&step) {
-                    (i, false) => step_rows[i],
-                    (_, true) => {
+                let prev = ex.prev_class[ex.reps[c] as usize];
+                ex.work.set(ex.work.get() + a as u64);
+                if !fired {
+                    let row = &mut empty_rows[usize::from(prev)];
+                    if *row == UNSEEN {
                         key.fill(0);
-                        ex.consume(closure, c, &mut key[..a]);
-                        if let Some(sim) = &sim {
-                            sim.prune(&ex, &mut key[..a], &mut seen);
+                        key[a] = u64::from(prev);
+                        *row = rows.row(&ex, &key, limits)?;
+                    }
+                    *row
+                } else {
+                    step[a] = u64::from(prev);
+                    step[a + 1] = if tabled { ex.table_class[c] } else { u64::MAX };
+                    ex.work.set(ex.work.get() + 2);
+                    match steps.intern(&step) {
+                        (i, false) => step_rows[i],
+                        (_, true) => {
+                            key.fill(0);
+                            ex.consume(closure, c, &mut key[..a]);
+                            if let Some(sim) = &sim {
+                                sim.prune(&ex, &mut key[..a], &mut seen);
+                            }
+                            key[a] = u64::from(prev);
+                            let row = rows.row(&ex, &key, limits)?;
+                            step_rows.push(row);
+                            row
                         }
-                        key[a] = prev;
-                        let row = rows.row(&ex, &key, limits)?;
-                        step_rows.push(row);
-                        row
                     }
                 }
             };
