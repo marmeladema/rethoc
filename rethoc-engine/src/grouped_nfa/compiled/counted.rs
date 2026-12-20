@@ -964,13 +964,12 @@ impl<'e, 'a> Sym<'e, 'a> {
         ex.work.set(ex.work.get() + work);
     }
 
-    /// The assignments that make the registers of `next` from those before
-    /// the step: for each register that is not just kept, its first word,
-    /// its words and its terms.  `conts[j]` is the first word of what
-    /// shift `j` lets continue.
-    fn code(&self, conts: &[u32]) -> Vec<u32> {
+    /// Append to `code` the assignments that make the registers of `next`
+    /// from those before the step: for each register that is not just
+    /// kept, its first word, its words and its terms.  `conts[j]` is the
+    /// first word of what shift `j` lets continue.
+    fn code(&self, conts: &[u32], code: &mut Vec<u32>) {
         let nodes = &self.ex.plan.nodes;
-        let mut code = Vec::new();
         for n in ones(&self.next) {
             let node = &nodes[n as usize];
             if node.scope == Scope::Outside {
@@ -991,7 +990,6 @@ impl<'e, 'a> Sym<'e, 'a> {
                 }
             }));
         }
-        code
     }
 }
 
@@ -1054,12 +1052,33 @@ impl Raw {
     }
 }
 
+/// The combinations of a letter as exploration finds them: the target row
+/// of each, and its assignments, those of the `i`th in `code` up to
+/// `ends[i]` (none when `ends` is empty).
+struct Found<'a> {
+    targets: &'a [u32],
+    code: &'a [u32],
+    ends: &'a [u32],
+}
+
+impl Found<'_> {
+    fn code(&self, i: usize) -> &[u32] {
+        if self.ends.is_empty() {
+            return &[];
+        }
+        let start = if i == 0 { 0 } else { self.ends[i - 1] };
+        &self.code[start as usize..self.ends[i] as usize]
+    }
+}
+
 /// The letters and operations as exploration finds them.
 struct Letters {
     letters: Vec<(u32, u32)>,
     targets: Vec<u32>,
     ops: Vec<OpSpec>,
     op_ids: HashMap<Vec<u32>, u32>,
+    /// Scratch of the key of an operation in `op_ids`.
+    key: Vec<u32>,
     /// Words of the operations kept, for the limit on the table.
     op_words: usize,
     /// The targets of the letters taken again (by a class that reads what
@@ -1070,29 +1089,31 @@ struct Letters {
 }
 
 impl Letters {
-    /// The letter of the shifts `shifts` whose combinations lead to
-    /// `combos` (a target row and assignments each).
+    /// The letter of the shifts `shifts` whose combinations are `found`.
     fn letter(
         &mut self,
         shifts: &[ShiftSpec],
-        combos: Vec<(u32, Vec<u32>)>,
+        found: &Found,
         limits: &CompiledLimits,
     ) -> Result<(u32, u32), CompiledRejection> {
         let at = self.targets.len() as u32;
-        let alike = combos.iter().all(|c| *c == combos[0]);
-        if alike && combos[0].1.is_empty() {
+        let first = (found.targets[0], found.code(0));
+        let alike = (1..found.targets.len()).all(|i| (found.targets[i], found.code(i)) == first);
+        if alike && first.1.is_empty() {
             // Whatever the shifts report: a plain transition.
-            self.targets.push(combos[0].0);
+            self.targets.push(first.0);
             return self.fits(limits).map(|()| (0, at));
         }
         // Alike, and no shift result is assigned: the shifts need not
         // run.
-        let (shifts, combos) = if alike && combos[0].1.iter().all(|t| t & CONT == 0) {
-            (&[][..], vec![combos[0].clone()])
+        let (shifts, combos) = if alike && first.1.iter().all(|t| t & CONT == 0) {
+            (&[][..], 1)
         } else {
-            (shifts, combos)
+            (shifts, found.targets.len())
         };
-        let mut key: Vec<u32> = vec![shifts.len() as u32];
+        let key = &mut self.key;
+        key.clear();
+        key.push(shifts.len() as u32);
         for s in shifts {
             let (kind, min, max) = match s.inc {
                 Increment::Finite { min, max } => (0, min, max),
@@ -1101,21 +1122,24 @@ impl Letters {
             key.extend([kind, min, max, s.words, s.srcs.len() as u32]);
             key.extend(&s.srcs);
         }
-        for (_, code) in &combos {
-            key.push(code.len() as u32);
-            key.extend(code);
+        for i in 0..combos {
+            key.push(found.code(i).len() as u32);
+            key.extend(found.code(i));
         }
-        let next = self.ops.len() as u32 + 1;
-        let words = key.len();
-        let op = *self.op_ids.entry(key).or_insert(next);
-        if op == next {
-            self.op_words += words;
-            self.ops.push(OpSpec {
-                shifts: shifts.to_vec(),
-                combos: combos.iter().map(|c| c.1.clone()).collect(),
-            });
-        }
-        self.targets.extend(combos.iter().map(|c| c.0));
+        let op = match self.op_ids.get(key.as_slice()) {
+            Some(&op) => op,
+            None => {
+                let op = self.ops.len() as u32 + 1;
+                self.op_ids.insert(key.clone(), op);
+                self.op_words += key.len();
+                self.ops.push(OpSpec {
+                    shifts: shifts.to_vec(),
+                    combos: (0..combos).map(|i| found.code(i).to_vec()).collect(),
+                });
+                op
+            }
+        };
+        self.targets.extend(&found.targets[..combos]);
         self.fits(limits).map(|()| (op, at))
     }
 
@@ -1357,6 +1381,8 @@ struct Rows {
     /// probe of these rows.
     set_of: Vec<u32>,
     probes: Vec<[(u32, u32); 2]>,
+    /// Scratch of the targets of a probe.
+    probe: Vec<u32>,
 }
 
 impl Rows {
@@ -1380,23 +1406,29 @@ impl Rows {
         let a = key.len() - 1;
         let (set, p) = (&key[..a], key[a] as usize);
         // The letter of a probe, and whether every combination matches.
-        let probe = |sym: &mut Sym, out: &mut Letters, pass: u64| {
+        let probe = |sym: &mut Sym, out: &mut Letters, targets: &mut Vec<u32>, pass: u64| {
             let (mut combos, mut matched) = Combos::first(sym, set, pass, limits)?;
-            let mut all = Vec::with_capacity(combos.total);
+            targets.clear();
             loop {
                 sym.note(&combos, matched);
-                all.push((u32::from(if matched { MATCH } else { DEAD }), Vec::new()));
+                targets.push(u32::from(if matched { MATCH } else { DEAD }));
                 within_work(sym.ex, limits)?;
                 match combos.next(sym, set, pass)? {
                     Some(m) => matched = m,
                     None => break,
                 }
             }
-            let always = all.iter().all(|c| c.0 == u32::from(MATCH));
-            out.letter(&combos.shifts, all, limits).map(|l| (l, always))
+            let always = targets.iter().all(|&t| t == u32::from(MATCH));
+            let found = Found {
+                targets,
+                code: &[],
+                ends: &[],
+            };
+            out.letter(&combos.shifts, &found, limits)
+                .map(|l| (l, always))
         };
         let (unknown, at_end) = (sym.ex.unknown[p], sym.ex.at_end[p]);
-        let (certain, always) = probe(sym, out, unknown)?;
+        let (certain, always) = probe(sym, out, &mut self.probe, unknown)?;
         let row = if always {
             // Matched whatever follows, whatever the registers hold.
             u32::from(MATCH)
@@ -1409,7 +1441,7 @@ impl Rows {
                 out.share(out.targets.len() - certain.1 as usize, limits)?;
                 certain
             } else {
-                probe(sym, out, at_end)?.0
+                probe(sym, out, &mut self.probe, at_end)?.0
             };
             let row = self.set_of.len() as u32 + 2;
             self.set_of.push(i as u32);
@@ -1630,6 +1662,7 @@ fn explore(ex: &Explorer, limits: &CompiledLimits) -> Result<Raw, CompiledReject
         targets: Vec::new(),
         ops: Vec::new(),
         op_ids: HashMap::new(),
+        key: Vec::new(),
         op_words: 0,
         shared: 0,
     };
@@ -1647,12 +1680,20 @@ fn explore(ex: &Explorer, limits: &CompiledLimits) -> Result<Raw, CompiledReject
         row_of: Vec::new(),
         set_of: Vec::new(),
         probes: Vec::new(),
+        probe: Vec::new(),
     };
 
     let mut key = vec![0u64; a + 1];
     let start = rows.row(&mut sym, &mut out, &key, limits)?;
     let mut raw = vec![0u64; a + 1];
-    let mut found: Vec<(Option<Vec<u64>>, Vec<u32>)> = Vec::new();
+    // The combinations of the letter being made: the set each leads to
+    // (`a + 1` words, none when it matches), the assignments of each, and
+    // the row of each.
+    let mut keys: Vec<u64> = Vec::new();
+    let mut matches: Vec<bool> = Vec::new();
+    let mut code: Vec<u32> = Vec::new();
+    let mut ends: Vec<u32> = Vec::new();
+    let mut targets: Vec<u32> = Vec::new();
     let mut closures = Closures::default();
     // The letters of the state being explored, by what consuming a class
     // reads: the mask's closures, the consumers among them that accept the
@@ -1692,10 +1733,14 @@ fn explore(ex: &Explorer, limits: &CompiledLimits) -> Result<Raw, CompiledReject
                 out.again(step_letters[s], limits)?;
                 continue;
             }
-            found.clear();
+            keys.clear();
+            matches.clear();
+            code.clear();
+            ends.clear();
             for i in closures.first[m]..closures.first[m] + combos.total {
+                let start = code.len();
                 if closures.matched[i] {
-                    found.push((None, Vec::new()));
+                    matches.push(true);
                 } else {
                     closures.restore(&mut sym, i);
                     sym.consume(c);
@@ -1704,24 +1749,36 @@ fn explore(ex: &Explorer, limits: &CompiledLimits) -> Result<Raw, CompiledReject
                         sim.prune(ex, &mut key[..a], &mut seen);
                     }
                     key[a] = u64::from(ex.prev_class[ex.reps[c] as usize]);
-                    found.push((Some(key.clone()), sym.code(&combos.conts)));
+                    keys.extend_from_slice(&key);
+                    matches.push(false);
+                    sym.code(&combos.conts, &mut code);
                 }
+                ends.push(code.len() as u32);
                 // What a combination costs beside its closure: its set,
                 // its code, and their place in the tables.
-                let code = found.last().map_or(0, |f| f.1.len());
                 ex.work
-                    .set(ex.work.get() + COMBO_WORK + (2 * a + code) as u64);
+                    .set(ex.work.get() + COMBO_WORK + (2 * a + code.len() - start) as u64);
                 within_work(ex, limits)?;
             }
-            let mut all = Vec::with_capacity(found.len());
-            for (key, code) in found.drain(..) {
-                let target = match key {
-                    None => u32::from(MATCH),
-                    Some(key) => rows.row(&mut sym, &mut out, &key, limits)?,
-                };
-                all.push((target, code));
+            targets.clear();
+            let mut sets = keys.chunks_exact(a + 1);
+            for &matched in &matches {
+                targets.push(match matched {
+                    true => u32::from(MATCH),
+                    false => {
+                        let set = sets
+                            .next()
+                            .expect("a set per combination that does not match");
+                        rows.row(&mut sym, &mut out, set, limits)?
+                    }
+                });
             }
-            let letter = out.letter(&combos.shifts, all, limits)?;
+            let found = Found {
+                targets: &targets,
+                code: &code,
+                ends: &ends,
+            };
+            let letter = out.letter(&combos.shifts, &found, limits)?;
             step_letters.push((letter, out.targets.len() - letter.1 as usize));
             out.letters.push(letter);
         }
@@ -1997,14 +2054,19 @@ fn table(
     let mut actions: Vec<Action> = Vec::new();
     // Of each operation: its shifts, and the code of its combinations.
     let mut op_code: Vec<Option<(Span, Vec<Span>)>> = vec![None; raw.ops.len()];
-    let mut action_ids: HashMap<(u32, Vec<u32>), u32> = HashMap::new();
+    // An action by its operation and targets, one word each.
+    let mut action_ids: HashMap<Vec<u32>, u32> = HashMap::new();
+    let mut key: Vec<u32> = Vec::new();
     let mut action = |op: u32, targets: &[u32]| -> u32 {
-        let targets: Vec<u32> = targets.iter().map(|&t| target(t)).collect();
-        let next = actions.len() as u32;
-        let id = *action_ids.entry((op, targets.clone())).or_insert(next);
-        if id != next {
+        key.clear();
+        key.push(op);
+        key.extend(targets.iter().map(|&t| target(t)));
+        if let Some(&id) = action_ids.get(key.as_slice()) {
             return id;
         }
+        let id = actions.len() as u32;
+        action_ids.insert(key.clone(), id);
+        let targets = &key[1..];
         let spec = &raw.ops[op as usize - 1];
         let (shift_range, combos) = op_code[op as usize - 1].get_or_insert_with(|| {
             let first = shifts.len() as u32;
@@ -2064,7 +2126,7 @@ fn table(
         outs.extend(
             combos
                 .iter()
-                .zip(&targets)
+                .zip(targets)
                 .map(|(&code, &next)| Out { next, code }),
         );
         id
