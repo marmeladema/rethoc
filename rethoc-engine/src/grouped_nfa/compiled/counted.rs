@@ -1062,9 +1062,10 @@ struct Letters {
     op_ids: HashMap<Vec<u32>, u32>,
     /// Words of the operations kept, for the limit on the table.
     op_words: usize,
-    /// The targets a letter that classes share would have again for
-    /// each class but the first: [`CompiledLimits::max_raw_entries`]
-    /// bounds the targets of every class.
+    /// The targets of the letters taken again (by a class that reads what
+    /// an earlier class read, by a final probe that is the certain one):
+    /// [`CompiledLimits::max_raw_entries`] bounds them as if each letter
+    /// had its own.
     shared: usize,
 }
 
@@ -1126,6 +1127,11 @@ impl Letters {
         limits: &CompiledLimits,
     ) -> Result<(), CompiledRejection> {
         self.letters.push(letter);
+        self.share(targets, limits)
+    }
+
+    /// Count the `targets` targets of a letter taken again.
+    fn share(&mut self, targets: usize, limits: &CompiledLimits) -> Result<(), CompiledRejection> {
         self.shared += targets;
         self.fits(limits)
     }
@@ -1395,7 +1401,16 @@ impl Rows {
             // Matched whatever follows, whatever the registers hold.
             u32::from(MATCH)
         } else {
-            let (fin, _) = probe(sym, out, at_end)?;
+            // Where the end of input passes what an unknown byte passes
+            // (no assertion tells them apart after this row's previous
+            // byte), its probe is the one above: the same closures, the
+            // same letter.
+            let fin = if at_end == unknown {
+                out.share(out.targets.len() - certain.1 as usize, limits)?;
+                certain
+            } else {
+                probe(sym, out, at_end)?.0
+            };
             let row = self.set_of.len() as u32 + 2;
             self.set_of.push(i as u32);
             self.probes.push([fin, certain]);

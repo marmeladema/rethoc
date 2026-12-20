@@ -1913,6 +1913,27 @@ fn counted_work_limit_is_exact_on_shared_letters() {
     );
 }
 
+/// Unmerged, the raw rows of a counted build are bounded by the targets
+/// of every class and probe, a letter taken again counting again: 794
+/// (677 if the final probes taken from the certain ones counted once).
+#[test]
+fn counted_raw_entries_count_letters_taken_again() {
+    let re = compile_with("a{2,5}b{2,5}c{2,5}|a[ab]{3,9}b[bc]{3,9}", counters());
+    let with = |entries| {
+        let limits = CompiledLimits {
+            max_raw_entries: entries,
+            merge: false,
+            ..CompiledLimits::DEFAULT
+        };
+        build_with(&re, &limits).map(|p| p.states())
+    };
+    assert!(with(794).is_ok());
+    assert!(matches!(
+        with(793),
+        Err(CompiledRejection::RawTableTooLarge { limit: 793, .. })
+    ));
+}
+
 /// A step with many classes and many combinations stops at the work
 /// limit within the step, not after it: the build is rejected soon after
 /// the limit is passed.
