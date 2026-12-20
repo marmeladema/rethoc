@@ -384,7 +384,9 @@ Callgrind benches (`flamegraph`, `pathological_profile`,
 `gungraun-runner` at the version of the `gungraun` dev-dependency.
 Criterion benches include `memrange`, `memclass`, `pair_search`, `pathological`,
 `reengage`, `tier1_assertions`, `tier2`, `compiled_control` (the
-experimental variant against Tier 1 and the grouped NFA) and
+experimental variant against Tier 1 and the grouped NFA),
+`regex_automata` (every rethoc engine against the `regex-automata`
+engines) and
 `hir_optimize` (the HIR simplification of `parse_hir`, on the corpora). Each bench's
 header describes it.
 

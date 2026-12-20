@@ -24,6 +24,7 @@ itertools = "0.10"
 memchr = "2.8.0"
 proptest = "1"
 regex = "1"
+regex-automata = "0.4"
 
 [[bench]]
 name = "flamegraph"
@@ -79,6 +80,10 @@ harness = false
 
 [[bench]]
 name = "compiled_control"
+harness = false
+
+[[bench]]
+name = "regex_automata"
 harness = false
 
 [[bench]]

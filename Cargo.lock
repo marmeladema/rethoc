@@ -845,6 +845,7 @@ dependencies = [
  "memchr",
  "proptest",
  "regex",
+ "regex-automata",
  "regex-syntax",
  "serde",
 ]
