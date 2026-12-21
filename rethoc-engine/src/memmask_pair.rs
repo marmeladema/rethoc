@@ -179,24 +179,11 @@ pub fn memmask_pair_scalar(pair: &MaskedPair, haystack: &[u8]) -> Option<usize> 
 #[cfg(target_arch = "x86_64")]
 mod imp {
     use super::{MaskedPair, memmask_pair_scalar};
-    use crate::simd_load::{PARTIAL_MIN, load_partial};
+    use crate::simd_load::{PARTIAL_MIN, SHL_MAX, load_partial};
     use core::arch::x86_64::*;
 
     const SSE2_WIDTH: usize = 16;
     const AVX2_WIDTH: usize = 32;
-
-    /// `u32::MAX << s` by `s`, 0 to 32.  A shift by a variable is three
-    /// uops on Haswell (`shl r32, cl`), where the last `distance` lanes
-    /// are masked on every call; a load from this table is one.
-    static SHL_MAX: [u32; 33] = {
-        let mut masks = [0; 33];
-        let mut s = 0;
-        while s < 32 {
-            masks[s] = u32::MAX << s;
-            s += 1;
-        }
-        masks
-    };
 
     #[inline]
     pub(super) fn memmask_pair(pair: &MaskedPair, haystack: &[u8]) -> Option<usize> {
