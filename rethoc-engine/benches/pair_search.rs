@@ -46,8 +46,9 @@
 //! fewer stops than a pair search).  A name ending in `_i` tests both bytes without regard
 //! to case.  `keywords_i`
 //! is `select`, `union`, `insert` without regard to case: `memclass` on
-//! the six first bytes (today's prefilter) and `memclass_pair` on the
-//! twelve pairs of their first two bytes.
+//! the six first bytes (today's prefilter), `memclass_pair` on the
+//! twelve pairs of their first two bytes, and `memclass_pair_at` on the
+//! twelve pairs of their first and third bytes (`_02`).
 //!
 //! Run with: `cargo bench --bench pair_search`
 
@@ -59,7 +60,7 @@ use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_m
 use memchr::memmem;
 
 use rethoc_engine::memclass::{MemclassTable, memclass};
-use rethoc_engine::memclass_pair::{MemclassPairTable, memclass_pair};
+use rethoc_engine::memclass_pair::{MemclassPairTable, memclass_pair, memclass_pair_at};
 use rethoc_engine::memmask_pair::{MaskedByte, MaskedPair, memmask_pair};
 use rethoc_engine::{memrange_pair, memrange_simd};
 
@@ -294,13 +295,17 @@ fn pair_searches(i: usize, j: usize) -> Vec<LiteralSearch<'static>> {
         format!("memmask_pair_{i}{j}_i"),
         Box::new(move |h| memmask_pair(&caseless, h)),
     ));
+    let table = MemclassPairTable::from_products(&[(set_of([a]), set_of([b]))]);
     if j == i + 1 {
-        let table = MemclassPairTable::from_products(&[(set_of([a]), set_of([b]))]);
         searches.push((
             format!("memclass_pair_{i}{j}"),
             Box::new(move |h| memclass_pair(&table, h)),
         ));
     }
+    searches.push((
+        format!("memclass_pair_at_{i}{j}"),
+        Box::new(move |h| memclass_pair_at(&table, distance, h)),
+    ));
     searches
 }
 
@@ -315,7 +320,17 @@ fn keyword_searches() -> Vec<LiteralSearch<'static>> {
             .map(|k| (set_of(either_case(k[0])), set_of(either_case(k[1]))))
             .collect::<Vec<_>>(),
     );
+    let pairs_02 = MemclassPairTable::from_products(
+        &KEYWORDS
+            .iter()
+            .map(|k| (set_of(either_case(k[0])), set_of(either_case(k[2]))))
+            .collect::<Vec<_>>(),
+    );
     vec![
+        (
+            "memclass_pair_at_keywords_i_02".into(),
+            Box::new(move |h| memclass_pair_at(&pairs_02, 2, h)),
+        ),
         (
             "memclass_keywords_i".into(),
             Box::new(move |h| memclass(&firsts, h)),

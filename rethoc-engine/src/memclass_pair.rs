@@ -21,12 +21,19 @@
 //! adds the fewest pairs first.  The table then accepts a superset of the
 //! class, which costs a search more stops, never a missed pair.
 //!
+//! `memclass_pair_at(table, distance, haystack)` reads the second byte
+//! `distance` bytes after the first (1 to [`MAX_PAIR_DISTANCE`]) with the
+//! same table, and reports a first byte among the last `distance` positions
+//! as `memclass_pair` does the last one.  At distance 1 it is
+//! `memclass_pair`.
+//!
 //! Provides SSSE3/AVX2 paths on x86_64 and a scalar fallback elsewhere
 //! (on aarch64 too, for now).
 
 use std::collections::BTreeMap;
 
 use crate::memclass::rectangles;
+pub use crate::memmask_pair::MAX_PAIR_DISTANCE;
 
 /// Precomputed lookup tables for SIMD byte-pair class membership testing.
 ///
@@ -281,13 +288,53 @@ pub fn memclass_pair_scalar(table: &MemclassPairTable, haystack: &[u8]) -> Optio
         .or_else(|| table.contains_first(last).then_some(body.len()))
 }
 
+/// Find the first index `i` such that `haystack[i]` begins a pair of the
+/// class defined by `table` and either `haystack[i + distance]` completes
+/// it, or `i + distance` is not in the haystack.
+///
+/// Returns `None` if the haystack is empty or there is no such index.  At
+/// distance 1 this is [`memclass_pair`], which a caller whose distance is
+/// always 1 should call: it skips the check of the distance, which costs a
+/// search of 64 bytes over 10%.
+///
+/// # Panics
+///
+/// If `distance` is not 1 to [`MAX_PAIR_DISTANCE`].
+#[inline]
+pub fn memclass_pair_at(table: &MemclassPairTable, distance: u8, haystack: &[u8]) -> Option<usize> {
+    assert!(
+        (1..=MAX_PAIR_DISTANCE).contains(&distance),
+        "pair distance {distance}"
+    );
+    if distance == 1 {
+        return memclass_pair(table, haystack);
+    }
+    imp::memclass_pair_at(table, usize::from(distance), haystack)
+}
+
+/// [`memclass_pair_at`] a byte at a time.
+#[doc(hidden)]
+pub fn memclass_pair_at_scalar(
+    table: &MemclassPairTable,
+    distance: u8,
+    haystack: &[u8],
+) -> Option<usize> {
+    let distance = usize::from(distance);
+    haystack.iter().enumerate().position(|(i, &a)| {
+        table.contains_first(a)
+            && haystack
+                .get(i + distance)
+                .is_none_or(|&b| table.contains(a, b))
+    })
+}
+
 // ---------------------------------------------------------------------------
 // x86_64: SSSE3 (16 B) + AVX2 (32 B)
 // ---------------------------------------------------------------------------
 #[cfg(target_arch = "x86_64")]
 mod imp {
-    use super::{MemclassPairTable, memclass_pair_scalar};
-    use crate::simd_load::{PARTIAL_MIN, load_partial};
+    use super::{MemclassPairTable, memclass_pair_at_scalar, memclass_pair_scalar};
+    use crate::simd_load::{PARTIAL_MIN, SHL_MAX, load_partial};
     use core::arch::x86_64::*;
 
     const SSE_WIDTH: usize = 16;
@@ -459,6 +506,188 @@ mod imp {
         }
         table.contains_first(haystack[len - 1]).then_some(len - 1)
     }
+
+    // -- At a distance (2 to 15; distance 1 is `memclass_pair`) --
+
+    /// 0xFF from index 16: the 16 bytes from `16 - k` have it from lane
+    /// `k` on.
+    static FROM_LANE: [u8; 32] = {
+        let mut lanes = [0; 32];
+        let mut i = 16;
+        while i < 32 {
+            lanes[i] = 0xFF;
+            i += 1;
+        }
+        lanes
+    };
+
+    #[inline]
+    pub(super) fn memclass_pair_at(
+        table: &MemclassPairTable,
+        distance: usize,
+        haystack: &[u8],
+    ) -> Option<usize> {
+        let len = haystack.len();
+        if len < PARTIAL_MIN {
+            return memclass_pair_at_scalar(table, distance as u8, haystack);
+        }
+        if len >= AVX2_WIDTH + distance && is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 detected at runtime; the haystack is long enough.
+            unsafe { memclass_pair_at_avx2(table, distance, haystack) }
+        } else if is_x86_feature_detected!("ssse3") {
+            // SAFETY: SSSE3 detected at runtime.
+            unsafe { memclass_pair_at_ssse3(table, distance, haystack) }
+        } else {
+            memclass_pair_at_scalar(table, distance as u8, haystack)
+        }
+    }
+
+    /// 16 positions per vector, two loads.  Up to 16 bytes, two vectors
+    /// assembled by [`load_partial`].
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe fn memclass_pair_at_ssse3(
+        table: &MemclassPairTable,
+        distance: usize,
+        haystack: &[u8],
+    ) -> Option<usize> {
+        let len = haystack.len();
+        debug_assert!((1..16).contains(&distance));
+        // SAFETY: SSSE3 is enabled on this function; the tables are 16
+        // bytes, `FROM_LANE[16 - k..]` holds 16 for `k <= 16`.  The loop
+        // loads `p .. p + 16` and `p + distance .. p + distance + 16`
+        // while `p + 16 + distance <= len`; the final loads read
+        // `len - 16 - distance .. len` when that is not negative, else
+        // `0 .. 16` (`len > 16`), and `len - 16 .. len`.
+        unsafe {
+            let load = |t: &[u8; 16]| _mm_loadu_si128(t.as_ptr().cast());
+            let (lo1, hi1) = (load(&table.lo1), load(&table.hi1));
+            let (lo2, hi2) = (load(&table.lo2), load(&table.hi2));
+            // The positions among the low `n` lanes whose first byte, in
+            // `a`, begins a pair that the second byte, in `b`, completes,
+            // or whose second byte is past the end of the haystack (lane
+            // `seconds` on).
+            let window = |a: __m128i, b: __m128i, seconds: usize, n: usize| {
+                let past_end = _mm_loadu_si128(FROM_LANE[SSE_WIDTH - seconds..].as_ptr().cast());
+                let second = _mm_or_si128(lookup_sse(b, lo2, hi2), past_end);
+                let bits = hits_sse(_mm_and_si128(lookup_sse(a, lo1, hi1), second));
+                let bits = bits & !SHL_MAX[n];
+                (bits != 0).then(|| bits.trailing_zeros() as usize)
+            };
+            if len <= SSE_WIDTH {
+                if len == 0 {
+                    return None;
+                }
+                let rest = haystack.get(distance..).unwrap_or_default();
+                return window(
+                    load_partial(haystack),
+                    load_partial(rest),
+                    len.saturating_sub(distance),
+                    len,
+                );
+            }
+            let ptr = haystack.as_ptr();
+            let chunk = |p: usize| _mm_loadu_si128(ptr.add(p).cast());
+            let pair_bits = |p: usize| {
+                let first = lookup_sse(chunk(p), lo1, hi1);
+                hits_sse(_mm_and_si128(
+                    first,
+                    lookup_sse(chunk(p + distance), lo2, hi2),
+                ))
+            };
+            if let Some(end) = len.checked_sub(SSE_WIDTH + distance) {
+                let mut p = 0;
+                while p <= end {
+                    let bits = pair_bits(p);
+                    if bits != 0 {
+                        return Some(p + bits.trailing_zeros() as usize);
+                    }
+                    p += SSE_WIDTH;
+                }
+                // The positions up to `len - distance` the loop left: a
+                // vector that overlaps the last one.
+                let bits = pair_bits(end);
+                if bits != 0 {
+                    return Some(end + bits.trailing_zeros() as usize);
+                }
+            } else if let Some(hit) = window(
+                chunk(0),
+                load_partial(&haystack[distance..]),
+                len - distance,
+                SSE_WIDTH,
+            ) {
+                // Fewer than 16 positions have a second byte: the first
+                // vector, the others' second bytes taken as completing.
+                return Some(hit);
+            }
+            // The last `distance` positions, the first byte alone.
+            let last = len - SSE_WIDTH;
+            let bits = hits_sse(lookup_sse(chunk(last), lo1, hi1)) & SHL_MAX[SSE_WIDTH - distance];
+            (bits != 0).then(|| last + bits.trailing_zeros() as usize)
+        }
+    }
+
+    /// 32 positions per vector, two loads; for at least `32 + distance`
+    /// bytes.  The final vector overlaps the one before it, and the last
+    /// `distance` positions are tested on their first byte alone.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn memclass_pair_at_avx2(
+        table: &MemclassPairTable,
+        distance: usize,
+        haystack: &[u8],
+    ) -> Option<usize> {
+        let len = haystack.len();
+        debug_assert!((1..16).contains(&distance) && len >= AVX2_WIDTH + distance);
+        let end = len - AVX2_WIDTH - distance;
+        // SAFETY: AVX2 is enabled on this function; the tables are 16
+        // bytes.  Loads at `p` and `p + distance` read
+        // `p .. p + distance + 32`, within `haystack` while `p <= end`,
+        // which holds in the loop and for the final pair; the last load
+        // reads `len - 32 .. len`.
+        unsafe {
+            let load =
+                |t: &[u8; 16]| _mm256_broadcastsi128_si256(_mm_loadu_si128(t.as_ptr().cast()));
+            let (lo1, hi1) = (load(&table.lo1), load(&table.hi1));
+            let (lo2, hi2) = (load(&table.lo2), load(&table.hi2));
+            let nibble = _mm256_set1_epi8(0x0F);
+            let ptr = haystack.as_ptr();
+            let lookup = |p: usize, lo: __m256i, hi: __m256i| {
+                let chunk = _mm256_loadu_si256(ptr.add(p).cast());
+                _mm256_and_si256(
+                    _mm256_shuffle_epi8(lo, _mm256_and_si256(chunk, nibble)),
+                    _mm256_shuffle_epi8(
+                        hi,
+                        _mm256_and_si256(_mm256_srli_epi16::<4>(chunk), nibble),
+                    ),
+                )
+            };
+            // Bit `i` set iff lane `i` has a bucket bit.
+            let bits = |buckets: __m256i| {
+                let none = _mm256_cmpeq_epi8(buckets, _mm256_setzero_si256());
+                !(_mm256_movemask_epi8(none) as u32)
+            };
+            let pair_bits = |p: usize| {
+                bits(_mm256_and_si256(
+                    lookup(p, lo1, hi1),
+                    lookup(p + distance, lo2, hi2),
+                ))
+            };
+            let mut p = 0;
+            while p <= end {
+                let hits = pair_bits(p);
+                if hits != 0 {
+                    return Some(p + hits.trailing_zeros() as usize);
+                }
+                p += AVX2_WIDTH;
+            }
+            let hits = pair_bits(end);
+            if hits != 0 {
+                return Some(end + hits.trailing_zeros() as usize);
+            }
+            let last = len - AVX2_WIDTH;
+            let hits = bits(lookup(last, lo1, hi1)) & SHL_MAX[AVX2_WIDTH - distance];
+            (hits != 0).then(|| last + hits.trailing_zeros() as usize)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -466,11 +695,20 @@ mod imp {
 // ---------------------------------------------------------------------------
 #[cfg(not(target_arch = "x86_64"))]
 mod imp {
-    use super::{MemclassPairTable, memclass_pair_scalar};
+    use super::{MemclassPairTable, memclass_pair_at_scalar, memclass_pair_scalar};
 
     #[inline]
     pub(super) fn memclass_pair(table: &MemclassPairTable, haystack: &[u8]) -> Option<usize> {
         memclass_pair_scalar(table, haystack)
+    }
+
+    #[inline]
+    pub(super) fn memclass_pair_at(
+        table: &MemclassPairTable,
+        distance: usize,
+        haystack: &[u8],
+    ) -> Option<usize> {
+        memclass_pair_at_scalar(table, distance as u8, haystack)
     }
 }
 
@@ -724,6 +962,193 @@ mod tests {
                     check(&table, &hay[start..end]);
                 }
             }
+        }
+    }
+
+    /// The first index `memclass_pair_at` must return, by the definition.
+    fn expected_at(table: &MemclassPairTable, distance: usize, hay: &[u8]) -> Option<usize> {
+        (0..hay.len()).find(|&i| {
+            table.contains_first(hay[i])
+                && match hay.get(i + distance) {
+                    Some(&b) => table.contains(hay[i], b),
+                    None => true,
+                }
+        })
+    }
+
+    /// Every path of `memclass_pair_at` that can take `hay`, against the
+    /// definition, and `memclass_pair` at distance 1.
+    fn check_at(table: &MemclassPairTable, distance: u8, hay: &[u8]) {
+        let d = usize::from(distance);
+        let want = expected_at(table, d, hay);
+        let what = format!("distance {distance} {hay:?}");
+        assert_eq!(
+            memclass_pair_at(table, distance, hay),
+            want,
+            "dispatch {what}"
+        );
+        assert_eq!(
+            memclass_pair_at_scalar(table, distance, hay),
+            want,
+            "scalar {what}"
+        );
+        if distance == 1 {
+            assert_eq!(memclass_pair(table, hay), want, "memclass_pair {what}");
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_x86_feature_detected!("ssse3") {
+                // SAFETY: SSSE3 detected at runtime.
+                let got = unsafe { imp::memclass_pair_at_ssse3(table, d, hay) };
+                assert_eq!(got, want, "ssse3 {what}");
+            }
+            if hay.len() >= 32 + d && is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 detected at runtime; the haystack is long enough.
+                let got = unsafe { imp::memclass_pair_at_avx2(table, d, hay) };
+                assert_eq!(got, want, "avx2 {what}");
+            }
+        }
+    }
+
+    /// Exact pairs, either case (several buckets), a widened class and
+    /// bytes from 0x80, each with four bytes for dense haystacks: the
+    /// first and second bytes of a pair, another first byte, and a byte
+    /// that begins no pair.
+    fn tables_at() -> [(MemclassPairTable, [u8; 4]); 4] {
+        let either = |b: u8| set_of([b.to_ascii_lowercase(), b.to_ascii_uppercase()]);
+        [
+            (
+                MemclassPairTable::from_products(&[(set_of(*b"f"), set_of(*b"o"))]),
+                *b"foFx",
+            ),
+            (
+                MemclassPairTable::from_products(&[
+                    (either(b's'), either(b'e')),
+                    (either(b'u'), either(b'n')),
+                    (either(b'i'), either(b'n')),
+                ]),
+                *b"SeIx",
+            ),
+            (
+                MemclassPairTable::from_products(
+                    &(0..10u8)
+                        .map(|i| (set_of([b'0' + i]), set_of([b'a' + i])))
+                        .collect::<Vec<_>>(),
+                ),
+                *b"3d4x",
+            ),
+            (
+                MemclassPairTable::from_products(&[
+                    (set_of([0xC6, 0x80]), set_of([0xEF, 0xFF])),
+                    (set_of([0xF3]), set_of([0x81])),
+                ]),
+                // 0x46 shares a low nibble with 0xC6 and begins nothing.
+                [0xC6, 0xEF, 0xF3, 0x46],
+            ),
+        ]
+    }
+
+    /// Every length to 100, then lengths around 128 + distance.
+    fn planted_lengths() -> impl Iterator<Item = usize> {
+        (0..=100).chain([127, 128, 129, 130, 136, 142, 143, 144, 159, 160, 175])
+    }
+
+    #[test]
+    #[should_panic(expected = "pair distance 0")]
+    fn search_at_distance_zero() {
+        memclass_pair_at(&date_table(), 0, b"12");
+    }
+
+    #[test]
+    #[should_panic(expected = "pair distance 16")]
+    fn search_at_distance_too_far() {
+        memclass_pair_at(&date_table(), MAX_PAIR_DISTANCE + 1, b"12");
+    }
+
+    /// Every length to 100 at every offset to 31, every distance, on bytes
+    /// where pairs and partial pairs are frequent.
+    #[test]
+    fn search_at_every_length_offset_and_distance() {
+        let mut next = lcg(0x5EED);
+        let alphabet = b"fFoOsSeEnN0a5fx\xC6\xEF\x80\xFF\xF3\x81\x46";
+        let buf: Vec<u8> = (0..132)
+            .map(|_| alphabet[next() as usize % alphabet.len()])
+            .collect();
+        for (table, _) in tables_at() {
+            for distance in 1..=MAX_PAIR_DISTANCE {
+                for start in 0..32 {
+                    for len in 0..=100 {
+                        check_at(&table, distance, &buf[start..start + len]);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A pair planted at each position in turn, then a first byte alone and
+    /// a second byte alone, in a haystack where no byte begins a pair.
+    #[test]
+    fn search_at_planted_bytes() {
+        let table = MemclassPairTable::from_products(&[(set_of(*b"fF"), set_of(*b"oO"))]);
+        let mut buf = [b'Z'; 208];
+        for distance in 1..=MAX_PAIR_DISTANCE {
+            let d = usize::from(distance);
+            for len in planted_lengths() {
+                let start = (len * 7 + d) % 32;
+                let hay = &mut buf[start..start + len];
+                check_at(&table, distance, hay);
+                for i in 0..len {
+                    hay[i] = b'F';
+                    check_at(&table, distance, hay);
+                    if i + d < len {
+                        hay[i + d] = b'o';
+                        check_at(&table, distance, hay);
+                        hay[i + d] = b'Z';
+                    }
+                    hay[i] = b'O';
+                    check_at(&table, distance, hay);
+                    hay[i] = b'Z';
+                }
+            }
+        }
+    }
+
+    /// A class that takes zero, on haystacks without it: the lanes a short
+    /// haystack's vectors are padded with are zero, and must never be
+    /// reported.
+    #[test]
+    fn search_at_zero_padding() {
+        let table = MemclassPairTable::from_products(&[(set_of(0..16), set_of(0..16))]);
+        let mut buf = [b'A'; 72];
+        for distance in 1..=MAX_PAIR_DISTANCE {
+            for start in 0..16 {
+                for len in 0..=40 {
+                    let hay = &mut buf[start..start + len];
+                    check_at(&table, distance, hay);
+                    assert_eq!(memclass_pair_at(&table, distance, hay), None);
+                    for i in 0..len {
+                        hay[i] = 0x05;
+                        check_at(&table, distance, hay);
+                        hay[i] = b'A';
+                    }
+                }
+            }
+        }
+    }
+
+    proptest::proptest! {
+        /// Haystacks of the four bytes of a table (see [`tables_at`]):
+        /// candidates are dense and partial pairs common.
+        #[test]
+        fn search_at_dense_haystacks(
+            table in 0..4usize,
+            distance in 1..=MAX_PAIR_DISTANCE,
+            picks in proptest::collection::vec(0..4usize, 0..200),
+        ) {
+            let (table, alphabet) = &tables_at()[table];
+            let hay: Vec<u8> = picks.iter().map(|&k| alphabet[k]).collect();
+            check_at(table, distance, &hay);
         }
     }
 

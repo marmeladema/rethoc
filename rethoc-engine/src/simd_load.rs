@@ -17,6 +17,21 @@ use core::arch::x86_64::{__m128i, _mm_set_epi64x};
 #[cfg(target_arch = "x86_64")]
 pub(crate) const PARTIAL_MIN: usize = 4;
 
+/// `u32::MAX << s` by `s`, 0 to 32: the lanes of a movemask from `s` on.
+/// A shift by a variable is three uops on Haswell (`shl r32, cl`), and
+/// the pair searches mask their last lanes on every call; a load from this
+/// table is one.
+#[cfg(target_arch = "x86_64")]
+pub(crate) static SHL_MAX: [u32; 33] = {
+    let mut masks = [0; 33];
+    let mut s = 0;
+    while s < 32 {
+        masks[s] = u32::MAX << s;
+        s += 1;
+    }
+    masks
+};
+
 /// The bytes of `hay` (at most 16) in the low lanes of a vector, the
 /// other lanes zero.
 ///

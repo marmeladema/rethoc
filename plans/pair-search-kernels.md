@@ -1,7 +1,7 @@
 # Pair search kernels for literal prefilters
 
-Status: steps 1 and 2 done (2026-12-21), step 3 open (needs an aarch64
-machine), step 4 next. Written against `8fd32a5` (2026-12-20).
+Status: steps 1, 2 and 4 done (2026-12-21), step 3 open (needs an
+aarch64 machine). Written against `8fd32a5` (2026-12-20).
 First workstream of issue #65 (literal prefilters and scans). It lands on
 its own: it adds search functions and their benches, and changes no
 engine.
@@ -201,7 +201,8 @@ The shape of `memrange_pair`, with its range test replaced:
   The lane mask comes from a 33-entry table of `u32::MAX << s`: the shift
   by a variable compiled to `shr cl; shl cl`, three uops each on Haswell,
   and the table was +9% on 64-byte windows.
-- **SSE2** for what AVX2 does not take, with the same structure.
+- **SSE2** for what AVX2 does not take, with the same structure but one
+  vector per iteration.
 - **Up to 16 bytes**: one vector assembled by `simd_load::load_partial`,
   and a second one for `haystack[distance..]`. Below
   `simd_load::PARTIAL_MIN` bytes, the byte loop.
@@ -226,7 +227,9 @@ Bench host, `bench-mode on`, `taskset -c 3`, GiB/s, one run
 experiments and their logs alongside, summary in `FINDINGS.md`).
 `packed_pair` is `memchr`'s; `packed_pair_tail` adds the check of the
 last `distance` bytes for the first byte, which a streaming caller of the
-packed pair needs: it has the contract and the hits of `memmask_pair`.
+packed pair needs: it has the contract of `memmask_pair`, and its hits on
+this text (below the packed pair's minimum length the bench searches
+with `memmem`, which stops at whole needles only).
 
 | `foobar`, positions 0,1 | no_hit | windows 1500 | windows 64 | skip |
 |---|---|---|---|---|
@@ -294,6 +297,28 @@ pub fn memclass_pair_at(table: &MemclassPairTable, distance: u8, haystack: &[u8]
   (checked with `scripts/perf.py asm` and the wall cases of section 6).
 - `distance` is 1 to `MAX_PAIR_DISTANCE`, as for the masked pair.
 
+As built (step 4): `memclass_pair_at` checks the distance (a panic
+outside `1..=MAX_PAIR_DISTANCE`), calls `memclass_pair` at distance 1, and
+otherwise runs kernels of its own, the structure of `memmask_pair` with
+the bucket lookups of `memclass_pair` (not unrolled, as `memclass_pair`
+is not). `memclass_pair` itself is unchanged, which keeps acceptance 3 a
+question of code placement only. Measured in the same run (GiB/s):
+
+| | no_hit | windows 1500 | windows 64 | skip |
+|---|---|---|---|---|
+| `memclass_pair` on positions 0,1 | 14.42 | 10.88 | 6.36 | 11.96 |
+| `memclass_pair_at` on 0,1 | 14.40 | 10.77 | 5.54 | 11.92 |
+| `memclass_pair_at` on 0,3 | 14.43 | 10.64 | 4.84 | 11.92 |
+| `memclass_pair` on the keywords' first two bytes | 14.41 | 7.87 | 4.58 | 8.43 |
+| `memclass_pair_at` on their first and third (`_02`) | 14.43 | 7.34 | 3.43 | 8.13 |
+
+At a distance the loop costs what it costs at distance 1; in 64-byte
+windows the test of the last `distance` positions costs as it does for
+`memmask_pair`. Calling `memclass_pair_at` at distance 1 costs 13% in
+64-byte windows over `memclass_pair` (the check of the distance and the
+branch, per call), so a caller fixed at distance 1 calls
+`memclass_pair`.
+
 `memclass_pair` has no NEON path today (it is scalar on aarch64). This
 plan does not add one; a caller that needs sets on aarch64 will say so.
 
@@ -305,19 +330,34 @@ For each kernel, against its scalar reference:
   within a buffer, for every distance from 1 to 15.
 - A hit planted at each position in turn; a first byte alone in each of
   the last `distance` positions (reported) and before them (not
-  reported); a second byte alone (not reported).
+  reported); a second byte alone (not reported). On every length to 100
+  and on lengths around 128 + `distance`, where the two-vector AVX2 loop
+  of `memmask_pair` runs a second time.
+- Tests that zero passes, on haystacks without zero: the lanes past the
+  end of a short haystack are zero and must never be reported.
+- For `memclass_pair_at`, tables on bytes from 0x80 as well as ASCII
+  ones: their lookups take another path through the nibble tables.
 - Masks: exact, either case, and a mask with several cleared bits.
 - Each path called directly as well as through the dispatch (byte loop,
   partial vector, SSE2, AVX2 when the CPU has it, NEON), as the tests of
   `memrange_pair` do.
-- A proptest over haystacks drawn from four bytes, two of them the
-  pair's, so that candidates are dense and partial hits are common.
+- A proptest over haystacks drawn from four bytes per test or table: a
+  pair's first and second bytes, another first byte and a byte that
+  begins nothing, so that candidates are dense and partial hits are
+  common.
 
 For `memclass_pair_at` at distance 1: equal to `memclass_pair` on the
 same inputs.
 
 No cargo-fuzz target: a kernel has no state, and the cases above cover
 every length and alignment a vector path distinguishes.
+
+The first version of these tests stopped at 100 bytes, drew the proptest
+haystacks from one alphabet for every test, and had no test passed by
+zero. A review on 2026-12-21 found five one-line kernel bugs they let
+through (a lost offset after the first two-vector iteration, the
+low-nibble mask of the AVX2 lookup on bytes from 0x80, the padding mask
+of the short path in both kernels); the items above catch all five.
 
 ## 6. Performance evidence
 
@@ -355,13 +395,22 @@ Acceptance:
    requires; the reference is the packed pair with that check added
    (`packed_pair_*_tail`). Met in both `windows` sizes (0.96, 1.19);
    0.88 with no hit, where the tail check costs the packed pair nothing.
+   The 64-byte figure depends on how the reference writes its tail
+   check: a review measured 1.10 to 1.20 across three ways of writing it
+   (the fastest tests only the last byte, which suits distance 1 only).
    The ratios against the raw packed pair are in section 3.
 2. `memmask_pair` in either case is within 10% of the exact one. Met by
    the kernel (equal with no hit and on `dense`); in windows and `skip`
    either case stops four times as often on this text, 0.85 to 0.90.
 3. `memclass_pair` at distance 1 is unchanged: its `pair_search` cases,
    and the `compiled_control` cases that run pair scans
-   (`scans_alternate`, `word_text`), within noise on aligned builds.
+   (`scans_alternate`, `word_text`), within noise on aligned builds. Met
+   (2026-12-21, `perf.py wall` against `3efd9a0`, 2 rounds,
+   `target/compare/pair-kernels/step4-wall.txt`): both `compiled_control`
+   cases −0.1%, `memclass_pair` no_hit and skip within 0.3%, short calls
+   of 17 to 64 bytes 5 to 9% faster (spread up to 5%: placement).
+   `perf.py asm`: `memclass_pair_avx2` and `memclass_pair_ssse3` have the
+   same size (133 and 146 instructions), no saved register, no frame.
 4. `literal/worst` is reported, not gated: it is the floor a caller's
    choice of positions has to stay away from.
 
