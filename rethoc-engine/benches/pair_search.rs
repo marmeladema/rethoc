@@ -41,10 +41,10 @@
 //! pair does not report a first byte among the last positions, whose
 //! second byte is not in the haystack; `packed_pair_*_tail` adds that check
 //! a streaming caller needs, which gives it the contract of
-//! the pair searches of this crate, and its hits on this text (where the rest of a window is
+//! `memmask_pair`, and its hits on this text (where the rest of a window is
 //! shorter than `min_haystack_len()`, `memmem` finds whole needles only,
-//! fewer stops than a pair search).  A name ending in `_i` tests both
-//! bytes without regard to case.  `keywords_i`
+//! fewer stops than a pair search).  A name ending in `_i` tests both bytes without regard
+//! to case.  `keywords_i`
 //! is `select`, `union`, `insert` without regard to case: `memclass` on
 //! the six first bytes (today's prefilter) and `memclass_pair` on the
 //! twelve pairs of their first two bytes.
@@ -60,6 +60,7 @@ use memchr::memmem;
 
 use rethoc_engine::memclass::{MemclassTable, memclass};
 use rethoc_engine::memclass_pair::{MemclassPairTable, memclass_pair};
+use rethoc_engine::memmask_pair::{MaskedByte, MaskedPair, memmask_pair};
 use rethoc_engine::{memrange_pair, memrange_simd};
 
 fn set_of(bytes: impl IntoIterator<Item = u8>) -> [bool; 256] {
@@ -276,6 +277,23 @@ fn pair_searches(i: usize, j: usize) -> Vec<LiteralSearch<'static>> {
             ));
         }
     }
+    let distance = (j - i) as u8;
+    let exact = MaskedPair::new(MaskedByte::exact(a), MaskedByte::exact(b), distance);
+    let exact = exact.expect("a distance in range");
+    searches.push((
+        format!("memmask_pair_{i}{j}"),
+        Box::new(move |h| memmask_pair(&exact, h)),
+    ));
+    let caseless = MaskedPair::new(
+        MaskedByte::ascii_caseless(a),
+        MaskedByte::ascii_caseless(b),
+        distance,
+    );
+    let caseless = caseless.expect("a distance in range");
+    searches.push((
+        format!("memmask_pair_{i}{j}_i"),
+        Box::new(move |h| memmask_pair(&caseless, h)),
+    ));
     if j == i + 1 {
         let table = MemclassPairTable::from_products(&[(set_of([a]), set_of([b]))]);
         searches.push((

@@ -371,7 +371,8 @@ configuration, and setting it skips the default one.
   infrastructure. `pub(crate)` docs may.
 - Lints: no crate-level lint config. Suppress narrowly with
   `#[expect(lint, reason = "…")]` on the item, never blanket-allow.
-- `unsafe` only for SIMD in `memrange.rs` / `memclass.rs`, behind
+- `unsafe` only for SIMD in the search modules (`memrange.rs`, `memclass.rs`,
+  `memclass_pair.rs`, `memmask_pair.rs`, `simd_load.rs`), behind
   `cfg(target_arch)` with a scalar fallback. Every `unsafe` block has a
   `// SAFETY:` comment.
 - A struct is immediately followed by its inherent `impl`, then trait

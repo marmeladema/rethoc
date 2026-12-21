@@ -1,6 +1,7 @@
 # Pair search kernels for literal prefilters
 
-Status: plan, not started. Written against `8fd32a5` (2026-12-20).
+Status: steps 1 and 2 done (2026-12-21), step 3 open (needs an aarch64
+machine), step 4 next. Written against `8fd32a5` (2026-12-20).
 First workstream of issue #65 (literal prefilters and scans). It lands on
 its own: it adds search functions and their benches, and changes no
 engine.
@@ -137,10 +138,10 @@ picks its two offsets, and what `SearchValues<string>` runs in .NET.
 
 ```rust
 /// Two byte tests, the second `distance` bytes after the first.
+#[repr(C, align(32))]
 pub struct MaskedPair {
-    first: MaskedByte,   // (mask, value)
-    second: MaskedByte,
-    distance: u8,        // 1..=MAX_PAIR_DISTANCE
+    splats: [[u8; 32]; 4], // first mask, first value, second mask, second value
+    distance: u8,          // 1..=MAX_PAIR_DISTANCE
 }
 
 pub fn memmask_pair(pair: &MaskedPair, haystack: &[u8]) -> Option<usize>;
@@ -166,9 +167,17 @@ A test is `(byte & mask) == value`:
 - any other mask: the bytes that differ from `value` only in the cleared
   bits.
 
-`MaskedByte::new(mask, value)` requires `value & !mask == 0` (otherwise
-no byte passes) and a non-zero mask (otherwise every byte passes and the
-test is useless). `MaskedByte::exact(byte)` and
+`MaskedByte::new(mask, value)` returns `None` unless `value & !mask == 0`
+(otherwise no byte passes) and the mask is not zero (otherwise every byte
+passes and the test is useless). `MaskedPair::new` returns `None` for a
+distance outside `1..=MAX_PAIR_DISTANCE`; `first()`, `second()` and
+`distance()` give the tests back.
+
+The pair keeps each mask and value repeated over a 32-byte vector (160
+bytes with the alignment), so that a call loads them instead of
+broadcasting four bytes: +3% on 64-byte windows, nothing on long inputs.
+Decided with the user on 2026-12-21 against keeping the struct at three
+bytes. `MaskedByte::exact(byte)` and
 `MaskedByte::ascii_caseless(letter)` build the two common cases.
 
 `MAX_PAIR_DISTANCE` is 15. A caller steps up to `distance` bytes at the
@@ -180,14 +189,18 @@ if that analysis wants more.
 
 The shape of `memrange_pair`, with its range test replaced:
 
-- **AVX2**, for more than 32 + `distance` bytes: two unaligned loads, at
+- **AVX2**, for at least 32 + `distance` bytes: two unaligned loads, at
   `p` and `p + distance`; each is ANDed with its mask and compared for
   equality with its value; the two results are ANDed and moved to a bit
-  mask. 32 positions per iteration, not unrolled (`memchr`'s is not
-  either). The last full vector overlaps the one before it.
+  mask. Two vectors per iteration, ORed for one movemask and one branch
+  (+7% over one vector per iteration, although `memchr`'s loop is not
+  unrolled). The last full vector overlaps the one before it.
 - **The last `distance` positions**, whose second byte is missing: the
-  first test alone, on one more vector that ends at the end of the
-  haystack, masked to those positions.
+  first test alone, on the vector that ends at the end of the haystack
+  (the second load of the final pair, reused), masked to those positions.
+  The lane mask comes from a 33-entry table of `u32::MAX << s`: the shift
+  by a variable compiled to `shr cl; shl cl`, three uops each on Haswell,
+  and the table was +9% on 64-byte windows.
 - **SSE2** for what AVX2 does not take, with the same structure.
 - **Up to 16 bytes**: one vector assembled by `simd_load::load_partial`,
   and a second one for `haystack[distance..]`. Below
@@ -202,9 +215,66 @@ The entry is `#[inline]` and dispatches on length and CPU feature as
 `memrange` is, and reshaping it moved the code of every scan loop it is
 copied into. How a caller inlines the search is the caller's workstream.
 
-Whether an exact pair deserves a loop of its own without the two ANDs is
-decided by the bench, not assumed: the ANDs are register operations next
-to two loads.
+Whether an exact pair deserves a loop of its own without the two ANDs
+was decided by the bench: it does on throughput, and was not taken (see
+"Alternative: two loops" below).
+
+### Measured (step 2)
+
+Bench host, `bench-mode on`, `taskset -c 3`, GiB/s, one run
+(`target/compare/pair-kernels/step2-final2.txt` and `step2-w64-r*.txt`,
+experiments and their logs alongside, summary in `FINDINGS.md`).
+`packed_pair` is `memchr`'s; `packed_pair_tail` adds the check of the
+last `distance` bytes for the first byte, which a streaming caller of the
+packed pair needs: it has the contract and the hits of `memmask_pair`.
+
+| `foobar`, positions 0,1 | no_hit | windows 1500 | windows 64 | skip |
+|---|---|---|---|---|
+| `packed_pair` | 26.65 | 19.57 | 10.00 | 22.34 |
+| `packed_pair_tail` | 26.66 | 18.48 | 6.41 | 22.10 |
+| `memmask_pair` exact | 23.50 | 17.77 | 7.63 | 20.21 |
+| `memmask_pair` either case | 23.50 | 15.43 | 6.88 | 17.25 |
+
+Positions 0,3 (distance 3) give the same loop numbers; at 64-byte windows
+the packed pair with the tail check does 5.74 and `memmask_pair` 7.20.
+
+- Against the raw packed pair: 0.88 with no hit, 0.91 in 1500-byte
+  windows, 0.76 in 64-byte ones. Against the packed pair with the tail
+  check: 0.88, 0.96, 1.19 (1.25 at distance 3).
+- The masked loop is 21 fused uops per 64 bytes and takes about 8 cycles
+  on the 1 MiB text, which sits in L3: it is not issue-bound, and no
+  cheaper masked test was found.
+- In 64-byte windows, the test of the last `distance` positions costs
+  about 11 points of the ratio (measured by leaving it out), the ANDs
+  about 8.
+- Either case equals exact with no hit and on `dense`; in windows and
+  `skip` it is 0.85 to 0.90 of exact because the text holds four times as
+  many candidates (`f`/`F` then `o`/`O`), each a return to the caller.
+- The literal haystacks of the bench start on a cache line: as plain
+  `Vec`s, the packed pair's no_hit moved between 23.6 and 26.7 from one
+  run to the next with the same code.
+
+### Alternative: two loops
+
+Recorded at the user's request (2026-12-21), not implemented. A second
+AVX2 loop without the two ANDs, taken when both masks are `0xFF` (one
+more branch per call), with everything else as above (the measured
+build also merged the final pair and the last positions into one branch,
+which changed nothing beyond the noise for the masked loop). Measured
+in the same runs as the masked kernel's experiments (`exp-f`, `exp-g`):
+
+| | no_hit | windows 1500 | windows 64 |
+|---|---|---|---|
+| exact, AND-free, vs raw packed pair | 1.09 | 1.10 | 0.85 |
+| exact, AND-free, vs packed pair + tail check | 1.09 | 1.15 | 1.24 |
+| either case (masked) vs AND-free exact | 0.81 | 0.83 | 0.92 |
+
+It meets acceptance 1 as first written on long inputs, but not on
+64-byte windows, and either case then falls outside acceptance 2. The
+single masked loop was chosen: one kernel to keep and to port, the same
+cost with or without case, and ahead of the packed pair once it has the
+contract of section 3. Worth reopening if exact literals turn out to
+dominate the corpora's prefilters and long inputs matter most.
 
 The module is `rethoc-engine/src/memmask_pair.rs`, public like
 `memclass_pair` so that the benches can call it.
@@ -265,7 +335,8 @@ generator of `control_tier1_literal_text`, 1 MiB):
 Searches in each group:
 
 - `memchr` on the first byte, `memchr::memmem` and `memchr`'s packed pair
-  (`find_prefilter`), as references;
+  (`find_prefilter`), as references, the packed pair also with the check
+  of the last `distance` bytes a streaming caller adds (`_tail`);
 - `memmask_pair` exact on the same two positions as the packed pair;
 - `memmask_pair` with both bytes in either case;
 - `memclass_pair_at` on the same pair, and on the twelve pairs of
@@ -279,8 +350,15 @@ Acceptance:
 
 1. `memmask_pair` exact is at least 0.9 times `memchr`'s packed pair in
    `no_hit` and in both `windows` sizes (24.0, 21.4 and 11.1 GB/s in the
-   probe).
-2. `memmask_pair` in either case is within 10% of the exact one.
+   probe). **Restated on 2026-12-21** with the user: the packed pair
+   does not report the last `distance` positions, which section 3
+   requires; the reference is the packed pair with that check added
+   (`packed_pair_*_tail`). Met in both `windows` sizes (0.96, 1.19);
+   0.88 with no hit, where the tail check costs the packed pair nothing.
+   The ratios against the raw packed pair are in section 3.
+2. `memmask_pair` in either case is within 10% of the exact one. Met by
+   the kernel (equal with no hit and on `dense`); in windows and `skip`
+   either case stops four times as often on this text, 0.85 to 0.90.
 3. `memclass_pair` at distance 1 is unchanged: its `pair_search` cases,
    and the `compiled_control` cases that run pair scans
    (`scans_alternate`, `word_text`), within noise on aligned builds.
@@ -322,7 +400,8 @@ Steps 2 and 4 are independent of each other; 3 follows 2.
 - **`MAX_PAIR_DISTANCE`.** 15 follows from a 16-byte look into a match,
   which the analysis workstream has not fixed yet. It is also PCRE2's
   cap (section 2).
-- **An AND-free loop for exact pairs.** Only if the bench shows the two
-  ANDs.
+- **An AND-free loop for exact pairs.** The bench shows the two ANDs
+  (about 12% of the loop); not taken, see "Alternative: two loops" in
+  section 3.
 - **NEON for `memclass_pair`.** Left out until a caller needs sets on
   aarch64.

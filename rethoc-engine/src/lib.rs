@@ -65,6 +65,7 @@ mod hir_optimize;
 mod info;
 pub mod memclass;
 pub mod memclass_pair;
+pub mod memmask_pair;
 mod memrange;
 mod prefilter;
 mod simd_load;
