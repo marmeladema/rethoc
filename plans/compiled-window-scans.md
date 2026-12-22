@@ -1,7 +1,8 @@
 # Compiled control: window scans
 
 Status: plan, not started. Written against `8fd32a5` (2026-12-20),
-brought up to date with `a49caa0` (2026-12-21).
+brought up to date with `a49caa0` (2026-12-21); the fixture of step 3
+corrected on 2026-12-22.
 A workstream of issue #65 (literal prefilters and scans), for the
 compiled control variant only. It uses the kernels of
 `plans/pair-search-kernels.md` from its step 2 on (`memmask_pair` and
@@ -234,6 +235,29 @@ built, and the repository has no realistic haystack):
 
 Both numbers are constants to be settled in step 2.
 
+**What gets no window.** A needle that changes the state for good. A
+word is quiet when reading it brings the stream back to where it would
+be without its first byte; if a needle leads to a state the stream
+does not come back from, whatever follows, every word that begins with
+it is in the window, and the window is that needle followed by any
+byte: 255 or 256 pairs, no rarer than the needle.
+
+`\?[^&]*&admin=` (`query_text`) is made of such needles. A `?` enters
+the state that waits for `&` and the stream stays there until one; an `&` that
+`admin=` does not follow sends it back to the start. Both windows are
+`needle, any byte` and the rule above drops both: every `?` and every
+`&` has to be stepped. (Found on 2026-12-22 by running this section's
+rule on the dumped tables of the fixtures, before any code:
+`target/compare/window-scans/fixture_windows.log` of worktree
+`01MADDGTTF8NP6178BGKTZNKH1`; a check by the definition to depth 5
+agrees. The first version of this plan named `query_text` as the
+fixture of step 3 and expected it faster.)
+
+Windows pay where a needle usually leads back after a few bytes: the
+failed start of a literal. A pattern whose needles each move the match
+forward needs something else, the inner literals that section 1 leaves
+out.
+
 ## 3. The stream
 
 A scan state with a window has two searches. Which one runs:
@@ -438,7 +462,11 @@ New fixtures in `compiled_control`:
 - a needle every 256, 1,024 and 4,096 bytes with no window word (where
   `WINDOW_AFTER` decides);
 - the window's two bytes at every other position (`fofo…`), the floor;
-- `foo.*bar` over text after one `foo`.
+- `foo.*bar`, the fixture of step 3: two scan states of their own,
+  with the windows `fo` and `ba` (`.` takes `\n` too, so the second
+  state is only left by a match). Over text without `foo`, where the
+  first state's window runs in the general loop, and over text after
+  one `foo`, where the second's does.
 
 Acceptance (the floors were agreed with the user on 2026-12-21; they
 decide whether a step merges, not whether the work is finished):
@@ -450,10 +478,13 @@ decide whether a step merges, not whether the work is finished):
 3. `tier3_rule_text`: at least `regex-automata` meta (3.5 GB/s).
 4. Fixtures whose needles are rare (`*_once`, `literal_sparse`,
    `aws_key_text`): within 3%.
-5. `lines_132` (step 2), `query_text` (step 3, two scan states of their
-   own), `word_text` and `word_gap_text` (step 5, shared scans): faster
-   than today. No factor is set: today's figures for them on `main` are
-   taken when the step starts.
+5. `lines_132` (step 2), `foo.*bar` on its two inputs (step 3, two
+   scan states of their own), `word_text` and `word_gap_text` (step 5,
+   shared scans): faster than today. No factor is set: today's figures
+   for them on `main` are taken when the step starts. `query_text` is
+   the control of step 3: two scan states of their own and no window
+   (section 2), so the general loop with windows compiled in must
+   leave it within noise.
 6. Every other `compiled_control` fixture within noise; the loops of
    plans without a window are the same machine code
    (`scripts/perf.py asm`).
@@ -493,7 +524,9 @@ ruled out, and it is carried into the open questions.
 
 Fixtures of that bench whose plan has no window get one line saying
 why (`keywords_text`: no scan state, which is the second open question
-of section 8).
+of section 8; `query_text`: needles that change the state for good,
+section 2). Where `ra_meta` is the faster on one of them, the line
+also says what it searches for there.
 
 The numbers of 1 to 3 are floors, not estimates. On the text of
 `control_tier1_literal_text` the kernels alone run at (GiB/s, from
@@ -528,8 +561,8 @@ Each is one pull request, with the tests, clippy and `cargo fmt
    to 7 and the comparison with `regex-automata`; settles the two
    selectivity constants and `WINDOW_AFTER`.
 3. **The general loop.** Windows of scans of their own in plans with
-   several scan states. `query_text` is the fixture; the comparison
-   with `regex-automata` again.
+   several scan states. `foo.*bar` is the fixture and `query_text` the
+   control; the comparison with `regex-automata` again.
 4. **Shared scans: windows built, not used.** `restart`, the
    construction and the check of section 4, the report again.
 5. **Shared scans in the stream.** The window beside or in place of
